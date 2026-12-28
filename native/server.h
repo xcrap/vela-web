@@ -13,6 +13,9 @@ typedef struct {
 } web_request;
 
 int web_inherit(const char *spec, unsigned *port);
+int web_parse_headers(web_request *request, const char *data, size_t size, unsigned port,
+                      size_t *length, bool *form);
+bool web_valid_response(uint64_t status, const char *format, const char *allow, const char *body);
 int web_read_request(web_request *request, unsigned port);
 const char *web_decode_path(const char *target);
 const char *web_decode_body(const char *bytes, size_t count, bool form);

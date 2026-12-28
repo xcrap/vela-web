@@ -101,22 +101,20 @@ void web_error(web_request *r, int status) {
     emit(r, status, false, "", "", body);
 }
 
+bool web_valid_response(uint64_t status, const char *format, const char *allow, const char *body) {
+    if (status < 200 || status > 599 || strlen(allow) > 512 || !valid_allow(allow)) return false;
+    if (!strcmp(format, "html")) return true;
+    if (!strcmp(format, "json")) return web_valid_json(body, false);
+    return !strcmp(format, "redirect") && status == 303 &&
+           strlen(body) <= WEB_TARGET_LIMIT && local_redirect(body);
+}
+
 void web_response(web_request *r, uint64_t status, const char *format,
                   const char *allow, const char *body) {
-    if (status >= 200 && status <= 599 && strlen(allow) <= 512 && valid_allow(allow)) {
-        if (!strcmp(format, "html")) {
-            emit(r, status, true, allow, "", body);
-            return;
-        }
-        if (!strcmp(format, "json") && web_valid_json(body, false)) {
-            emit(r, status, false, allow, "", body);
-            return;
-        }
-        if (!strcmp(format, "redirect") && status == 303 &&
-            strlen(body) <= WEB_TARGET_LIMIT && local_redirect(body)) {
-            emit(r, status, false, allow, body, "");
-            return;
-        }
+    if (!web_valid_response(status, format, allow, body)) {
+        web_error(r, 500);
+        return;
     }
-    web_error(r, 500);
+    bool redirect = !strcmp(format, "redirect");
+    emit(r, status, !strcmp(format, "html"), allow, redirect ? body : "", redirect ? "" : body);
 }

@@ -64,11 +64,30 @@ The Python standard library handles the CLI, migration transactions, HTTP transp
 
 Use trusted apps and synthetic data. Other local processes can reach the server and may see request arguments. There is no authentication or TLS. Keep this development server on loopback.
 
-## Vela 0.5 native preview
+## Concurrent starter
+
+Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [Linux ARM64](../../docs/linux.md). Use Python 3 for the CLI and install llhttp, SQLite and the [concurrent HTTP transport dependencies](../vela-http/CONCURRENT.md#building-the-native-transport). The first build compiles the locked Cargo transport. Use a fresh project directory.
+
+```sh
+./vela web new .build/parallel-notes --concurrent
+./vela web routes .build/parallel-notes
+./vela web test .build/parallel-notes --workers 4
+./vela web migrate .build/parallel-notes
+./vela web build .build/parallel-notes -o .build/parallel-server
+./vela web serve .build/parallel-notes --workers 4 --port 0
+```
+
+The scaffold keeps `.vela-portable` and `.vela-concurrent` markers. An existing portable app can opt in for a single command with `--concurrent` on `test`, `serve` or `build`. Use `--native` on `serve` or `test` for the process pool. A compiled concurrent server accepts the port, the migrated database path and an optional worker count. For example, run `.build/parallel-server 0 "$PWD/.build/parallel-notes/storage/app.sqlite3" 4`. Migration SQL and the database remain separate files.
+
+The [Vela handler](concurrent/server.vel) passes validated requests directly to `main.dispatch`. One process runs up to 32 simultaneous handlers, four by default. This is a loopback development listener with plain HTTP/1 and HTTP/2 prior knowledge. The HTTP transport buffers bodies before Web applies its 16 KiB application limit. The [validation bridge](concurrent/bridge.c) reuses the native Host, Origin, method, content, form and JSON checks. An uncaught trap or `fail()` stops the entire process. Return a checked error for recoverable failures. The macOS account and deployment adapters remain separate.
+
+Run `python3 packages/vela-web/concurrent/test_cli.py` for scaffold, build, isolation, parallel request and validation checks.
+
+## Native process pool
 
 The optional [native worker](native/README.md) compiles the same routes into a persistent executable. It dispatches each request directly to Vela and releases the request and response strings before accepting the next connection. The existing Python server stays available by default. Both modes use the same migrations and test cases.
 
-With Homebrew llhttp installed, run these from the root of the 0.5 checkout.
+With llhttp installed, run these from the repository root.
 
 ```sh
 ./vela web test packages/vela-web/example --native

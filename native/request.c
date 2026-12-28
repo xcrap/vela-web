@@ -144,7 +144,7 @@ static int check_headers(web_request *r, headers *h, llhttp_t *parser, unsigned 
     return 0;
 }
 
-static int parse_headers(web_request *r, const char *data, size_t size, unsigned port,
+int web_parse_headers(web_request *r, const char *data, size_t size, unsigned port,
                          size_t *length, bool *form) {
     if (memchr(data, 0, size)) return 400;
     llhttp_settings_t callbacks;
@@ -187,7 +187,7 @@ int web_read_request(web_request *r, unsigned port) {
             if (!memcmp(buffer + i, "\r\n\r\n", 4)) { start = i + 4; break; }
         }
         if (start) {
-            int error = parse_headers(r, buffer, start, port, &size, &form);
+            int error = web_parse_headers(r, buffer, start, port, &size, &form);
             if (error) return error;
             if (used > start + size) return 400;
         } else if (used == WEB_HEADER_LIMIT) return 431;

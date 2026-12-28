@@ -1,0 +1,10 @@
+# Reuse the same bounded request parser and response checks as the C worker.
+input bridge.c
+input ../native/server.c
+input ../native/listener.c
+input ../native/body.c
+input ../native/json.c
+input ../native/request.c
+input ../native/response.c
+include /opt/homebrew/opt/llhttp/include
+input /opt/homebrew/opt/llhttp/lib/libllhttp.dylib

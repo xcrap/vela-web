@@ -14,9 +14,10 @@ import pool
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 NATIVE = HERE / 'native'
+CONCURRENT = HERE / 'concurrent'
 
 
-def _entry(app, work):
+def _entry(app, work, wrapper=NATIVE):
     # Compile a wrapper against normal project imports, without rewriting the app.
     source = work / 'src'
     source.mkdir()
@@ -27,24 +28,36 @@ def _entry(app, work):
     entry = source / '__vela_server.vel'
     if entry.exists():
         raise ValueError(f'{entry.name} is reserved for native mode')
-    shutil.copyfile(NATIVE / 'server.vel', entry)
+    shutil.copyfile(wrapper / 'server.vel', entry)
     return entry
 
 
-def build_linux(app, work, sysroot, output):
-    entry = _entry(app, work)
-    subprocess.run([ROOT / 'vela', 'build', entry, '--target', 'aarch64-linux-gnu',
-                    '--sysroot', sysroot, '--native', NATIVE / 'linux.link', '-o', output],
-                   check=True)
+def build_linked(app, work, sysroot, output, *, concurrent=False, quiet=False):
+    apple = not sysroot and sys.platform == "darwin"
+    if output.is_symlink() or output.suffix.lower() in ('.vel', '.sql', '.json', '.sqlite3'):
+        raise ValueError(f'Unsafe output path {output}')
+    if output.exists():
+        if not output.is_file():
+            raise ValueError(f'Expected an output file at {output}')
+        with output.open('rb') as previous:
+            magic = b'\xcf\xfa\xed\xfe' if apple else b'\x7fELF'
+            if previous.read(4) != magic or b'Serving http://127.0.0.1:' not in previous.read():
+                raise ValueError(f'Refusing to overwrite an unrelated file at {output}')
+    target = ['--target', 'aarch64-linux-gnu', '--sysroot', sysroot] if sysroot else []
+    entry = _entry(app, work, CONCURRENT if concurrent else NATIVE)
+    link = NATIVE / 'linux.link'
+    if concurrent:
+        link = CONCURRENT / ('apple.link' if apple else 'worker.link')
+    subprocess.run([ROOT / 'vela', 'build', entry, *target, '--native', link, '-o', output],
+                   check=True, stdout=subprocess.DEVNULL if quiet else None)
 
 
-def build(app, program):
+def build(app, program, *, concurrent=False):
     work = program.parent
-    entry = _entry(app, work)
-    if sys.platform == 'linux':
-        subprocess.run([ROOT / 'vela', 'build', entry, '--native', NATIVE / 'linux.link',
-                        '-o', program], check=True, stdout=subprocess.DEVNULL)
+    if sys.platform == 'linux' or concurrent:
+        build_linked(app, work, None, program, concurrent=concurrent, quiet=True)
         return
+    entry = _entry(app, work)
     assembly = work / 'worker.s'
     subprocess.run([ROOT / 'vela', 'asm', entry, '-o', assembly], check=True)
     lib = Path('/opt/homebrew/opt/llhttp')
@@ -56,12 +69,13 @@ def build(app, program):
 
 
 @contextmanager
-def running(app, program, database, *, workers=1):
-    if workers != 1:
+def running(app, program, database, *, workers=1, concurrent=False):
+    if workers != 1 and not concurrent:
         with pool.running(app, program, database, workers) as server:
             yield server
         return
-    with subprocess.Popen([program, '0', database], cwd=app, stdout=subprocess.PIPE,
+    args = [program, '0', database] + ([str(workers)] if concurrent else [])
+    with subprocess.Popen(args, cwd=app, stdout=subprocess.PIPE,
                           stdin=subprocess.DEVNULL, text=True) as proc:
         try:
             with selectors.DefaultSelector() as selector:
@@ -83,19 +97,20 @@ def running(app, program, database, *, workers=1):
                 proc.wait()
 
 
-def serve(app, program, port, database, *, workers=1):
+def serve(app, program, port, database, *, workers=1, concurrent=False):
     """Stop the worker even if only the supervising CLI receives SIGTERM."""
     def shutdown(signum, frame):
         raise SystemExit(128 + signum)
 
     previous = {sig: signal.signal(sig, shutdown) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        if workers != 1:
+        if workers != 1 and not concurrent:
             with pool.running(app, program, database, workers, port) as server:
                 server.supervise()
             return
         # Keep terminal signals in the CLI and always reap its child.
-        with subprocess.Popen([program, str(port), database], cwd=app,
+        args = [program, str(port), database] + ([str(workers)] if concurrent else [])
+        with subprocess.Popen(args, cwd=app,
                               start_new_session=True) as proc:
             try:
                 status = proc.wait()

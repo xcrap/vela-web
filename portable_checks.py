@@ -46,12 +46,12 @@ def development_server(app, program, database):
             thread.join()
 
 
-def run(app, program, database, *, native=False, workers=1):
+def run(app, program, database, *, native=False, workers=1, concurrent=False):
     cases = json.loads((app / "tests.json").read_text(encoding="utf-8"))
     if not isinstance(cases, list) or not cases:
         raise ValueError("tests.json must contain a nonempty array")
     migrate(app, database)
-    serve = (worker.running(app, program, database, workers=workers) if native else
+    serve = (worker.running(app, program, database, workers=workers, concurrent=concurrent) if native else
              development_server(app, program, database))
     with serve as server:
         for i, case in enumerate(cases, 1):

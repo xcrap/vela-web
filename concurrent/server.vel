@@ -1,0 +1,64 @@
+// Each invocation owns its request and response. No Vela value crosses threads.
+import main
+import web
+import scan
+import http
+
+extern fn announce(port: string)
+extern fn webBody(method: string, target: string, headers: string, payload: string) -> Result
+extern fn webPath(target: string) -> Result
+extern fn webValid(status: u64, format: string, allow: string, body: string) -> u64
+
+fn respond(req: string, response: web.Response) -> Result {
+    headers = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff"
+    headers = http.addHeader(headers, "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")?
+    if webValid(response.status, response.format, response.allow, response.body) == 0 {
+        return http.respond(req, 500, headers, "")
+    }
+    if response.allow != "" { headers = http.addHeader(headers, "Allow", response.allow)? }
+    if response.format == "redirect" {
+        return http.respond(req, 303, http.addHeader(headers, "Location", response.body)?, "")
+    }
+    media = "application/json"
+    if response.format == "html" { media = "text/html" }
+    headers = http.addHeader(headers, "Content-Type", media + "; charset=utf-8")?
+    return http.respond(req, response.status, headers, response.body)
+}
+
+fn handle(req: string) -> Result {
+    method = http.method(req)?
+    target = http.target(req)?
+    payload = http.body(req)
+    headers = http.headers(req)
+    if !payload.ok || !headers.ok {
+        return respond(req, web.error(400, "Invalid request"))
+    }
+    body = webBody(method, target, headers.value, payload.value)
+    if !body.ok {
+        code = scan.integer(body.error, 0)
+        return respond(req, web.error(u64(code.value), "Invalid request"))
+    }
+    if method == "HEAD" { method = "GET" }
+    request = web.Request(method, webPath(target)?, body.value, arg(2))
+    return respond(req, main.dispatch(request))
+}
+
+fn number(raw: string, maximum: u64) -> u64 {
+    parsed = scan.integer(raw, 0)
+    if parsed.end == 0 || parsed.end != raw.len || u64(parsed.value) > maximum {
+        fail("Invalid port or worker count")
+    }
+    return u64(parsed.value)
+}
+
+fn main() {
+    port = number(arg(1), 65535)
+    if arg(2) == "" { fail("Expected a migrated database") }
+    workers = 4
+    if arg(3) != "" { workers = number(arg(3), 32) }
+    if workers == 0 { fail("Expected at least one worker") }
+    server = http.listenConcurrent("", port)?
+    announce(http.port(server)?)
+    http.run(server, workers, 0, handle)?
+}

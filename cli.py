@@ -217,7 +217,7 @@ def portable_mode():
     if sys.argv[1:2] == ["--portable"]:
         del sys.argv[1]
         return True
-    if sys.platform == "linux":
+    if sys.platform == "linux" or "--concurrent" in sys.argv[2:]:
         return True
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command not in ("build", "serve", "test", "migrate", "routes"):
@@ -226,7 +226,16 @@ def portable_mode():
         return True
     if command == "build" and "--target" in sys.argv[2:]:
         return True
-    app = Path(sys.argv[2]) if len(sys.argv) > 2 and not sys.argv[2].startswith("-") else Path.cwd()
+    # Find the project even when options precede it. Consume option values
+    # here, leaving validation and help to the selected CLI.
+    probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    probe.add_argument("-o", "--output", "--workers", "--port", "--sysroot", "--storage")
+    probe.add_argument("app", nargs="?", type=Path, default=Path.cwd())
+    try:
+        options, _ = probe.parse_known_args(sys.argv[2:])
+    except argparse.ArgumentError:
+        return False
+    app = options.app
     return app.resolve() == HERE / "example" or (app / ".vela-portable").is_file()
 
 

@@ -1,6 +1,6 @@
 # Vela Web
 
-Vela Web builds MVC applications for Apple Silicon Macs. Routes, middleware, models, validation, templates and jobs live in `.vel` files. The [starter notebook](starter/) has a shared notes feed, a JSON API, account registration and private binary uploads. The native HTTP listener dispatches each handler to a supervised worker. The supervisor replaces a failed worker and returns a generic error if headers have not been sent. A failing stream closes early.
+Vela Web builds MVC applications for Apple Silicon and Linux ARM64. The full framework starter runs on Apple Silicon. Routes, middleware, models, validation, templates and jobs live in `.vel` files. The [starter notebook](starter/) has a shared notes feed, a JSON API, account registration and private binary uploads. The native HTTP listener dispatches each handler to a supervised worker. The supervisor replaces a failed worker and returns a generic error if headers have not been sent. A failing stream closes early.
 
 For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The tested target is a single Mac behind an HTTPS proxy. The framework is still under development.
 
@@ -9,6 +9,7 @@ For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust
 | Project | Command | Supported host |
 | --- | --- | --- |
 | [Framework starter](starter/) with accounts, providers, jobs, files and templates | `./vela web new APP` | Apple Silicon macOS |
+| [Concurrent notebook](PORTABLE.md#concurrent-starter) with `http.run` and SQLite routes | `./vela web new APP --concurrent` | Apple Silicon macOS and Linux ARM64 |
 | [Portable notebook](PORTABLE.md) with the C worker and SQLite routes | `./vela web --portable new APP` | Apple Silicon macOS and Linux ARM64 |
 
 Linux selects the portable commands automatically. On macOS, portable projects have a `.vela-portable` marker. Keep it when moving an app. Run `./vela web --portable --help` to see the portable commands. The [server benchmarks](bench/README.md) continue to use [example/](example/) and the portable [llhttp worker](native/README.md) for all three languages. The [Linux guide](../../docs/linux.md) covers cross-building that worker. The framework host uses macOS system frameworks.
