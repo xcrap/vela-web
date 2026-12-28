@@ -9,12 +9,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-// The service runtime has the same scope hooks as an in-process http.run
-// invocation. Clear sessions, pending transfers and open handles after each
-// application call, even when the process will handle another request.
-extern void vx_http_enter_handler(void);
-extern void vx_http_leave_handler(void);
-
 bool web_no_sigpipe(int fd) {
 #ifdef __APPLE__
     int on = 1;
@@ -79,12 +73,10 @@ vx_result vx_ext_acceptCalls(void) {
 vx_result vx_ext_readCall(void) {
     vx_result call = web_read_frame(CALL_FD, CALL_LIMIT, 0);
     if (vx_len(call.error)) _exit(1);
-    vx_http_enter_handler();
     return call;
 }
 
 vx_result vx_ext_sendReply(const char *reply) {
-    vx_http_leave_handler();
     size_t size = vx_len(reply);
     if (size > REPLY_LIMIT || !web_write_frame(CALL_FD, reply, size, 0))
         return vx_error("Could not send handler reply");

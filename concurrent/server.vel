@@ -99,7 +99,12 @@ fn number(raw: string, maximum: u64) -> u64 {
 fn main() {
     if arg(1) == "--vela-handler" {
         acceptCalls()?
-        while true { serveCall(readCall()?)? }
+        while true {
+            frame = readCall()?
+            outcome = serveCall(frame)
+            http.releaseWorkerResources()
+            if !outcome.ok { fail(outcome.error) }
+        }
     }
     port = number(arg(1), 65535)
     if arg(2) == "" { fail("Expected a migrated database") }
