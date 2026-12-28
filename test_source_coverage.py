@@ -148,6 +148,34 @@ fn extract(name: string) -> Result {
         edges = json.loads(self.report.read_text())["files"]["island.vel"]["branches"]
         self.assertEqual([edge["hits"] for edge in edges if edge["kind"] == "?"], [1, 1])
 
+    def test_match_arms_count_lines(self):
+        module = '''const peak = "Pico"
+enum Height { Low, Middle, High }
+
+fn label(name: string) -> string {
+    result = height(name)
+    match result.value {
+        Low { return "other" }
+        Middle, High {
+            if result.ok && result.value == Height.High { return "high" }
+            return "ridge"
+        }
+    }
+}
+fn height(name: string) -> Result<Height> {
+    return success(known(name)?)
+}
+fn known(name: string) -> Result<Height> {
+    if name == peak { return success(Height.High) }
+    return failure("unknown island")
+}
+'''
+        (self.app / "island.vel").write_text(module)
+        self.cli("suite", "--source-file", "island.vel", "--source-coverage", self.report, "--all-branches")
+        file = json.loads(self.report.read_text())["files"]["island.vel"]
+        self.assertEqual([file["lines"][n] for n in ("6", "7", "9", "10")], [2, 1, 1, 0])
+        self.assertEqual([edge["hits"] for edge in file["branches"] if edge["kind"] == "?"], [1, 1])
+
     def test_closure_and_file_selection(self):
         source = self.app / "island.vel"
         source.rename(self.app / "labels.vel")

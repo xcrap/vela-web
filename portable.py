@@ -1,6 +1,7 @@
 """Vela Web • local application tools for the Vela launcher."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -157,7 +158,7 @@ def main():
                 worker.serve(app, program, args.port, database, workers=args.workers,
                              concurrent=args.concurrent, handler_timeout_ms=args.handler_timeout_ms)
             return
-        subprocess.run([ROOT / "vela", "build", app / "main.vel", "-o", program],
+        subprocess.run([ROOT / "vela", "build", os.path.relpath(app / "main.vel"), "-o", program],
                        stdout=subprocess.DEVNULL, check=True)
         if args.command in ("api:docs", "api:client"):
             import api_tools

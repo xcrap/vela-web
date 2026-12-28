@@ -44,13 +44,14 @@ def build_linked(app, work, sysroot, output, *, concurrent=False, quiet=False):
             magic = b'\xcf\xfa\xed\xfe' if apple else b'\x7fELF'
             if previous.read(4) != magic or b'Serving http://127.0.0.1:' not in previous.read():
                 raise ValueError(f'Refusing to overwrite an unrelated file at {output}')
-    target = ['--target', 'aarch64-linux-gnu', '--sysroot', sysroot] if sysroot else []
+    target = ['--target', 'aarch64-linux-gnu', '--sysroot', Path(sysroot).absolute()] if sysroot else []
     entry = _entry(app, work, CONCURRENT if concurrent else NATIVE)
     link = NATIVE / 'linux.link'
     if concurrent:
         link = CONCURRENT / ('apple.link' if apple else 'worker.link')
-    subprocess.run([ROOT / 'vela', 'build', entry, *target, '--native', link, '-o', output],
-                   check=True, stdout=subprocess.DEVNULL if quiet else None)
+    # Runtime errors name source files as given here. Leave the copy's folder out.
+    subprocess.run([ROOT / 'vela', 'build', entry.name, *target, '--native', link, '-o', output.absolute()],
+                   cwd=entry.parent, check=True, stdout=subprocess.DEVNULL if quiet else None)
 
 
 def build(app, program, *, concurrent=False):
@@ -60,7 +61,7 @@ def build(app, program, *, concurrent=False):
         return
     entry = _entry(app, work)
     assembly = work / 'worker.s'
-    subprocess.run([ROOT / 'vela', 'asm', entry, '-o', assembly], check=True)
+    subprocess.run([ROOT / 'vela', 'asm', entry.name, '-o', assembly.absolute()], cwd=entry.parent, check=True)
     lib = Path('/opt/homebrew/opt/llhttp')
     if not (lib / 'include/llhttp.h').is_file():
         raise ValueError('Native mode needs the Homebrew llhttp package')

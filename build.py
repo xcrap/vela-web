@@ -88,7 +88,8 @@ def compile_app(app, program, *, instrumented=False):
         work = Path(staging)
         asm = work / "app.s"
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
-        subprocess.run([compiler, "asm", app / "main.vel", "-o", asm], check=True)
+        # Runtime errors repeat this path. Keep the build machine's folders out.
+        subprocess.run([compiler, "asm", os.path.relpath(app / "main.vel"), "-o", asm], check=True)
         # Keep _main callable. Darwin launches the host, which calls _main once
         # per request, or exactly once for a command such as --routes.
         with tempfile.TemporaryDirectory(dir=program.parent) as output:

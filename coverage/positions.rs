@@ -66,6 +66,7 @@ fn expression(expr: &Expr, out: &mut Positions) {
         | E::Bool(_)
         | E::Var(_)
         | E::Field(_, _)
+        | E::Case(_, _)
         | E::Len(_) => {}
     }
 }
@@ -79,6 +80,12 @@ fn block(body: &[Stmt], out: &mut Positions) {
                 expression(test, out);
                 block(yes, out);
                 block(no, out);
+            }
+            // Each arm's statements count as lines. The match itself has one
+            // position, because two-way edges cannot describe its arms.
+            S::Match(subject, arms, _) => {
+                expression(subject, out);
+                arms.iter().for_each(|arm| block(&arm.body, out));
             }
             S::While(test, body) => {
                 expression(test, out);
@@ -103,7 +110,7 @@ fn block(body: &[Stmt], out: &mut Positions) {
             S::SetField(_, _, value) | S::Eval(value) | S::Return(Some(value)) => {
                 expression(value, out)
             }
-            S::Move(_, _) | S::Return(None) | S::ReturnMove(_) => {}
+            S::Move(_, _) | S::Return(None) | S::ReturnMove(_) | S::Constant(_, _) => {}
         }
     }
     out.origins = outer;
