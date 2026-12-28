@@ -24,6 +24,8 @@ The resolver tries newer compatible local candidates first, pins installed versi
 
 ## Typed providers and middleware
 
+For an application-wide registry, use [typed services](providers.md#typed-services). `package:new DIRECTORY --service TYPE` generates a checked record and factory. `package:discover` generates dependency calls, lazy resolvers and handler injection in `providers.vel`. Choose `--lifetime scoped` (the default), `singleton` or `transient`.
+
 The optional [pipeline](../typed/pipeline.vel) and [feed controller](../typed/feed.vel) use checked callbacks in the current workspace compiler. To test a different compiler, set `VELA_WEB_COMPILER` to its absolute path. A prebuilt driver under `.build` uses its checkout’s matching adapter header.
 
 ```sh

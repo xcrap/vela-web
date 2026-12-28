@@ -81,7 +81,21 @@ Add `"timeout":3600` to a wait to fail it after one hour without a signal. To ru
 
 Each of the 1–8 branches may use a payload or refer to an earlier step. Successful branches checkpoint separately. Retries reuse their results and rerun incomplete branches. The final result is a JSON array of strings in input order, limited to 16 KiB in total. `workflow.batch(database, key, jobsJson)` starts a single parallel step.
 
-Both stores commit a completed step's result and advances the cursor together. A restart picks up at the next unfinished step. Use `workflow:list APP`, `workflow:retry APP KEY` or `workflow:cancel APP KEY`. Use `workflow:pause APP KEY` between steps and `workflow:continue APP KEY` to resume. Signals may arrive during a pause. Cancellation stops new steps and invalidates the active lease. An already running handler can still produce effects. `workflow:forget APP KEY` permanently removes a completed, failed or cancelled run, including results, branch checkpoints and signals. Reusing the forgotten key starts a fresh execution. Status output omits payloads and results. The Vela API is `workflow.start(database, key, plan)`, `workflow.resume(database, key, signal, payload)`, `workflow.status(database, key)` and `workflow.result(database, key, index)`. Reuse the same plan bytes for idempotent starts. Validate permissions before accepting external signals and keep plans in trusted application code.
+Both stores commit the step's result and advance the cursor together. A restart picks up at the next unfinished step. Use `workflow:list APP` to see runs. Status output omits payloads and results. Reuse the same plan bytes for idempotent starts. Validate permissions before accepting external signals and keep plans in trusted application code.
+
+| Vela call | CLI command | Effect |
+| --- | --- | --- |
+| `workflow.start(database, key, plan)` | `workflow:start APP KEY PLAN` | Register a plan under a stable key. |
+| `workflow.status(database, key)` | `workflow:status APP KEY` | Read progress as JSON. |
+| `workflow.result(database, key, index)` | Vela only | Read a completed step's result by zero-based index. |
+| `workflow.resume(database, key, signal, payload)` | `workflow:resume APP KEY SIGNAL PAYLOAD` | Deliver a signal, including while paused. |
+| `workflow.pause(database, key)` | `workflow:pause APP KEY` | Pause between steps. |
+| `workflow.unpause(database, key)` | `workflow:continue APP KEY` | Restore the prior state, including any signal received during the pause. |
+| `workflow.retry(database, key)` | `workflow:retry APP KEY` | Retry the failed step with earlier checkpoints intact. |
+| `workflow.cancel(database, key)` | `workflow:cancel APP KEY` | Invalidate the active lease and stop future steps. A running handler may already have produced effects. |
+| `workflow.forget(database, key)` | `workflow:forget APP KEY` | Permanently remove a completed, failed or cancelled run, including results, branch checkpoints and signals. Reusing the key starts a fresh execution. |
+
+A control request against the wrong state returns a failed result. For example, a running worker must finish its current step before the run can pause.
 
 ## Scheduling, events and feature flags
 
@@ -114,7 +128,17 @@ services.forget(database, "weather")?
 
 Missing or expired entries return `cache miss`. An empty string is a hit. TTLs range from one second to 365 days. Keys are limited to 1024 UTF-8 bytes and values to 1 MiB. SQLite removes expired entries on writes. `cache:clear APP` clears this app's local cache.
 
-Optional Redis operations are `services.redisPut(scope, key, value, ttl)`, `services.redisGet(scope, key)` and `services.redisForget(scope, key)`. Use a unique nonempty scope per app and environment. The encoded key limit includes the namespace. Each call opens one RESP2 connection for SET EX, GET or DEL. No command flushes a Redis database.
+Use `services.remember` for the [Laravel Rust cache pattern](https://laravel.com/rust/docs/cache) of loading a value on demand. A scoped callback runs only on a miss. Read errors propagate, and a failed callback leaves the key free for another attempt.
+
+```vela
+summary = services.remember(database, "published:summary", 60, fn[database]() {
+    return sqlite.query(database, "SELECT count(*) AS total FROM notes")
+})?
+```
+
+Concurrent misses may compute the value more than once. The first successful insert wins and other callers read the winner. Keep the loader free of irreversible side effects. For direct use, `services.add(database, key, value, ttl)` atomically returns the text `true` if it inserted the entry or `false` if a live value already exists. `services.pull(database, key)` reads and removes a live entry atomically. Only one caller can claim it. If the caller crashes after removal, the entry is gone.
+
+Redis equivalents are `services.redisPut`, `redisGet`, `redisForget`, `redisRemember`, `redisAdd` and `redisPull`. Replace the first database argument with a unique, nonempty scope per app and environment. The encoded key limit includes the namespace. Each command opens one RESP2 connection. Add uses SET with NX and expiry. Pull uses GETDEL and requires Redis 6.2 or newer. No command flushes a Redis database.
 
 Set `VELA_REDIS_PORT` and optionally `VELA_REDIS_HOST` (defaults to `127.0.0.1`). Production and all other hosts require `VELA_REDIS_PASSWORD` and verified TLS. Set `VELA_REDIS_USER` for an ACL user and `VELA_REDIS_CA` for a private PEM trust bundle. Credentials always require TLS. Only an unauthenticated development instance on `127.0.0.1` may use plaintext. Set `VELA_REDIS_TLS=1` to force TLS there too. The cache API is independent of the queue driver.
 
@@ -132,6 +156,8 @@ visits = coordination.increment(database, "visits", 60)?
 ## Inbox and delivery
 
 `services.notify(database, recipient, message)` writes to the inbox. `services.notifications(database, recipient)` returns the latest 100 messages as JSON with Unix timestamps. `services.markRead(database, recipient, id)` marks the matching row read. In HTTP handlers derive the recipient from the authenticated user.
+
+For a [notification inbox](https://laravel.com/rust/docs/notifications), use `services.unread(database, recipient)` to return up to 100 unread messages, newest first. `services.unreadCount(database, recipient)` returns the full count as decimal text, including messages beyond this page. `services.markUnread(database, recipient, id)` clears one matching timestamp. `services.markAllRead(database, recipient)` marks the entire unread inbox in a single update and preserves earlier read times. Every operation is scoped to the supplied recipient.
 
 Calling `services.mail(database, to, subject, body)`, `services.slack(database, message)` or `services.sms(database, phone, message)` only creates an outbox row. **Delivery requires explicitly starting a channel worker.** Configure each worker with its own secrets through the process environment.
 
@@ -157,7 +183,7 @@ For a release bundle, point every process at the same migrated storage. Run the 
 
 ## Outgoing HTTPS and AI
 
-The [HTTP client](../starter/httpClient.vel) uses an operator-configured HTTPS origin in `VELA_HTTP_BASE`, optionally including a path prefix. Set `VELA_HTTP_TOKEN` to add bearer authentication. Pass paths starting with one slash. The native URL session verifies certificates, uses ephemeral storage and refuses redirects. `VELA_HTTP_CA` can select one private PEM root. Never pass an untrusted path to a privileged API.
+The [HTTP client](../starter/httpClient.vel) uses an operator-configured HTTPS origin in `VELA_HTTP_BASE`, optionally including a path prefix. Set `VELA_HTTP_TOKEN` to add bearer authentication. Pass paths starting with one slash. The transport uses NSURLSession on macOS and libcurl on Linux. Both verify TLS, refuse redirects and keep cookies isolated. `VELA_HTTP_CA` can select one private PEM root. Never pass an untrusted path to a privileged API.
 
 ```vela
 response = httpClient.get("/reports/42")?
@@ -166,6 +192,13 @@ return httpClient.requireSuccess(response)
 ```
 
 `get`, `head`, `delete` and JSON `post`, `put`, `patch` return a JSON envelope with status, lowercase headers and UTF-8 body. `httpClient.body(response)` reads any status. `requireSuccess` rejects non-2xx statuses. For custom headers and timeout use `httpClient.request(method, path, headersJson, body, seconds)`. Requests accept up to 1 MiB and responses up to 4 MiB. The default timeout is ten seconds, adjustable from 1 to 120.
+
+Use `httpClient.query(path, fields)` to send a GET or `httpClient.form(path, fields)` to post URL-encoded fields. Supply a JSON object with up to 128 string fields and at most 64 KiB of input. The Vela HTTP library escapes names and values separately, including spaces, plus signs and UTF-8 bytes. The entire GET path must fit in 8192 bytes after encoding.
+
+```vela
+fields = "{\"island\":\"São Jorge\",\"page\":\"2\"}"
+response = httpClient.query("/reports", fields)?
+```
 
 `httpClient.retry(path, attempts, delayMs)` retries a GET on transport errors, 408, 429 and server errors. Use 1–5 attempts and a delay up to 5000 milliseconds. `httpClient.pool(pathsJson, seconds)` runs up to eight same-origin GET requests concurrently and returns response envelopes in input order. A transport failure fails the pool. The combined result is capped at 8 MiB. Requests carry the current trace context unless an explicit header overrides it.
 
@@ -192,6 +225,38 @@ while part != "" {
 }
 ```
 
+### Text providers and failover
+
+The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts and streaming across three provider protocols. Configure only the HTTPS endpoints approved to receive your input. Include the API version prefix in the base URL. Each provider has a separate key and optional private PEM root.
+
+| Name | Operation | Base, key and optional trust root |
+| --- | --- | --- |
+| `openai` | OpenAI-compatible Chat Completions | `VELA_AI_BASE`, `VELA_AI_KEY`, `VELA_AI_CA` |
+| `anthropic` | [Messages](https://platform.claude.com/docs/en/api/messages/create), version `2023-06-01`, 4,096 output token limit | `VELA_ANTHROPIC_BASE`, `VELA_ANTHROPIC_KEY`, `VELA_ANTHROPIC_CA` |
+| `gemini` | [generateContent and streamGenerateContent](https://ai.google.dev/api/generate-content) | `VELA_GEMINI_BASE`, `VELA_GEMINI_KEY`, `VELA_GEMINI_CA` |
+
+For example, use `https://api.anthropic.com/v1` for Anthropic or `https://generativelanguage.googleapis.com/v1beta` for Gemini. Choose models available to your deployment. Pass the Gemini model ID without a `models/` prefix. The following example accepts model IDs from trusted application code.
+
+```vela
+answer = ai.promptWith("anthropic", primaryModel, input)?
+chain = "[{\"provider\":\"anthropic\",\"model\":" + json.quote(primaryModel) +
+    "},{\"provider\":\"gemini\",\"model\":" + json.quote(backupModel) + "}]"
+reply = ai.failover(chain, input)?
+answeringProvider = json.getString(reply, "provider")?
+answerText = json.getString(reply, "text")?
+```
+
+As in the [Laravel Rust provider guide](https://laravel.com/rust/docs/ai), the application chooses the order. The two calls above are independent examples. `failover` validates 1–4 provider and model pairs in up to 4 KiB of JSON before sending anything. It returns JSON fields `provider`, `model` and `text`. Each attempt has its own 30-second limit. Only HTTP 408, 429, 500, 502, 503, 504 and 529 advance to the next entry. A transport or configuration error, failed authentication, malformed response or incomplete generation stops the chain. Grant access to every fallback deliberately. Each attempted provider can receive the entire prompt and charge for it.
+
+```vela
+ai.streamTo("gemini", model, input, fn[](piece) {
+    print(piece)
+    return success("")
+})?
+```
+
+The callback receives visible text as it arrives. Returning a failed result closes the stream and passes the failure back to the caller. The reader checks provider completion markers and fails on premature EOF. A stream is never replayed to another provider. Structured output, embeddings and automatic model tool calls use the OpenAI-compatible profile. Tests use synthetic loopback HTTPS endpoints, so verify live model IDs, permissions and quotas before deployment.
+
 ### Model tool calls
 
 [agent.vel](../starter/agent.vel) runs OpenAI-compatible function requests against an [application registry](../starter/aiTools.vel) in Vela. Use an explicit allowlist per request and supply only catalog entries the current user may see. The example registry contains two read-only functions. `catalog_lookup` retrieves one JSON record by exact key. `text_bytes` counts UTF-8 bytes.
@@ -204,13 +269,23 @@ answer = agent.ask(model, "Find the title of A and count its UTF-8 bytes.", allo
 
 `ask` submits strict function schemas generated from the allowlist. It validates every requested name, call ID and argument object before dispatching a turn. It appends each result under the matching `tool_call_id` and returns the final text. A response can contain up to eight tool calls. The loop allows 1–8 tool rounds plus a final answer, with at most 16 calls total. Repeated IDs fail. Each argument document and tool output is limited to 16 KiB, and conversation history to 512 KiB.
 
-For an approval flow, call `agent.turn(model, historyJson, allowed)` to return a normalized assistant message without executing any tools. Inspect the proposed calls, obtain any necessary approvals, and use `agent.toolResult(id, output)` for each approved result. Keep an application record of fulfilled IDs when resuming later. Automatic orchestration belongs with safe read-only functions. Model output never supplies an executable, SQL statement or destination URL to either starter tool. A tool result is sent back to the configured provider, so restrict its contents independently of the prompt.
+To apply a synchronous application policy to each proposal, use `agent.askWithApproval`. Its callback receives the call ID, registered tool name and validated argument JSON. The whole turn must pass before any tool executes. A denied turn returns `tool approval denied` without submitting a tool response.
+
+```vela
+allowed = "[\"catalog_lookup\"]"
+answer = agent.askWithApproval(model, input, allowed, catalog, 3, fn[approvedKey](id, name, args) {
+    key = json.getString(args, "key")
+    return name == "catalog_lookup" && key.ok && key.value == approvedKey
+})?
+```
+
+For human review across requests, call `agent.turn(model, historyJson, allowed)` to return a normalized assistant message without executing any tools. Inspect the proposed calls, obtain any necessary approvals, and use `agent.toolResult(id, output)` for each approved result. Keep an application record of fulfilled IDs when resuming later. Automatic orchestration belongs with safe read-only functions. Model output never supplies an executable, SQL statement or destination URL to either starter tool. A tool result is sent back to the configured provider, so restrict its contents independently of the prompt.
 
 To register an application tool, edit `aiTools.parameters`, `aiTools.description` and `aiTools.invoke`. Keep authorization and argument limits inside the handler too. Select allowed names in application code. The upstream model must support Chat Completions function calls and strict JSON schemas.
 
 ## Test doubles
 
-[testing.vel](../starter/testing.vel) enables request-local or command-local fakes only with `VELA_ENV=testing`. The built-in isolated web test runner selects this environment. Choose a service by name with `testing.fake(kind)`. Supported names are `queue`, `workflow`, `event`, `notification`, `mail`, `http` and `ai`. Restore one with `testing.restore(kind)`. Queue dispatch, workflow starts, event emission and outgoing message calls are recorded instead of persisted while faked. Use `testing.recorded(kind, name)` to read JSON records with name, target and payload. An empty name selects all calls. Use only synthetic payloads.
+[testing.vel](../starter/testing.vel) enables request-local or command-local fakes only with `VELA_ENV=testing`. The built-in isolated web test runner selects this environment. Choose a service by name with `testing.fake(kind)`. Supported names are `queue`, `workflow`, `event`, `notification`, `mail`, `http` and `ai`. Restore one with `testing.restore(kind)`. Queue dispatch, workflow starts, event emission and outgoing message calls are recorded instead of persisted while faked. Use `testing.recorded(kind, name)` to read JSON records with name, target and payload. An empty name selects all calls. Use only synthetic payloads. The AI fake covers all three text providers. For a provider-specific reply, use `testing.serviceReply("ai", "POST", path, status, body)` with the exact path, such as `/messages` or `/models/demo-1:generateContent`.
 
 ```vela
 testing.fake("queue")?

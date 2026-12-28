@@ -1,3 +1,4 @@
+#import "auth_crypto.h"
 #import "auth_store.h"
 
 // The app's convenience cookies are always host-only. Session cookies are
@@ -18,9 +19,8 @@ static vx_result readCookie(const char *name) {
         NSString *entry = [pair stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if (![entry hasPrefix:start]) continue;
         if (value) return vx_error("Duplicate cookie");
-        value = [entry substringFromIndex:start.length].stringByRemovingPercentEncoding;
-        if (!value || [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != strlen(value.UTF8String))
-            return vx_error("Invalid cookie");
+        value = VWUnescape([entry substringFromIndex:start.length]);
+        if (!value) return vx_error("Invalid cookie");
     }
     if (!value) return vx_error("Missing cookie");
     return vx_ok(value.UTF8String, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
@@ -34,7 +34,7 @@ static vx_result writeCookie(const char *name, const char *input, uint64_t secon
     NSString *value = [@(input) stringByAddingPercentEncodingWithAllowedCharacters:plain];
     if (value.length > 3800) return vx_error("Cookie is too large");
     VWSetHeader(@"Set-Cookie", [NSString stringWithFormat:
-        @"%@=%@; Max-Age=%llu; Path=/; HttpOnly; SameSite=Lax%@", key, value, seconds,
+        @"%@=%@; Max-Age=%llu; Path=/; HttpOnly; SameSite=Lax%@", key, value, (unsigned long long)seconds,
         VWProduction() ? @"; Secure" : @""]);
     return vx_ok("", 0);
 }
@@ -44,7 +44,7 @@ static vx_result writeCookie(const char *name, const char *input, uint64_t secon
 static vx_result protect(const char *name, const char *text, uint64_t seconds, uint64_t encrypted) {
     if (!cookieName(@(name)) || !seconds || seconds > 31536000 || strlen(text) > 3800)
         return vx_error("Invalid cookie");
-    NSString *payload = [NSString stringWithFormat:@"%llu.%@", time(NULL) + seconds, @(text)];
+    NSString *payload = [NSString stringWithFormat:@"%llu.%@", (unsigned long long)(time(NULL) + seconds), @(text)];
     if (encrypted) return VACookieCipher(payload.UTF8String, name, NO);
     NSData *key = VAKeys([@"vela-web/signed-cookie/v1/" stringByAppendingString:@(name)]).firstObject;
     if (!key) return vx_error("Invalid signing key");

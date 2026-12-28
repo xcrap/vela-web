@@ -1,4 +1,4 @@
-# Dates, test clocks and strings
+# Dates, lotteries and strings
 
 The scaffold includes [dates.vel](../starter/dates.vel) and [strings.vel](../starter/strings.vel). Import either module from a Vela Web handler, job or command. Operations that parse, allocate variable output or reject invalid arguments return a `Result`. Propagate failures with `?` or inspect `.ok` before using `.value`.
 
@@ -37,6 +37,20 @@ dates.reset()?
 
 The example prints `901250`. Freeze, advance and rewind use seconds. Reset restores real time. These four operations fail outside testing. `dates.pause(milliseconds)` accepts 0–5000 milliseconds. During tests it advances the virtual clock immediately. Elsewhere it blocks the calling worker. Prefer a workflow sleep for longer delays. The test clock leaves system time, authentication expiry, database clocks, scheduled jobs and worker deadlines unchanged.
 
+## Lottery draws
+
+Import [lottery](../starter/lottery.vel) to draw once for a visit. For example, `lottery.draw(1, 20)` returns true with a one-in-twenty probability. The total must be between 1 and 4,294,967,295. More wins than draws or an invalid total returns false. Use a [feature flag](services.md) if the decision should stay the same for one person.
+
+To exercise both branches, set the outcomes inside a test handler or command. These controls require `VELA_ENV=testing`.
+
+```vela
+lottery.fix("[true, false]")?
+if !lottery.draw(1, 20) { fail("Expected the first offer") }
+if lottery.draw(1, 20) { fail("Expected no second offer") }
+```
+
+As in [Laravel Rust's lottery tests](https://laravel.com/rust/docs/lottery), the next draws consume the sequence in order. Supply a JSON array with 1 to 256 booleans in at most 4 KiB. Normal draws resume when it runs out. Use `lottery.alwaysWin()?` or `lottery.alwaysLose()?` to pin all valid draws until `lottery.reset()?`. Overrides also affect `support.chance` in the same request or command. A new request starts with independent random draws.
+
 ## Unicode text
 
 ```vela
@@ -66,4 +80,4 @@ For example, `strings.mask("A👨‍👩‍👧éB", "*", 1, 2)?` returns `A**B`
 
 ## Verification
 
-Run `python3 -B packages/vela-web/test_utilities.py` from the repository root. Tests compile a temporary application, use an isolated loopback server and exercise calendar, clock, Unicode and bounds behavior.
+Run `python3 -B packages/vela-web/test_utilities.py` from the repository root. Tests compile a temporary application, use an isolated loopback server and exercise calendar, clock, lottery, Unicode and bounds behavior.

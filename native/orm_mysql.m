@@ -1,7 +1,14 @@
 #import "orm.h"
 
-#if __has_include("/opt/homebrew/opt/mariadb/include/mysql/mysql.h")
+#if defined(__linux__) && __has_include(<mariadb/mysql.h>)
+#include <mariadb/mysql.h>
+#define VW_LIBMARIADB "libmariadb.so.3"
+#elif defined(__APPLE__) && __has_include("/opt/homebrew/opt/mariadb/include/mysql/mysql.h")
 #include "/opt/homebrew/opt/mariadb/include/mysql/mysql.h"
+#define VW_LIBMARIADB "/opt/homebrew/opt/mariadb/lib/libmariadb.dylib"
+#endif
+
+#ifdef VW_LIBMARIADB
 #include <dlfcn.h>
 
 #define LOAD(name) __typeof__(&name) name = dlsym(lib, #name); \
@@ -85,7 +92,7 @@ id vwMariaDB(VWConnection *connection, NSString *sql, NSArray *values, BOOL read
     static void *lib;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        lib = dlopen("/opt/homebrew/opt/mariadb/lib/libmariadb.dylib", RTLD_LOCAL | RTLD_NOW);
+        lib = dlopen(VW_LIBMARIADB, RTLD_LOCAL | RTLD_NOW);
     });
     if (!lib) return vwDatabaseError(error, @"Could not open MariaDB Connector/C");
     LOAD(mysql_init); LOAD(mysql_options); LOAD(mysql_real_connect); LOAD(mysql_close);
@@ -146,6 +153,10 @@ id vwMariaDB(VWConnection *connection, NSString *sql, NSArray *values, BOOL read
 }
 #else
 id vwMariaDB(VWConnection *connection, NSString *sql, NSArray *values, BOOL read, NSString **error) {
+#ifdef __linux__
+    return vwDatabaseError(error, @"Install libmariadb-dev and rebuild to enable MySQL");
+#else
     return vwDatabaseError(error, @"Install Homebrew mariadb and rebuild to enable MySQL");
+#endif
 }
 #endif

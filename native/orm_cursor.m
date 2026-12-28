@@ -59,7 +59,7 @@ id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutabl
     if (clauses.count) [sql appendFormat:@" WHERE %@", [clauses componentsJoinedByString:@" AND "]];
     [sql appendFormat:@" ORDER BY %@ %@", column, desc ? @"DESC" : @"ASC"];
     if (tie) [sql appendString:back ? @", id DESC" : @", id ASC"];
-    [sql appendFormat:@" LIMIT %llu", size + 1];
+    [sql appendFormat:@" LIMIT %llu", (unsigned long long)(size + 1)];
     NSArray *rows = [connection query:sql values:values read:YES error:error];
     if (!rows) return nil;
     for (NSDictionary *row in rows) {

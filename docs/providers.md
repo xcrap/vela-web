@@ -1,8 +1,67 @@
-# Local provider updates
+# Local providers and the service container
 
 A provider can contain executable Vela code and SQL. Read the source and migration files in a local directory you trust. The commands below inspect local manifests and copy files. They never fetch packages or run installation scripts.
 
 For [provider registration and configuration](development.md#providers-and-configuration), start with `package:new`, `package:add` or `package:discover`. Keep the installed files, generated `providers.vel`, `providers.json` and `providers.lock` together in version control.
+
+## Typed services
+
+The [Laravel Rust service container](https://laravel.com/rust/docs/container) and [context](https://laravel.com/rust/docs/context) describe lazy services and request-local state. Vela generates ordinary, statically checked calls during local package installation. The compiler checks the factory arguments, results and handler types. Discovery reads manifests without loading provider code.
+
+Start with a worker-wide rate table and a request-specific price quote.
+
+```sh
+./vela web package:new .build/catalog/rates --service Rates --lifetime singleton
+./vela web package:new .build/catalog/quote --service Quote
+```
+
+In `.build/catalog/quote/vela-web.json`, declare that the quote depends on rates.
+
+```json
+{
+  "provider": "quote",
+  "version": "1.0.0",
+  "requires": {"rates": "^1.0.0"},
+  "service": {"type": "Quote", "lifetime": "scoped"}
+}
+```
+
+Add `import rates` at the top of `quote.vel` and replace its generated `resolve` function. Leave the other functions in place.
+
+```vela
+fn resolve(request: web.Request, table: rates.Rates) -> Result<Quote> {
+    return success(Quote(table.label + " " + request.path))
+}
+```
+
+Run `./vela web package:discover APP .build/catalog`. Add this route inside the app's `dispatch`, after `r = router.start(request)`.
+
+```vela
+r = router.get(r, "/quote")
+if r.matched {
+    return providers.inject_quote(request, fn[](price) {
+        return web.html(200, escapeHtml(price.label))
+    })
+}
+```
+
+Run `./vela web migrate APP`, then `VELA_CONFIG_RATES=EUR ./vela web serve APP`. Visiting `/quote` returns `EUR /quote`. To inspect errors in application code, call `providers.resolve_quote(request)` directly and handle its `Result<quote.Quote>`. The injection wrapper returns a generic 503 on failure and skips the handler.
+
+### Factory and lifetime rules
+
+| Lifetime | Factory parameters | Reuse |
+|---|---|---|
+| `scoped` (default) | Request, then dependencies | Until the active HTTP request ends |
+| `singleton` | Singleton dependencies only | Until this worker process exits |
+| `transient` | Request, then dependencies | A fresh result on every resolution |
+
+Each package exports one optional typed service. The generator injects all `requires` entries by provider name in alphabetical order. Set `"inject": ["rates", "tax"]` inside `service` to choose a subset and argument order. Use `"inject": []` for dependencies needed only during registration. Injected providers must have a typed service. The resolver rejects cycles and incompatible lifetimes. To call a singleton directly, use `providers.resolve_rates()` or `providers.inject_rates(handler)`.
+
+The first successful resolution of a cached service stores up to 16 KiB of text. Later lookups reconstruct a Vela value. When changing a record, update its generated `encodeService` and `decodeService` functions to round-trip every field. Keep connection handles and mutable resources outside these immutable snapshots. A transient provider needs no codec. Singleton factories and codecs must use only application-wide data. Never read credentials, identity, headers or tenant state from the active request in these functions. Workers and hosts have independent caches.
+
+For tests, `providers.replace_rates(rates.Rates("fixture"))?` overrides a cached service in the active request. Replacements invalidate local dependent snapshots and isolate all subsequent singleton resolutions from the worker cache until the request ends. A failed factory does not populate the cache.
+
+The starter calls every provider's `register() -> Result` before request middleware, dependencies first. Set the top-level manifest property `"boot": true` to call that provider's `boot() -> Result` after **all** registrations succeed. Both phases run per HTTP request. Keep expensive work in lazy factories. Console commands, jobs and route inspection skip request registration. See [the compiled example tests](../test_container.py) for the full lifecycle.
 
 ## Preview and apply
 

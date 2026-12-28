@@ -139,7 +139,7 @@ class Framework(unittest.TestCase):
         with self.serving():
             self.request(400, "GET", "/", Host="example.org")
             self.request(403, "POST", "/notes", b"", Origin="https://example.org")
-            for path in ("/notes/%", "/notes/%00", "/notes/%FF", "/notes/x%2fy"):
+            for path in ("/notes/%", "/notes/%a", "/notes/%xy", "/notes/%00", "/notes/%FF", "/notes/x%2fy", "/?q=x%"):
                 self.request(400, "GET", path)
             self.request(415, "POST", "/api/notes", b"no type")
             self.request(413, "POST", "/api/notes", b"", **{"Content-Length": "16385"})

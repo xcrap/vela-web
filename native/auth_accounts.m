@@ -1,6 +1,9 @@
 #import "auth_store.h"
+#import "auth_crypto.h"
+#ifndef __linux__
 #import <CommonCrypto/CommonCryptoError.h>
 #import <CommonCrypto/CommonKeyDerivation.h>
+#endif
 
 enum { MaxAttempts = 5, Window = 60 };
 
@@ -29,9 +32,17 @@ BOOL VAValidPassword(const char *password) {
 
 NSData *VAPasswordHash(const char *password, NSData *salt, uint32_t rounds) {
     NSMutableData *hash = [NSMutableData dataWithLength:32];
+#ifdef __linux__
+    size_t size = strlen(password);
+    if (size > INT_MAX || salt.length > INT_MAX || rounds > INT_MAX) return nil;
+    int rc = PKCS5_PBKDF2_HMAC(password, (int)size, salt.bytes, (int)salt.length, (int)rounds,
+                               EVP_sha256(), (int)hash.length, hash.mutableBytes);
+    return rc == 1 ? hash : nil;
+#else
     int rc = CCKeyDerivationPBKDF(kCCPBKDF2, password, strlen(password), salt.bytes, salt.length,
                                   kCCPRFHmacAlgSHA256, rounds, hash.mutableBytes, hash.length);
     return rc == kCCSuccess ? hash : nil;
+#endif
 }
 
 NSData *VASalt(void) {

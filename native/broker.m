@@ -40,24 +40,40 @@ static uint64_t distribute(NSString *channel, NSString *message) {
     return VWPublish(channel, message);
 }
 
+// A timed-out call may return before its block finishes. On platforms
+// where dispatch objects are C pointers, each side owns one reference.
+static BOOL waitForBlock(dispatch_queue_t queue, dispatch_time_t deadline, dispatch_block_t work) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+#if !OS_OBJECT_USE_OBJC
+    dispatch_retain(done);
+#endif
+    dispatch_async(queue, ^{
+        @autoreleasepool { work(); }
+        dispatch_semaphore_signal(done);
+#if !OS_OBJECT_USE_OBJC
+        dispatch_release(done);
+#endif
+    });
+    BOOL completed = dispatch_semaphore_wait(done, deadline) == 0;
+#if !OS_OBJECT_USE_OBJC
+    dispatch_release(done);
+#endif
+    return completed;
+}
+
 // Do not let a stalled Redis primary or a slow subscriber hold a worker
 // past the original handler deadline. A started publish is never retried.
 uint64_t VWDistribute(NSString *channel, NSString *message, uint64_t deadline) {
-    if (dispatch_semaphore_wait(deliveries, DISPATCH_TIME_NOW)) return UINT64_MAX;
-    __block uint64_t count = UINT64_MAX;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline)
-                count = distribute(channel, message);
-            dispatch_semaphore_signal(deliveries);
-            dispatch_semaphore_signal(done);
-        }
-    });
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    if (now >= deadline || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, deadline - now)))
-        return UINT64_MAX;
-    return count;
+    if (now >= deadline || dispatch_semaphore_wait(deliveries, DISPATCH_TIME_NOW)) return UINT64_MAX;
+    __block uint64_t count = UINT64_MAX;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    BOOL completed = waitForBlock(queue, dispatch_time(DISPATCH_TIME_NOW, deadline - now), ^{
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline)
+            count = distribute(channel, message);
+        dispatch_semaphore_signal(deliveries);
+    });
+    return completed ? count : UINT64_MAX;
 }
 
 static void receiveEvents(void) {
@@ -138,7 +154,7 @@ BOOL VWStartBroker(void) {
         return NO;
     }
     prefix = [@"vx:broadcast:" stringByAppendingString:@(ns)];
-    node = NSUUID.UUID.UUIDString;
+    node = VWUUID();
     NSString *tail = @"local r=redis.call('XREVRANGE',KEYS[1],'+','-','COUNT',1) "
                       "if #r==0 then return '0-0' else return r[1][1] end";
     cursor = command(@[@"EVAL", tail, @"1", stream()]);
@@ -160,11 +176,9 @@ BOOL VWStartBroker(void) {
 void VWStopBroker(void) {
     if (pulse) dispatch_source_cancel(pulse);
     dispatch_source_cancel(changes);
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(serial, ^{
-        @autoreleasepool { stopped = YES; refresh(NO); }
-        dispatch_semaphore_signal(done);
-    });
     // If Redis is unreachable, memberships expire on the next refresh.
-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    waitForBlock(serial, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), ^{
+        stopped = YES;
+        refresh(NO);
+    });
 }

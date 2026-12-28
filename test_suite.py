@@ -35,6 +35,25 @@ class Suite(unittest.TestCase):
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(json.dumps(cases))
 
+    def test_form_sessions_and_database_assertions(self):
+        title = "Terceira & São Jorge's view"
+        cases = [
+            {"method": "GET", "path": "/", "status": 200, "head": {"title": "Index · Field notes"},
+             "containsInOrder": ["Pico skyline", "Porto Pim"], "database": [{"table": "notes", "count": 2}]},
+            {"method": "POST", "path": "/notes", "form": {"title": title}, "csrf": True, "status": 303,
+             "database": [{"table": "notes", "where": {"title": title}, "exists": True},
+                          {"table": "notes", "where": {"title": "unknown"}, "exists": False}]},
+            {"method": "GET", "path": "/api/notes", "status": 200, "session": "other",
+             "jsonTypes": {"$": "array", "0.title": "string", "0.id": "integer"},
+             "database": [{"table": "notes", "count": 3}]},
+        ]
+        self.write("tests.json", cases)
+        self.cli("suite")
+        self.cli("test")
+        cases[-1]["database"][0]["count"] = 2
+        self.write("tests.json", cases)
+        self.assertIn("database assertion failed", self.cli("test", ok=False))
+
     def hits(self):
         doc = json.loads(self.report.read_text())
         self.assertEqual(doc["covered"], sum(r["hits"] > 0 for r in doc["routes"]))

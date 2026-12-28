@@ -1,4 +1,6 @@
 #import "orm.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 // Private stdio bridge for one dbtools invocation. The host command reads
 // trusted migration files, not SQL from HTTP requests. All commands in one

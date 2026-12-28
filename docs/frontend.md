@@ -12,7 +12,7 @@ app=.build/client-notes
 
 Open [the board](http://127.0.0.1:8000/board). Switch between English and Portuguese. Add a note in another tab, then choose **Refresh notes**. The client requests only the notes field. Note links open the server-rendered detail view. Generated components live in `resources/`. Keep the generated lockfile and use `npm ci` for repeatable builds.
 
-The [board controller](../starter/controller.vel) selects a locale and reads `lang/en.json` or `lang/pt.json`. `i18n.translate(locale, key)` rejects path syntax, checks the regional catalog, then the base language, then English. For example, `pt-PT` reads `pt-PT.json`, `pt.json` and `en.json` in order until the key is found. Both hyphen and underscore separate the language from its region. Catalog filenames are case-sensitive. Use exact top-level keys. Escape translated values in their output context. To render a trusted HTML catalog message with named fields, `i18n.message("pt-PT", "greeting", data)?` escapes values such as `{{user.name}}` before interpolation.
+The [board controller](../starter/controller.vel) selects a locale and reads `lang/en.json` or `lang/pt.json`. Use the [catalog helpers](#translation-catalogs) to choose a language, handle missing entries and format counts.
 
 [Inertia pages](../starter/inertia.vel) receive a component name, JSON props object, locale, title and description. The initial document uses escaped head metadata and an inert page-data element. The adapter escapes less-than signs inside that element so a note containing closing script markup stays text. Subsequent visits use JSON and `Vary: X-Inertia`. Component-matched partial reloads filter top-level properties using `X-Inertia-Partial-Data` or `X-Inertia-Partial-Except`. The adapter includes the errors object and preserves the original URL and query. A stale asset version returns 409 and `X-Inertia-Location`.
 
@@ -24,7 +24,26 @@ Use `npm run build:ssr` for a matched client and server bundle. Serve with `VELA
 
 The `X-Vela-SSR` response header reports `rendered` or `fallback` when rendering is configured. A missing executable, timeout, invalid response or size limit falls back to the client-side app. Both modes use the same head metadata. Use [head.vel](../starter/head.vel) for Open Graph, Twitter, canonical links and structured data.
 
-## Props and translation
+## HTML templates
+
+The [Vela renderer](../starter/template.vel) works without a JavaScript client. Pass a JSON object to `template.view("groups", data)?` to render `views/groups.html`. Use trusted view files and interpolate data as HTML text or quoted attributes. Fields are escaped once. A value containing `{{title}}` stays literal. Validate URL schemes separately and keep interpolated values out of scripts and CSS.
+
+```html
+{{?unread>=10}}Many unread messages{{:else}}Inbox{{/unread}}
+{{#groups}}
+  <h2>{{@iteration}}. {{name}}</h2>
+  {{#tags}}
+    <span title="{{@root.title}} / {{@parent.name}}">{{.}}</span>{{^@last}}, {{/@last}}
+  {{:else}}No tags for {{name}}.{{/tags}}
+{{:else}}No groups yet.{{/groups}}
+```
+
+* `{{?active}}` selects the first branch when the field is truthy. `{{^active}}` reverses the check. The optional `{{:else}}` branch handles the opposite case. Only the selected branch reads fields and partials.
+* Use `=` and `!=` for exact text and `<`, `<=`, `>` or `>=` for unsigned decimal integers through 18,446,744,073,709,551,615. Write expressions without spaces around the operator and close with the field name. For example, `{{?user.role!=guest}}Welcome{{/user.role}}`. Missing fields, invalid numbers and mismatched closing tags return a failure. Enforce permissions in the controller.
+* `{{#items}}` iterates an array. Inside a row, `{{.}}` prints the current value and `{{name}}` reads a row field. The empty branch uses the enclosing scope. Loop fields include zero-based `@index`, one-based `@iteration`, and the booleans `@first` and `@last`. Use `@parent.name` for the enclosing object and `@root.title` for the original document.
+* [Partials, components and layouts](http.md#templates) preserve the current scope. Sections and includes share a nesting limit of 16.
+
+## Inertia props
 
 The [Inertia module](../starter/inertia.vel) exposes these [protocol](https://laravel.com/inertia/docs/the-protocol) features before `inertia.page` builds its response.
 
@@ -33,7 +52,25 @@ The [Inertia module](../starter/inertia.vel) exposes these [protocol](https://la
 * `scroll("feed", pagination)?` adds pagination metadata and signals merge or prepend for `feed.data`. Pass JSON with `pageName`, `currentPage`, `nextPage` and `previousPage`. The adapter honors the client's reset header.
 * `encryptHistory()?` and `clearHistory()?` set the corresponding page flags. The client library implements browser-history behavior.
 
-`i18n.plural("pt", "notes", 2)?` uses the selected catalog's `notes.2` override if present, then `notes.other`. A missing translation falls back to the English catalog and its count rule. Use `{{count}}` for the integer. The starter includes English and European Portuguese examples. Integer rules also cover selected categories in `pt_BR`, `pt-BR`, `fr`, `pl`, `ru`, `uk`, `ar`, `cs`, `sk`, `ja`, `ko` and `zh`. Arabic supports `zero`, `one`, `two`, `few`, `many` and `other`. A regional request keeps its own plural rule when reading a base-language catalog. This is a limited set of integer choices. For more locales and fractional counts, extend the rules and test the relevant catalog.
+## Translation catalogs
+
+[`i18n.translate(locale, key)`](../starter/i18n.vel) looks up an exact top-level key. It drops one locale segment at a time, then tries English. For `zh-Hant-HK` it checks `lang/zh-Hant-HK.json`, `lang/zh-Hant.json`, `lang/zh.json` and `lang/en.json`. Locale names accept up to 64 ASCII letters, digits, hyphens and underscores. Each segment must be nonempty. Use case-sensitive filenames and keep the same separators as the request. To choose another fallback language call `i18n.translateWithFallback(locale, "board.title", "pt-PT")?`.
+
+Escape plain translations in their output context. For trusted HTML catalog entries, `i18n.message(locale, "greeting", data)?` escapes interpolated fields. A catalog can also supply separate messages for each count.
+
+```json
+{
+  "mail.0": "No messages for {{user.name}}",
+  "mail.one": "One message for {{user.name}}",
+  "mail.other": "{{count}} messages for {{user.name}}"
+}
+```
+
+Use `i18n.pluralMessage(locale, "mail", count, data)?` with a JSON object containing `user.name`. The renderer supplies `count` and rejects a conflicting field. Choose a fallback language with `i18n.pluralWithFallback(locale, "mail", count, data, "pt")?`. For a message that needs only the number, use `i18n.plural("pt", "notes", 2)?`.
+
+Each catalog tries an exact count, the locale's category, then `other` before moving to its parent. Regional requests keep their count rule when reading a parent. The fallback language uses its own rule. The starter includes English and European Portuguese examples. Integer rules also cover selected categories in `pt_BR`, `pt-BR`, `fr`, `pl`, `ru`, `uk`, `ar`, `cs`, `sk`, `ja`, `ko` and `zh`. Arabic supports `zero`, `one`, `two`, `few`, `many` and `other`. Fractional counts require separate rules.
+
+Run `python3 -B -m unittest test_template test_views` in `packages/vela-web` to check the compiled renderer and catalogs.
 
 ## Reproduce the browser checks
 

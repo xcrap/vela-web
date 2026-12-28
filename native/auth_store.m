@@ -1,5 +1,5 @@
 #import "auth_store.h"
-#import <CommonCrypto/CommonDigest.h>
+#import "auth_crypto.h"
 
 static int bindValue(sqlite3_stmt *stmt, int index, id value) {
     if ([value isKindOfClass:NSNumber.class])
@@ -50,8 +50,8 @@ NSArray *VAQuery(VAStore *db, const char *sql, NSArray *args) {
     return row;
 }
 
-static BOOL begin(VAStore *db) {
-    return sqlite3_open_v2(VWDatabase().fileSystemRepresentation, &db->local, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+static BOOL begin(VAStore *db, NSString *path) {
+    return sqlite3_open_v2(path.fileSystemRepresentation, &db->local, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
         sqlite3_busy_timeout(db->local, 2000) == SQLITE_OK &&
         sqlite3_exec(db->local, "PRAGMA foreign_keys = ON; BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
 }
@@ -59,7 +59,7 @@ static BOOL begin(VAStore *db) {
 // Keep mail invisible to the local delivery worker until the account change
 // has committed. An outbox insertion failure aborts that change on both stores.
 BOOL VAMail(VAStore *db, NSString *recipient, NSString *subject, NSString *body) {
-    if (!db->local && !begin(db)) return NO;
+    if (!db->local && !begin(db, VWDatabase())) return NO;
     VAStore mail = {.local = db->local};
     return VAQuery(&mail, "INSERT INTO _vx_mail(recipient,subject,body,state) SELECT ?,?,?,? WHERE ?",
                    @[recipient ?: @"", subject, body, VWProduction() ? @"private" : @"local", @(recipient != nil)]) != nil;
@@ -68,11 +68,16 @@ BOOL VAMail(VAStore *db, NSString *recipient, NSString *subject, NSString *body)
 // The same lock covers checking a session and changing the associated rows.
 id VATransaction(id (^body)(VAStore *db)) {
     if (!VWDatabase().length || !VWState() || VWState()[@"auth.unavailable"]) return nil;
+    return VAStoreTransaction(VWDatabase(), body);
+}
+
+// Offline maintenance uses the same database selection and commit boundary.
+id VAStoreTransaction(NSString *path, id (^body)(VAStore *db)) {
     const char *url = getenv("VELA_AUTH_DATABASE_URL");
     if (url) return VASharedTransaction([NSString stringWithUTF8String:url], body);
     VAStore db = {.now = time(NULL)};
     id result = nil;
-    if (begin(&db)) {
+    if (begin(&db, path)) {
         result = body(&db);
         if (result && sqlite3_exec(db.local, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
             result = nil;

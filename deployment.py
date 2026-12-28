@@ -1,14 +1,17 @@
-"""Generate reviewable Caddy and launchd files without loading any service."""
+"""Generate reviewable Caddy, systemd and launchd files without loading any service."""
 
 from pathlib import Path
 import plistlib
 import re
+import sys
 import tempfile
 
 
 def add_commands(commands):
-    service = commands.add_parser("service:plan", help="write Caddy and launchd files to a new directory")
+    service = commands.add_parser("service:plan", help="write Caddy, systemd and launchd files to a new directory")
     service.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+    service.add_argument("--manager", choices=("launchd", "systemd"),
+                         default="systemd" if sys.platform == "linux" else "launchd")
     service.add_argument("--socket", type=Path, required=True)
     service.add_argument("--origin", required=True)
     service.add_argument("--active", type=Path, help="stable private socket link used by the proxy during cutovers")
@@ -20,8 +23,8 @@ def add_commands(commands):
 
 
 def proxy(origin, socket):
-    if (not re.fullmatch(r"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?", origin)
-            or ".." in origin or len(origin) > 260):
+    match = re.fullmatch(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::([1-9][0-9]{0,4}))?", origin)
+    if not match or ".." in origin or len(origin) > 260 or int(match[1] or "443") > 65535:
         raise ValueError("Expected a lowercase HTTPS origin without a trailing slash")
     if len(socket.as_posix().encode()) >= 104 or not re.fullmatch(r"/[0-9a-zA-Z/_.-]+", str(socket)):
         raise ValueError("Choose a short, absolute socket path with simple ASCII names")
@@ -32,6 +35,34 @@ def proxy(origin, socket):
         header_up X-Forwarded-Proto https
     }}
 }}
+"""
+
+
+def unit(label, argv):
+    # Quote literal arguments without shell expansion, systemd environment
+    # expansion or specifier substitution. The launcher changes into the app.
+    def quote(arg):
+        if any(ord(c) < 32 or ord(c) == 127 for c in arg):
+            raise ValueError("Control characters in a service argument")
+        return '"' + arg.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+    command = " ".join(quote(arg) for arg in argv)
+    return f"""[Unit]
+Description=Vela Web {label}
+After=network.target
+
+[Service]
+Type=exec
+ExecStart={command}
+UMask=0077
+NoNewPrivileges=yes
+Restart=always
+RestartSec=10
+TimeoutStopSec=25
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
 """
 
 
@@ -60,9 +91,13 @@ def plan(args, app):
         (stage / "Caddyfile").write_text(caddy)
         for name, command in services.items():
             label = args.label + "." + name
+            argv = [str(app / "web"), *command, "--storage", str(storage)]
+            if args.manager == "systemd":
+                (stage / (label + ".service")).write_text(unit(label, argv))
+                continue
             config = {
                 "Label": label,
-                "ProgramArguments": [str(app / "web"), *command, "--storage", str(storage)],
+                "ProgramArguments": argv,
                 "WorkingDirectory": str(app),
                 "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 25,
                 "StandardOutPath": str(storage / (name + ".log")),

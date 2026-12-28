@@ -1,6 +1,13 @@
 #import "orm.h"
+#include <time.h>
 
 static NSString *const key = @"vela.orm.connection";
+
+static uint64_t nanoseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 
 @implementation VWConnection
 - (void)close {
@@ -28,9 +35,9 @@ static NSString *const key = @"vela.orm.connection";
     if (_failed) return vwDatabaseError(error, @"Roll back the failed transaction first");
     if (values.count > 128) return vwDatabaseError(error, @"Too many bound values");
     _statements++;
-    uint64_t start = _typedRows ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t start = _typedRows ? 0 : nanoseconds();
     id result = [self send:sql values:values read:read error:error];
-    if (!_typedRows) vwRecordQuery(self, read, !result, clock_gettime_nsec_np(CLOCK_MONOTONIC) - start, model, sql);
+    if (!_typedRows) vwRecordQuery(self, read, !result, nanoseconds() - start, model, sql);
     if (!result) {
         // Do not replay a failed write. Probe the session before the next
         // independent statement, preserving SQLite in-memory tables.

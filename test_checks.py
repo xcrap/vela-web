@@ -6,7 +6,7 @@ import json
 from threading import Thread
 import unittest
 
-from checks import check, request
+from checks import check, request, run_cases
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -59,6 +59,14 @@ class Cases(unittest.TestCase):
     def case(self, path="/data", method="GET", status=200, **fields):
         check(self.server.server_address, self.cookies,
               dict(method=method, path=path, status=status, **fields), self.saved)
+
+    def test_explicit_json_null(self):
+        self.case(method="POST", body=None)
+        _, _, headers, payload = self.server.calls[-1]
+        self.assertEqual(payload, b"null")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.case(method="POST")
+        self.assertEqual(self.server.calls[-1][-1], b"")
 
     def test_json_assertions_and_capture(self):
         self.case(jsonPath={"rows.0.enabled": True, "empty": None}, jsonCount={"$": 2, "rows": 1},
@@ -123,6 +131,41 @@ class Cases(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.case(**values)
         self.assertEqual(self.server.calls, [])
+
+    def test_session_switches_and_types(self):
+        run_cases(self.server.server_address, [
+            {"method": "GET", "path": "/go", "session": "user", "status": 303,
+             "expectCookies": {"example": "session"}},
+            {"method": "GET", "path": "/done", "session": "guest", "status": 200,
+             "expectCookies": {"example": False}, "jsonTypes": {"cookie": "null"}},
+            {"method": "GET", "path": "/done", "session": "user", "status": 200,
+             "expectCookies": {"example": False}, "jsonPath": {"cookie": "example=session"}},
+        ])
+        self.case(jsonTypes={"rows": "array", "rows.0.enabled": "boolean", "rows.0.id": "number"})
+        for fields in ({"jsonTypes": {"rows.0.enabled": "integer"}}, {"jsonTypes": {"absent": "null"}},
+                       {"containsInOrder": ["enabled", "rows"]}, {"expectCookies": {"missing": True}},
+                       {"head": {"title": "not HTML"}}, {"form": {"title": 1}}, {"form": {}, "body": {}}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.case(**fields)
+
+    def test_database_conditions_require_real_columns(self):
+        import sqlite3
+        from contextlib import closing
+        from pathlib import Path
+        import tempfile
+        from fixture_assertions import database
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "data.sqlite3"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE notes (id INTEGER, body TEXT)")
+                db.execute("INSERT INTO notes VALUES(1, NULL)")
+            database(path, [{"table": "notes", "where": {"body": None}, "exists": True}])
+            for bad in ({"table": "other", "count": 0}, {"table": "notes", "where": {"no": 1}, "exists": False},
+                        {"table": "notes", "count": True}, {"table": "notes", "count": 1, "exists": True},
+                        {"table": "notes", "where": {"id": 2**64}, "count": 0}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    database(path, [bad])
 
     def test_original_request_helper(self):
         response, text = request(self.server.server_address, self.cookies, "POST", "/data", {"item": 1}, {"X-A": "a"})

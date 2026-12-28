@@ -54,7 +54,7 @@ CONTENT = ("migrations", "views", "public", "lang", "config", "database", "ssr")
 def management(stage):
     runtime = stage / "runtime"
     runtime.mkdir()
-    for module in ("build", "cli", "dbtools", "dbschema", "deployment", "development", "migrations", "openapi", "release",
+    for module in ("auth_rotate", "build", "cli", "dbtools", "dbschema", "deployment", "development", "migrations", "openapi", "release",
                    "services", "snapshots", "switch", "transport"):
         shutil.copyfile(HERE / (module + ".py"), runtime / (module + ".py"))
     (runtime / "service").mkdir()
@@ -102,7 +102,7 @@ def build(app, output):
             if folder == "config":
                 # Never bundle environment files or arbitrary local credentials.
                 (stage / folder).mkdir()
-                for filename in ("processes.json", "openapi.json"):
+                for filename in ("processes.json", "openapi.json", "cors.json"):
                     commands = source / filename
                     if commands.is_file():
                         shutil.copyfile(commands, stage / folder / commands.name)

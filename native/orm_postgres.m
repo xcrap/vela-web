@@ -1,9 +1,17 @@
 #import "orm.h"
 #import "web.h"
 
-#if __has_include("/opt/homebrew/opt/libpq/include/libpq-fe.h")
+#if defined(__linux__) && __has_include(<postgresql/libpq-fe.h>)
+#include <postgresql/libpq-fe.h>
+#define VW_LIBPQ "libpq.so.5"
+#elif defined(__APPLE__) && __has_include("/opt/homebrew/opt/libpq/include/libpq-fe.h")
 #include "/opt/homebrew/opt/libpq/include/libpq-fe.h"
+#define VW_LIBPQ "/opt/homebrew/opt/libpq/lib/libpq.dylib"
+#endif
+
+#ifdef VW_LIBPQ
 #include <dlfcn.h>
+#include <limits.h>
 
 #define LOAD(name) __typeof__(&name) name = dlsym(lib, #name); \
     if (!name) return vwDatabaseError(error, @"Incompatible libpq")
@@ -12,7 +20,7 @@ id vwPostgres(VWConnection *connection, NSString *sql, NSArray *values, BOOL rea
     static void *lib;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        lib = dlopen("/opt/homebrew/opt/libpq/lib/libpq.dylib", RTLD_LOCAL | RTLD_NOW);
+        lib = dlopen(VW_LIBPQ, RTLD_LOCAL | RTLD_NOW);
     });
     if (!lib) return vwDatabaseError(error, @"Could not open libpq");
     LOAD(PQconnectdbParams); LOAD(PQstatus); LOAD(PQfinish);
@@ -48,7 +56,7 @@ id vwPostgres(VWConnection *connection, NSString *sql, NSArray *values, BOOL rea
         connection.releaseHandle = ^{ PQfinish(db); };
     }
     const char *args[128];
-    int lengths[128], formats[128] = {0};
+    int lengths[128] = {0}, formats[128] = {0};
     Oid types[128] = {0};
     BOOL typed = connection.typedRows;
     for (NSUInteger i = 0; i < values.count; i++) {
@@ -105,6 +113,10 @@ id vwPostgres(VWConnection *connection, NSString *sql, NSArray *values, BOOL rea
 }
 #else
 id vwPostgres(VWConnection *connection, NSString *sql, NSArray *values, BOOL read, NSString **error) {
+#ifdef __linux__
+    return vwDatabaseError(error, @"Install libpq-dev and rebuild to enable PostgreSQL");
+#else
     return vwDatabaseError(error, @"Install Homebrew libpq and rebuild to enable PostgreSQL");
+#endif
 }
 #endif

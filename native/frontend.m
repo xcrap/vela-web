@@ -1,5 +1,6 @@
 #import "transport.h"
-#import <CommonCrypto/CommonDigest.h>
+#import "auth_crypto.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,8 +20,15 @@ static NSData *asset(NSString *name) {
     NSData *data = nil;
     struct stat s;
     if (!fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_size > 0 && s.st_size <= 4 * 1024 * 1024) {
-        NSFileHandle *handle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
-        data = [handle readDataOfLength:(NSUInteger)s.st_size];
+        size_t size = (size_t)s.st_size, used = 0;
+        NSMutableData *buffer = [NSMutableData dataWithLength:size];
+        while (used < size) {
+            ssize_t n = read(fd, (uint8_t *)buffer.mutableBytes + used, size - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            used += (size_t)n;
+        }
+        if (used == size) data = buffer;
     }
     close(fd);
     return data;

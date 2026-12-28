@@ -1,6 +1,6 @@
 # Portable Vela Web
 
-Use this application on Linux ARM64 or Apple Silicon. See the [framework guide](README.md) for the macOS starter with account management and release bundles.
+Use this application on Linux ARM64 or Apple Silicon. See the [framework guide](README.md) for the starter with account management and release bundles on both platforms.
 
 Build a local MVC app with native Vela routes, controllers, views and SQLite queries. The [example](example/) is a working notebook. Add notes in a browser, follow a note's permalink, or use the JSON API.
 

@@ -15,50 +15,87 @@ fn marker(source: string, start: u64, byte: u64) -> u64 {
     return source.len
 }
 
-// Find the matching close, ignoring complete nested sections.
-fn closeAt(source: string, start: u64) -> u64 {
-    depth = 0
+fn opens(kind: u64) -> bool {
+    return kind == '#' || kind == '^' || kind == '?' || kind == '+'
+}
+
+struct Section {
+    body: string
+    alternate: string
+    after: u64
+}
+
+// Match nested delimiters even in an unused branch. Reading fields and
+// including partials happens only for the branch that actually renders.
+fn section(source: string, start: u64, kind: u64, key: string, depth: u64) -> Result<Section> {
+    if depth > 16 { return failure("Too many nested template sections") }
+    closing = slice(key, 0, fields.operatorAt(key))?
+    if closing == "" { return failure("Missing section name") }
+    split = source.len
+    alternate = start
     i = start
     while i < source.len {
         open = marker(source, i, '{')
-        if open + 2 >= source.len { return source.len }
-        kind = source[open + 2]
-        if kind == '/' {
-            if depth == 0 { return open }
-            depth = depth - 1
-        } else if kind == '#' || kind == '^' || kind == '?' || kind == '+' {
-            depth = depth + 1
-        }
+        if open == source.len { return failure("Missing close for " + key) }
         end = marker(source, open + 2, '}')
+        if end == source.len || end == open + 2 { return failure("Invalid template field") }
+        token = source[open + 2]
         i = end + 2
+        if token == '/' {
+            if slice(source, open + 3, end)? != closing { return failure("Missing close for " + key) }
+            if split == source.len {
+                split = open
+                alternate = open
+            }
+            return success(Section(slice(source, start, split)?, slice(source, alternate, open)?, i))
+        } else if token == ':' {
+            if kind == '+' || split != source.len || slice(source, open + 3, end)? != "else" {
+                return failure("Unexpected template branch")
+            }
+            split = open
+            alternate = i
+        } else if opens(token) {
+            nested = section(source, i, token, slice(source, open + 3, end)?, depth + 1)?
+            i = nested.after
+        }
     }
-    return source.len
+    return failure("Missing close for " + key)
 }
 
-fn section(kind: u64, content: string, data: string, key: string, depth: u64) -> Result {
-    if kind == '+' {
-        if !valid(key) { return failure("Invalid component name") }
-        frame = readFile("views/" + key + ".html")?
-        return compose(frame, content, data, depth)
-    }
-    if kind != '#' {
-        if fields.matches(data, key)? == (kind == '?') { return renderBlock(content, data, depth) }
-        return success("")
-    }
-    value = fields.read(data, key, true)?
-    if value.len == 0 || value[0] != '[' { return failure("Expected an array for " + key) }
+// Walk a validated JSON array once. Keep each raw value intact so a string
+// containing object syntax stays a string, and the next delimiter tells us last.
+fn each(block: Section, s: fields.Scope, key: string, depth: u64) -> Result {
+    array = fields.resolve(s, key, true)?
+    if array.len == 0 || array[0] != '[' { return failure("Expected an array for " + key) }
+    i = json.skip(array, 1)
+    if i == array.len - 1 { return renderIn(block.alternate, s, depth) }
     html = ""
-    i = 0
-    row = json.at(value, i)
-    while row.ok {
-        html = html + renderBlock(content, row.value, depth)?
-        i = i + 1
-        row = json.at(value, i)
+    index = 0
+    while i < array.len {
+        end = json.next(array, i)
+        if end == 0 { return failure("Invalid array value") }
+        separator = json.skip(array, end)
+        last = separator == array.len - 1
+        row = fields.Scope(slice(array, i, end)?, s.root, s.data, index, last)
+        html = html + renderIn(block.body, row, depth)?
+        i = json.skip(array, separator + 1)
+        index = index + 1
     }
     return success(html)
 }
 
-fn renderBlock(source: string, data: string, depth: u64) -> Result {
+fn expand(block: Section, kind: u64, key: string, s: fields.Scope, depth: u64) -> Result {
+    if kind == '+' {
+        if !valid(key) { return failure("Invalid component name") }
+        frame = readFile("views/" + key + ".html")?
+        return composeIn(frame, block.body, s, depth)
+    }
+    if kind == '#' { return each(block, s, key, depth) }
+    if fields.condition(s, key)? == (kind == '?') { return renderIn(block.body, s, depth) }
+    return renderIn(block.alternate, s, depth)
+}
+
+fn renderIn(source: string, s: fields.Scope, depth: u64) -> Result {
     if depth > 16 { return failure("Too many nested template sections") }
     html = ""
     i = 0
@@ -74,24 +111,22 @@ fn renderBlock(source: string, data: string, depth: u64) -> Result {
             include = slice(source, open + 3, end)?
             if !valid(include) { return failure("Invalid include") }
             part = readFile("views/" + include + ".html")?
-            html = html + renderBlock(part, data, depth + 1)?
-        } else if kind == '#' || kind == '^' || kind == '?' || kind == '+' {
+            html = html + renderIn(part, s, depth + 1)?
+        } else if opens(kind) {
             key = slice(source, open + 3, end)?
-            equals = fields.cut(key, '=')
-            closing = slice(key, 0, equals)?
-            close = closeAt(source, i)
-            stop = marker(source, close + 2, '}')
-            if stop == source.len || slice(source, close + 3, stop)? != closing {
-                return failure("Missing close for " + key)
-            }
-            html = html + section(kind, slice(source, i, close)?, data, key, depth + 1)?
-            i = stop + 2
+            block = section(source, i, kind, key, depth + 1)?
+            html = html + expand(block, kind, key, s, depth + 1)?
+            i = block.after
         } else {
             key = slice(source, open + 2, end)?
-            html = html + escapeHtml(fields.read(data, key, false)?)
+            html = html + escapeHtml(fields.resolve(s, key, false)?)
         }
     }
     return success(html)
+}
+
+fn renderBlock(source: string, data: string, depth: u64) -> Result {
+    return renderIn(source, fields.scope(data), depth)
 }
 
 fn render(source: string, data: string) -> Result {
@@ -113,6 +148,10 @@ fn layout(parent: string, child: string, data: string) -> Result {
 }
 
 fn compose(source: string, child: string, data: string, depth: u64) -> Result {
+    return composeIn(source, child, fields.scope(data), depth)
+}
+
+fn composeIn(source: string, child: string, s: fields.Scope, depth: u64) -> Result {
     if depth > 16 { return failure("Too many nested template sections") }
     slot = "{{@content}}"
     i = 0
@@ -120,9 +159,9 @@ fn compose(source: string, child: string, data: string, depth: u64) -> Result {
         open = marker(source, i, '{')
         if open + slot.len > source.len { return failure("Missing content slot") }
         if slice(source, open, open + slot.len)? == slot {
-            head = renderBlock(slice(source, 0, open)?, data, depth)?
-            body = renderBlock(child, data, depth)?
-            tail = renderBlock(slice(source, open + slot.len, source.len)?, data, depth)?
+            head = renderIn(slice(source, 0, open)?, s, depth)?
+            body = renderIn(child, s, depth)?
+            tail = renderIn(slice(source, open + slot.len, source.len)?, s, depth)?
             return success(head + body + tail)
         }
         i = open + 2

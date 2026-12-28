@@ -31,7 +31,7 @@ static BOOL matches(id value, NSDictionary *schema, int depth) {
         NSDictionary *fields = schema[@"properties"];
         NSArray *required = schema[@"required"];
         if (![fields isKindOfClass:NSDictionary.class] || ![required isKindOfClass:NSArray.class] ||
-            (__bridge CFTypeRef)schema[@"additionalProperties"] != kCFBooleanFalse ||
+            !isBoolean(schema[@"additionalProperties"]) || [schema[@"additionalProperties"] boolValue] ||
             required.count != fields.count || fields.count > 256) return NO;
         if (value && (![value isKindOfClass:NSDictionary.class] || [value count] != fields.count)) return NO;
         for (NSString *key in fields) {

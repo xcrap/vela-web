@@ -12,7 +12,7 @@ app=.build/field-team
 ./vela web serve "$app"
 ```
 
-Add `--typed` to `web new` to include the checked request pipeline and feed. These options use the full macOS starter.
+Add `--typed` to `web new` to include the checked request pipeline and feed. These options use the full starter on Apple Silicon or [Linux ARM64](../LINUX.md).
 
 For the [browser suite](testing.md#browser-checks), install Playwright and Chromium in your development environment. The scaffold includes [a synthetic owner workflow](../teams/browser.json) at `tests/browser/teams.json`. Run `./vela web suite "$app" --jobs 2 --browser` to exercise account creation, team setup and recording an invoice payment in a fresh database. The regular `web test` command only runs HTTP fixtures.
 

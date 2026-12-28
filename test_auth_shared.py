@@ -229,6 +229,22 @@ class SharedAuth(AuthHarness):
         self.assertEqual(self.sql("SELECT email FROM vela_auth.auth_users WHERE verified_at IS NULL"), "new@example.org")
         self.assertEqual(self.sql("SELECT count(*) FROM vela_auth.auth_codes"), "0")
 
+    def test_shared_authenticator_migration(self):
+        session = self.register()
+        _, setup = self.request(200, BASE + "/enroll", *session, PASSWORD)
+        code = totp(setup["secret"], int(time.time()) // 30)
+        self.peer.request(200, BASE + "/confirm", *session, {"code": code})
+        self.assertEqual(self.rewrap(), {"store": "postgresql", "mode": "plan", "confirmed": 1,
+                                         "pending": 0, "needs_rewrap": 1, "updated": 0})
+        self.rewrap(apply=True, previous=False, fail=True)
+        self.assertEqual(self.rewrap(apply=True)["updated"], 1)
+        self.assertEqual(self.rewrap(previous=False)["needs_rewrap"], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM auth_factors").fetchone(), (0,))
+        self.rotate(previous=False)
+        cookie, _ = self.request(202, "/auth/login", *self.session(), ACCOUNT)
+        code = totp(setup["secret"], int(time.time()) // 30 + 1)
+        self.request(200, BASE + "/challenge", *self.session(cookie), {"code": code})
+
     def test_cross_host_challenge(self):
         peer = self.peer
         session = self.register()

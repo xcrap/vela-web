@@ -1,9 +1,7 @@
 #import "transport.h"
-#include <crt_externs.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <poll.h>
-#include <spawn.h>
+#include "web_spawn.h"
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,7 +25,7 @@ static NSDictionary *plan(id item, NSString *database, NSDictionary *programs) {
     if ([item[@"kind"] isEqual:@"job"] && database.length) {
         char path[PATH_MAX];
         uint32_t size = sizeof path;
-        if (_NSGetExecutablePath(path, &size)) return nil;
+        if (VWExecutablePath(path, size)) return nil;
         return @{@"args":@[@(path), @"--job-stdin", name, @"", database], @"input":input, @"job":@YES};
     }
     if (![item[@"kind"] isEqual:@"process"]) return nil;
@@ -50,12 +48,15 @@ static pid_t startProcess(NSDictionary *item, int pipes[3][2]) {
         posix_spawn_file_actions_destroy(&files);
         return -1;
     }
-    int error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP) ||
+    int error = posix_spawnattr_setflags(&attrs, VWSpawnFlags | POSIX_SPAWN_SETPGROUP) ||
         posix_spawnattr_setpgroup(&attrs, 0);
     for (int i = 0; i < 3 && !error; i++)
         error = posix_spawn_file_actions_adddup2(&files, pipes[i][i != 0], i);
     pid_t pid = -1;
-    if (!error) error = posix_spawn(&pid, argv[0], &files, &attrs, argv, item[@"job"] ? *_NSGetEnviron() : env);
+#ifdef __linux__
+    if (!error) error = posix_spawn_file_actions_addclosefrom_np(&files, 3);
+#endif
+    if (!error) error = posix_spawn(&pid, argv[0], &files, &attrs, argv, item[@"job"] ? VWEnvironment : env);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&files);
     return error ? -1 : pid;

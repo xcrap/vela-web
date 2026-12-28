@@ -23,6 +23,8 @@ def add_commands(commands, *, packaged=False):
         watch.add_argument("--port", type=int, default=8000)
         package = commands.add_parser("package:new", help="create a local Vela provider")
         package.add_argument("directory", type=Path)
+        package.add_argument("--service", metavar="TYPE", help="generate a typed service record and factory")
+        package.add_argument("--lifetime", choices=("scoped", "singleton", "transient"))
         install = commands.add_parser("package:add", help="copy a reviewed provider into an app")
         install.add_argument("app", type=Path)
         install.add_argument("directory", type=Path)
@@ -83,14 +85,24 @@ def provider_name(name):
     return name
 
 
-def new_provider(directory):
+def new_provider(directory, service=None, lifetime=None):
     name = provider_name(directory.name)
-    directory.mkdir(parents=True)
-    (directory / "vela-web.json").write_text(json.dumps({"provider": name, "version": "1.0.0", "requires": {}}) + "\n")
-    (directory / f"{name}.vel").write_text(f'''import context
+    manifest = {"provider": name, "version": "1.0.0", "requires": {}}
+    if service is not None:
+        import provider_services
+        spec = {"type": service, "lifetime": lifetime or "scoped"}
+        code = provider_services.scaffold(name, provider_services.service(spec, {}))
+        manifest["service"] = spec
+    elif lifetime is not None:
+        raise ValueError("Use --lifetime with --service TYPE")
+    else:
+        code = f'''import context
 
 fn register() -> Result {{
     return context.bind("{name}", context.configValue("{name.upper()}", "ready"))
 }}
-''')
+'''
+    directory.mkdir(parents=True)
+    (directory / "vela-web.json").write_text(json.dumps(manifest) + "\n")
+    (directory / f"{name}.vel").write_text(code)
     print(f"Created {directory}")

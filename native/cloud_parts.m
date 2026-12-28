@@ -56,7 +56,7 @@ vx_result vx_ext_cloudPart(const char *path, const char *upload, uint64_t number
         if (!VWCloudKey(key) || !identifier) return vx_error("Invalid object key or upload ID");
         if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
         if (!number || number > maxParts || !n || n > maxPart) return vx_error("Invalid part number or size");
-        NSString *query = [NSString stringWithFormat:@"partNumber=%llu&uploadId=%@", number, identifier];
+        NSString *query = [NSString stringWithFormat:@"partNumber=%llu&uploadId=%@", (unsigned long long)number, identifier];
         NSMutableDictionary *headers = [NSMutableDictionary dictionary];
         // The Vela caller keeps this borrowed buffer alive until transfer returns.
         NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:n freeWhenDone:NO];

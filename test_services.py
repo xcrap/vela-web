@@ -1,6 +1,7 @@
 """Compile the service API, run real job handlers, and use loopback-only relays."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stdout
 import io
 import json
@@ -53,13 +54,15 @@ class Redis(socketserver.StreamRequestHandler):
         self.server.commands.append(fields)
         op, key, *args = fields
         values = self.server.values
-        if op == b"SET":
+        if op == b"SET" and args[-1] == b"NX" and key in values:
+            self.wfile.write(b"$-1\r\n")
+        elif op == b"SET":
             values[key] = args[0]
             self.wfile.write(b"+OK\r\n")
         elif op == b"DEL":
             self.wfile.write(b":1\r\n" if values.pop(key, None) is not None else b":0\r\n")
         elif key in values:
-            data = values[key]
+            data = values.pop(key) if op == b"GETDEL" else values[key]
             self.wfile.write(b"$%d\r\n%s\r\n" % (len(data), data))
         else:
             self.wfile.write(b"$-1\r\n")
@@ -110,10 +113,38 @@ fn main() {
     if op == "stop" { services.unschedule(db, "notify")? }
     if op == "inbox" { print(services.notifications(db, arg(3))?) }
     if op == "read" { services.markRead(db, arg(3), 1)? }
+    if op == "unread" { print(services.unread(db, arg(3))?) }
+    if op == "unreadCount" { print(services.unreadCount(db, arg(3))?) }
+    if op == "readAll" { services.markAllRead(db, arg(3))? }
+    if op == "markUnread" { services.markUnread(db, arg(3), 1)? }
     if op == "mail" { services.mail(db, "staff@example.test", arg(3), "Body line")? }
     if op == "set" { services.put(db, "key", arg(3), 120)? }
     if op == "badTTL" { services.put(db, "key", arg(3), 0)? }
     if op == "get" { print(services.get(db, "key")?) }
+    if op == "add" { print(services.add(db, "key", arg(3), 120)?) }
+    if op == "pull" { print(services.pull(db, "key")?) }
+    if op == "remember" || op == "redisRemember" {
+        value = arg(3)
+        if op == "remember" {
+            print(services.remember(db, "key", 120, fn[value]() {
+                if value == "fail" { return failure("loader failed") }
+                return success(value)
+            })?)
+        } else {
+            print(services.redisRemember("demo", "key", 120, fn[value]() {
+                if value == "fail" { return failure("loader failed") }
+                return success(value)
+            })?)
+        }
+    }
+    if op == "race" {
+        print(services.remember(db, "key", 120, fn[db]() {
+            services.put(db, "key", "changed", 60)?
+            return success("old")
+        })?)
+    }
+    if op == "redisAdd" { print(services.redisAdd("demo", "key", arg(3), 120)?) }
+    if op == "redisPull" { print(services.redisPull("demo", "key")?) }
     if op == "del" { services.forget(db, "key")? }
     if op == "redisSet" { services.redisPut("demo", arg(3), arg(4), 3600)? }
     if op == "redisGet" { print(services.redisGet("demo", arg(3))?) }
@@ -231,6 +262,23 @@ class Services(unittest.TestCase):
         self.invoke("stop")
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM _vx_schedules").fetchone(), (0,))
 
+    def test_unread_recipient_scope(self):
+        with self.db:
+            self.db.executemany("INSERT INTO _vx_notifications(recipient,message) VALUES ('ana',?)",
+                                [(str(i),) for i in range(101)])
+            self.db.execute("INSERT INTO _vx_notifications(recipient,message) VALUES ('rui','private')")
+        self.assertEqual(self.invoke("unreadCount", "ana"), "101")
+        rows = json.loads(self.invoke("unread", "ana"))
+        self.assertEqual([x["message"] for x in rows], [str(i) for i in range(100, 0, -1)])
+        self.invoke("readAll", "ana")
+        self.assertEqual(self.invoke("unreadCount", "rui"), "1")
+        self.invoke("markUnread", "rui")
+        self.assertEqual(self.invoke("unread", "ana"), "[]")
+        self.invoke("markUnread", "ana")
+        self.assertEqual(json.loads(self.invoke("unread", "ana"))[0]["id"], 1)
+        self.invoke("read", "ana")
+        self.assertEqual(self.invoke("unreadCount", "ana"), "0")
+
     def test_leases_and_failed_jobs(self):
         self.invoke("push", "hello")
         first = services.reserve(self.db)
@@ -275,6 +323,34 @@ class Services(unittest.TestCase):
         self.cli("cache:clear")
         self.invoke("get", error="cache miss")
 
+    def cache_claims(self, add, pull, remember):
+        self.invoke(remember, "fail", error="loader failed")
+        self.invoke(pull, error="cache miss")
+        self.assertEqual(self.invoke(remember, ""), "")
+        self.assertEqual(self.invoke(remember, "fail"), "")
+        self.assertEqual(self.invoke(add, "replacement"), "false")
+        self.assertEqual(self.invoke(pull), "")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            values = ["one", "two", "three", "four"]
+            claims = list(pool.map(lambda value: self.invoke(add, value), values))
+            self.assertCountEqual(claims, ["true", "false", "false", "false"])
+            winner = values[claims.index("true")]
+            reads = list(pool.map(lambda _: subprocess.run([self.program, pull, self.database],
+                              capture_output=True, timeout=10, text=True), values))
+            self.assertEqual([r.stdout.strip() for r in reads if not r.returncode], [winner])
+            self.assertEqual([r.stderr.strip() for r in reads if r.returncode], ["cache miss"] * 3)
+
+    def test_cache_claims(self):
+        self.cache_claims("add", "pull", "remember")
+        self.assertEqual(self.invoke("race"), "changed")
+        with self.db:
+            self.db.execute("UPDATE _vx_cache SET expires_at=unixepoch()")
+        self.assertEqual(self.invoke("add", "fresh"), "true")
+        self.assertEqual(self.invoke("pull"), "fresh")
+        with self.db:
+            self.db.execute("DROP TABLE _vx_cache")
+        self.invoke("remember", "fail", error="no such table")
+
     def test_redis_protocol(self):
         with patch.dict(os.environ, VELA_REDIS_PORT=""):
             self.invoke("redisGet", "key", error="VELA_REDIS_PORT")
@@ -288,6 +364,7 @@ class Services(unittest.TestCase):
             self.assertEqual(self.invoke("redisGet", key), "")
             self.invoke("redisDel", key)
             self.invoke("redisGet", key, error="cache miss")
+            self.cache_claims("redisAdd", "redisPull", "redisRemember")
             server.values[b"vela:4:demo:bad"] = b"bad\x00data"
             self.invoke("redisGet", "bad", error="UTF-8")
 
@@ -295,7 +372,8 @@ class Services(unittest.TestCase):
     def test_local_redis(self):
         # Never use an existing Redis instance. Require this child's own
         # readiness message before exposing the selected port to the test.
-        binary = Path(os.environ["VELA_TEST_REDIS_SERVER"]).resolve(strict=True)
+        # Redis may dispatch by argv[0] through a symlink on Debian.
+        binary = Path(os.environ["VELA_TEST_REDIS_SERVER"]).absolute()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = str(sock.getsockname()[1])
@@ -321,6 +399,7 @@ class Services(unittest.TestCase):
                             self.assertTrue(0 < int(reader.readline()[1:]) <= 3600)
                     self.invoke("redisDel", "key")
                     self.invoke("redisGet", "key", error="cache miss")
+                    self.cache_claims("redisAdd", "redisPull", "redisRemember")
             finally:
                 if server.poll() is None:
                     server.terminate()

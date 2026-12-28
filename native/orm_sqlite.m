@@ -1,4 +1,5 @@
 #import "orm.h"
+#include <math.h>
 #include <sqlite3.h>
 
 static id column(sqlite3_stmt *stmt, int index) {

@@ -30,6 +30,7 @@ id vwWatch(VWConnection *connection, NSString *op, NSString *model, NSString **e
 id vwMutation(VWConnection *connection, NSString *op, NSString *model, id fields, NSArray *filters, id result) {
     if (![result longLongValue]) return result;
     NSString *event = [op hasPrefix:@"insert"] ? @"created" : [op isEqual:@"delete"] ? @"deleted" : @"updated";
+    if ([op isEqual:@"upsert"]) event = @"upserted";
     id key = [fields isKindOfClass:NSDictionary.class] ? fields[@"id"] : nil;
     for (NSArray *pair in filters) {
         if ([pair[0] isEqual:@"id"] && [pair[1] isEqual:@"="]) key = pair[2];

@@ -2,6 +2,16 @@ import json
 import web
 
 extern fn inspectRoute(pattern: string)
+extern fn routeMatched(method: string, pattern: string)
+extern fn currentPattern() -> string
+
+fn current() -> string {
+    return currentPattern()
+}
+
+fn is(pattern: string) -> bool {
+    return pattern != "" && current() == pattern
+}
 
 struct Router {
     method: string
@@ -21,8 +31,51 @@ fn endOfSegment(path: string, start: u64) -> u64 {
     return i
 }
 
-// Walk the two paths together. Braces capture exactly one nonempty segment.
+// A terminal {*key} captures a nonempty tail of whole path segments.
+// Incoming path separators have already been checked by the HTTP adapter.
+fn tailKey(pattern: string, start: u64) -> Result {
+    if start + 3 >= pattern.len || pattern[start] != '{' || pattern[start + 1] != '*' ||
+        pattern[pattern.len - 1] != '}' { return failure("Invalid trailing route parameter") }
+    key = slice(pattern, start + 2, pattern.len - 1)?
+    if !validKey(key) { return failure("Invalid route key") }
+    return success(key)
+}
+
+fn validKey(key: string) -> bool {
+    if key == "" || key[0] >= '0' && key[0] <= '9' { return false }
+    for c in key {
+        if c != '_' && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+            !(c >= '0' && c <= '9') { return false }
+    }
+    return true
+}
+
+// Check the complete pattern, after nested groups have added their prefixes.
+fn validatePattern(pattern: string) -> Result {
+    if pattern == "" || pattern[0] != '/' { return failure("Expected a local route") }
+    if !contains(pattern, "{") && !contains(pattern, "}") { return success("") }
+    seen = "|"
+    start = 1
+    while start < pattern.len {
+        end = endOfSegment(pattern, start)
+        part = slice(pattern, start, end)?
+        if contains(part, "{") || contains(part, "}") {
+            if part.len < 3 || part[0] != '{' || part[part.len - 1] != '}' {
+                return failure("Expected a whole route parameter")
+            }
+            key = slice(part, 1, part.len - 1)?
+            if part[1] == '*' { key = tailKey(pattern, start)? }
+            if !validKey(key) { return failure("Invalid route key") }
+            if contains(seen, "|" + key + "|") { return failure("Duplicate route parameter " + key) }
+            seen = seen + key + "|"
+        }
+        start = end + 1
+    }
+    return success("")
+}
+
 fn capture(pattern: string, path: string) -> Result {
+    validatePattern(pattern)?
     if !contains(pattern, "{") {
         if pattern == path { return success("{}") }
         return failure("no match")
@@ -34,6 +87,13 @@ fn capture(pattern: string, path: string) -> Result {
         end = endOfSegment(pattern, a)
         stop = endOfSegment(path, b)
         if end == a || stop == b { return failure("empty segment") }
+        if end > a + 1 && pattern[a] == '{' && pattern[a + 1] == '*' {
+            key = tailKey(pattern, a)?
+            tail = slice(path, b, path.len)?
+            if contains(tail, "//") || tail[tail.len - 1] == '/' { return failure("empty segment") }
+            if params != "{" { params = params + "," }
+            return success(params + json.quote(key) + ":" + json.quote(tail) + "}")
+        }
         value = slice(path, b, stop)?
         if pattern[a] == 123 && pattern[end - 1] == 125 && end - a > 2 {
             key = slice(pattern, a + 1, end - 1)?
@@ -52,13 +112,15 @@ fn capture(pattern: string, path: string) -> Result {
 fn route(router: Router, method: string, pattern: string) -> Router {
     next = router
     if router.method == "--routes" {
+        valid = validatePattern(pattern)
+        if !valid.ok { fail(valid.error + " in " + pattern) }
         print(method + "\t" + pattern)
         return next
     }
     match = capture(pattern, router.path)
     next.matched = match.ok && router.method == method
     if next.matched {
-        inspectRoute(pattern)
+        routeMatched(method, pattern)
         next.params = match.value
     } else if match.ok {
         if next.allow != "" { next.allow = next.allow + ", " }
@@ -111,5 +173,27 @@ fn group(path: string, prefix: string) -> bool {
 extern fn webPath(pattern: string, parameters: string) -> Result
 
 fn path(pattern: string, parameters: string) -> Result {
-    return webPath(pattern, parameters)
+    validatePattern(pattern)?
+    if !contains(pattern, "{*") { return webPath(pattern, parameters) }
+    start = pattern.len
+    while start > 0 && pattern[start - 1] != '/' { start = start - 1 }
+    if start == 0 { return failure("Expected a local route") }
+    key = tailKey(pattern, start)?
+    result = ""
+    if start > 1 {
+        prefix = slice(pattern, 0, start - 1)?
+        if contains(prefix, "{*") { return failure("Only the last segment can be a wildcard") }
+        result = webPath(prefix, parameters)?
+    }
+    tail = json.getString(parameters, key)?
+    if tail.len > 2048 { return failure("Route path exceeds the request target limit") }
+    i = 0
+    while i <= tail.len {
+        end = endOfSegment(tail, i)
+        part = slice(tail, i, end)?
+        result = result + webPath("/{part}", "{\"part\":" + json.quote(part) + "}")?
+        if result.len > 2048 { return failure("Route path exceeds the request target limit") }
+        i = end + 1
+    }
+    return success(result)
 }

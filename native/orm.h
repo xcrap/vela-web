@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 
+#include <string.h>
 #include "vela.h"
 
 // One database connection per host worker. A transaction pins its destination.
@@ -59,6 +60,7 @@ NSString *vwIdentifier(id name, BOOL mysql);
 NSString *vwBind(NSMutableArray *values, id value, BOOL postgres);
 id vwParse(NSString *text);
 id vwInsertRows(VWConnection *connection, NSString *table, NSArray *rows, NSString **error);
+id vwUpsert(VWConnection *connection, NSString *table, NSArray *args, NSString **error);
 id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutableArray *clauses,
             NSMutableArray *values, NSString *token, uint64_t size, NSString **error);
 id vwWatch(VWConnection *connection, NSString *op, NSString *model, NSString **error);

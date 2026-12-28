@@ -49,10 +49,10 @@ static NSDictionary *fetchGroups(VWConnection *db, VWRelation *plan, NSDictionar
                 return vwDatabaseError(error, @"Eager result exceeds 1000 rows. Use a smaller page");
             remaining -= rows.count;
             for (NSDictionary *row in rows) {
-                NSString *key = keyText(row[plan.counted || plan.columns ? @"__vw_owner" : plan.target]);
+                NSString *key = keyText(row[plan.aggregate || plan.columns ? @"__vw_owner" : plan.target]);
                 if (!key) return vwDatabaseError(error, @"Missing relation key");
-                if (plan.counted) {
-                    byKey[key] = row[@"__vw_count"];
+                if (plan.aggregate) {
+                    byKey[key] = row[@"__vw_value"];
                 } else {
                     if (!byKey[key]) byKey[key] = [NSMutableArray array];
                     if (!plan.single || ![byKey[key] count]) [byKey[key] addObject:row];
@@ -76,8 +76,11 @@ static BOOL load(VWConnection *db, VWRelation *plan, NSArray *parents, NSUIntege
         NSString *key = keyText(parent[plan.source]);
         NSString *model = plan.models ? plan.models[parent[plan.discriminator]] : plan.model;
         id match = key ? groups[model][key] : nil;
-        if (plan.counted) {
-            parent[plan.name] = match ?: @0;
+        if (plan.aggregate) {
+            if ([plan.aggregate isEqual:@"exists"]) parent[plan.name] = [NSNumber numberWithBool:match != nil];
+            else if ([plan.aggregate isEqual:@"count"]) parent[plan.name] = match ?: @0;
+            else if ([plan.aggregate isEqual:@"sum"]) parent[plan.name] = match && match != NSNull.null ? match : @0;
+            else parent[plan.name] = match ?: NSNull.null;
             continue;
         }
         NSMutableArray *records = [NSMutableArray array];

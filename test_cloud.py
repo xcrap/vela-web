@@ -141,7 +141,9 @@ def verify(request, body):
     require(match and match[1] == scope, "Unexpected signing scope")
     signed = match[2].split(";")
     require(signed == sorted(signed), "Signed headers out of order")
-    required = {"host", "x-amz-date"}
+    required = {"host", "x-amz-date", "x-amz-content-sha256"}
+    if headers["content-type"]:
+        required.add("content-type")
     if temporary:
         required.add("x-amz-security-token")
     require(required <= set(signed), "Missing signed header")
@@ -149,6 +151,7 @@ def verify(request, body):
     parsed = urlsplit(request.path)
     pairs = parse_qsl(parsed.query, keep_blank_values=True)
     query = "&".join(quote(k, safe="-_.~") + "=" + quote(v, safe="-_.~") for k, v in sorted(pairs))
+    require(parsed.query == query, "Query must use canonical percent encoding")
     canonical = "\n".join([request.command, parsed.path, query, canonical_headers, match[2], digest])
     message = "\n".join(["AWS4-HMAC-SHA256", date, scope, sha256(canonical.encode()).hexdigest()])
     key = ("AWS4" + CONFIG["VELA_S3_SECRET_KEY"]).encode()

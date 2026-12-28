@@ -7,11 +7,10 @@ from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 import json
 import sqlite3
-from pathlib import Path
 import unittest
 from urllib.parse import unquote
 
-from test_auth import ACCOUNT, HERE, AuthHarness
+from test_auth import ACCOUNT, HERE, AuthHarness, SODIUM
 
 
 APP = """import auth
@@ -172,7 +171,11 @@ class Session(AuthHarness):
         self.assertEqual(data in unquote(cookie), not encrypted)
         self.assertEqual(self.exchange(200, url, cookie)[1], data)
         self.exchange(422, url, cookie + "x")
-        self.exchange(422, url, cookie + "%00x")
+        for suffix in ("%00x", "%00", "%", "%F", "%XX", "%FF"):
+            self.exchange(422, url, cookie + suffix)
+        # A literal percent sequence typed by a user must survive one decoding pass.
+        literal, _ = self.exchange(200, url, value="%00")
+        self.assertEqual(self.exchange(200, url, literal)[1], "%00")
         self.exchange(422, path + "?name=other", cookie.replace("place=", "other="))
         self.exchange(422, url, cookie + "; " + cookie)
         self.exchange(422, url, "place=unsigned")
@@ -191,7 +194,7 @@ class Session(AuthHarness):
         self.assertEqual(self.exchange(200, "/default?name=place", method="DELETE")[0], "place=")
 
     def test_production_cookie_default(self):
-        if not Path("/opt/homebrew/opt/libsodium/lib/libsodium.dylib").is_file():
+        if not SODIUM:
             _, error = self.exchange(422, "/default?name=place", value="never plain")
             self.assertIn("libsodium", error["error"])
             return
@@ -206,7 +209,7 @@ class Session(AuthHarness):
     def test_signed_cookie(self):
         self.check_cookie("/signed", False)
 
-    @unittest.skipUnless(Path("/opt/homebrew/opt/libsodium/lib/libsodium.dylib").is_file(), "libsodium unavailable")
+    @unittest.skipUnless(SODIUM, "libsodium unavailable")
     def test_encrypted_cookie(self):
         self.check_cookie("/private", True)
 

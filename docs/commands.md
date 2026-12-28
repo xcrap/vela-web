@@ -1,6 +1,6 @@
 # Web CLI
 
-Run `./vela web --help` from the repository root. Add `--help` after a command to see its arguments. The full command set is available on Apple Silicon. See [Portable Web](../PORTABLE.md) for the Linux ARM64 commands.
+Run `./vela web --help` from the repository root. Add `--help` after a command to see its arguments. The full command set is available on Apple Silicon and [Linux ARM64](../LINUX.md). Use `./vela web --framework new APP` to select it explicitly or `./vela web --portable --help` for the [portable commands](../PORTABLE.md).
 
 ## Create and inspect
 
@@ -14,6 +14,19 @@ app=.build/catalog
 
 `new` and `scaffold` are aliases. Choose a directory that does not exist. Add `--teams` for [team management and an invoice ledger](teams.md). Use `--typed` to include [checked provider and middleware callbacks](development.md#typed-providers-and-middleware). Use `--frontend vue`, `--frontend react` or `--frontend svelte` to include an [Inertia board](frontend.md). The API description includes all compiled routes. Review it before publishing.
 
+## List routes
+
+In the full framework, `route:list` and `routes` run the compiled application's route listing. Both print the HTTP method and declared path separated by a tab, in declaration order. No migration or running server is required.
+
+```sh
+./vela web route:list "$app" --method get --path /api/notes
+./vela web routes "$app" --method POST --method PUT --json
+```
+
+Method names are case-insensitive. Repeat `--method` to select several methods. The `--path` filter matches a literal, case-sensitive substring, including placeholders such as `{id}`. Both filters must match when combined. The list includes declared routes only. Implicit HEAD handling and the host's health check are omitted.
+
+`--json` returns an array of objects such as `[{"method":"POST","path":"/api/notes"}]`. A search with no matches succeeds with an empty array or empty text. After building a release, use its own launcher, for example `.build/catalog-release/web route:list --path /api --json`.
+
 ## Generate an API
 
 The [resource walkthrough](tooling.md) creates an editable Vela controller, a SQLite migration, six registered operations and an OpenAPI contract. The generator checks the current app for route conflicts. Review the migration and grant `books.manage` only to authorized users. Browser writes also require a CSRF token.
@@ -26,6 +39,15 @@ The [resource walkthrough](tooling.md) creates an editable Vela controller, a SQ
 ```
 
 Open the HTML file locally to search operations and expand request and response schemas. Generated clients use caller-supplied credentials. Keep internal endpoint descriptions private.
+
+## Generate a typed service
+
+```sh
+./vela web package:new .build/catalog-providers/rates --service Rates --lifetime singleton
+./vela web package:discover "$app" .build/catalog-providers
+```
+
+Review the local package before discovery. The [service container](providers.md#typed-services) generates Vela resolvers from declared dependencies. Choose `scoped` for one request (the default), `transient` for every resolution or `singleton` for one worker process.
 
 ## Generate a feature
 
@@ -81,4 +103,5 @@ Visit `/__vela` for [request inspection](tooling.md#inspect-a-request). The insp
 | SQLite recovery | [`db:snapshot`, `db:verify` and `db:restore`](snapshots.md) |
 | Release selection | [`deploy:switch` and `deploy:rollback`](deployment.md#switch-between-running-releases) |
 | Linux ARM64 | [`deploy:plan` for portable and concurrent apps](../PORTABLE.md#gnulinux-arm64-deployment-plan) |
-| Operations | [`key:generate`, `service:plan` and `start`](deployment.md) |
+| Account keys | [`auth:rewrap` for confirmed and pending authenticator secrets](auth.md#rotate-the-application-key) |
+| Operations | [`key:generate`, `service:plan` for systemd or launchd, and `start`](deployment.md) |

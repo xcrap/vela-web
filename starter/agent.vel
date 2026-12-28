@@ -83,7 +83,23 @@ fn toolResult(id: string, output: string) -> Result {
 }
 
 fn results(calls: string, allowed: string, catalog: string, mut ids: dict) -> Result {
+    return approvedResults(calls, allowed, catalog, mut ids, fn[](id, name, arguments) { return true })
+}
+
+// Denying one call stops the entire turn before invoking any application tool.
+fn approvedResults(calls: string, allowed: string, catalog: string, mut ids: dict,
+                   approve: scoped fn(string, string, string) -> bool) -> Result {
     validate(calls, allowed, mut ids)?
+    for i in 0..8 {
+        entry = json.at(calls, i)
+        if entry.ok {
+            id = json.getString(entry.value, "id")?
+            spec = json.raw(entry.value, "function")?
+            if !approve(id, json.getString(spec, "name")?, json.getString(spec, "arguments")?) {
+                return failure("tool approval denied")
+            }
+        }
+    }
     list = "["
     for i in 0..8 {
         entry = json.at(calls, i)
@@ -125,6 +141,11 @@ fn turn(model: string, history: string, allowed: string) -> Result {
 // Limit tool-bearing turns, then allow one final text-only response. Repeated
 // call IDs are rejected across the whole run, including subsequent model turns.
 fn ask(model: string, input: string, allowed: string, catalog: string, rounds: u64) -> Result {
+    return askWithApproval(model, input, allowed, catalog, rounds, fn[](id, name, arguments) { return true })
+}
+
+fn askWithApproval(model: string, input: string, allowed: string, catalog: string, rounds: u64,
+                   approve: scoped fn(string, string, string) -> bool) -> Result {
     if rounds == 0 || rounds > 8 { return failure("expected one to eight tool rounds") }
     fields = dict()
     json.index(catalog, mut fields)?
@@ -135,7 +156,7 @@ fn ask(model: string, input: string, allowed: string, catalog: string, rounds: u
         calls = json.raw(message, "tool_calls")
         if !calls.ok { return json.getString(message, "content") }
         if i == rounds { return failure("tool round limit reached") }
-        replies = results(calls.value, allowed, catalog, mut ids)?
+        replies = approvedResults(calls.value, allowed, catalog, mut ids, approve)?
         history = slice(history, 0, history.len - 1)? + "," + message + "," + slice(replies, 1, replies.len)?
     }
     return failure("tool round limit reached")

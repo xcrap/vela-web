@@ -70,7 +70,8 @@ class Gateway(Relay):
 
 @contextmanager
 def secure_redis(root, *, persistent=False):
-    binary = Path(os.environ["VELA_TEST_REDIS_SERVER"]).resolve(strict=True)
+    # Redis may dispatch by argv[0] through a symlink on Debian.
+    binary = Path(os.environ["VELA_TEST_REDIS_SERVER"]).absolute()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
@@ -165,6 +166,11 @@ fn main() {
     if op == "sms" { services.sms(db, arg(3), arg(4))? }
     if op == "start" { workflow.start(db, arg(3), arg(4))? }
     if op == "resume" { workflow.resume(db, arg(3), "approved", arg(4))? }
+    if op == "pause" { workflow.pause(db, arg(3))? }
+    if op == "unpause" { workflow.unpause(db, arg(3))? }
+    if op == "retry" { workflow.retry(db, arg(3))? }
+    if op == "cancel" { workflow.cancel(db, arg(3))? }
+    if op == "remove" { workflow.forget(db, arg(3))? }
     if op == "status" { print(workflow.status(db, arg(3))?) }
     if op == "result" { print(workflow.result(db, arg(3), 0)?) }
     if op == "enable" { features.define(db, "gate", arg(3), "true", 100)? }
@@ -273,6 +279,30 @@ class Production(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE _vx_counters SET expires_at=0")
         self.assertEqual(self.invoke("count"), "1")
+
+    def test_workflow_controls(self):
+        plan = '[{"wait":"approved"},{"job":"gate","from":0,"tries":1}]'
+        self.invoke("start", "controls", plan)
+        self.cli("queue:work")
+        self.invoke("pause", "controls")
+        self.invoke("resume", "controls", "granted")
+        for op in ("pause", "retry", "remove"):
+            self.invoke(op, "controls", error="invalid workflow state")
+        self.invoke("unpause", "controls")
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.cli("queue:work")
+        self.invoke("enable", "")
+        self.invoke("retry", "controls")
+        self.cli("queue:work")
+        self.assertEqual(self.invoke("result", "controls"), "granted")
+        self.invoke("cancel", "controls", error="invalid workflow state")
+        self.invoke("remove", "controls")
+        self.invoke("result", "controls", error="step not completed")
+        self.invoke("start", "controls", plan)
+        self.invoke("resume", "controls", "new")
+        self.invoke("cancel", "controls")
+        self.invoke("remove", "controls")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM _vx_signals").fetchone()[0], 0)
 
     def test_local_controls(self):
         self.cli("workflow:start", "timer", '[{"wait":"ack","timeout":60}]')

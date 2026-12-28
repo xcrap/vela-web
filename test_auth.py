@@ -12,6 +12,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from threading import Timer
 import unittest
@@ -23,6 +24,8 @@ import services
 
 HERE = Path(__file__).resolve().parent
 SCRATCH = HERE.parents[1] / ".build"
+# Linux links libsodium at build time. On macOS encryption is an optional adapter.
+SODIUM = sys.platform == "linux" or Path("/opt/homebrew/opt/libsodium/lib/libsodium.dylib").is_file()
 ACCOUNT = {"email": "Test+Demo@example.org", "password": "vela alta sobre a água"}
 IDENTITY = {"id": 1, "email": ACCOUNT["email"].lower()}
 
@@ -109,13 +112,30 @@ class AuthHarness(unittest.TestCase):
         self.assertTrue(url.startswith("Serving http://127.0.0.1:"), url)
         self.port = urlsplit(url.split()[1]).port
 
-    def rotate(self, previous=True):
+    def rotated_environment(self, previous=True):
         env = self.environment()
         if previous:
             extra = b64encode(b"x" * 32).decode()
             env["VELA_APP_PREVIOUS_KEYS"] = extra + "," + env["VELA_APP_KEY"]
         env["VELA_APP_KEY"] = b64encode(bytes(reversed(range(32)))).decode()
-        self.start_worker(env)
+        return env
+
+    def rotate(self, previous=True):
+        self.start_worker(self.rotated_environment(previous))
+
+    def rewrap(self, *, apply=False, previous=True, fail=False):
+        env = self.rotated_environment(previous)
+        result = subprocess.run([self.program, "--auth-rewrap", self.database, "--apply" if apply else "--plan"],
+                                cwd=self.app, env=env, text=True, capture_output=True, timeout=15)
+        for key in ("VELA_APP_KEY", "VELA_APP_PREVIOUS_KEYS", "VELA_AUTH_DATABASE_URL"):
+            if env.get(key):
+                self.assertNotIn(env[key], result.stdout + result.stderr)
+        if fail:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
 
     def stop(self, proc):
         if proc.returncode is not None:

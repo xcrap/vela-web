@@ -1,6 +1,6 @@
 # Running a release
 
-The full starter’s reference deployment uses **one Apple Silicon Mac, one application account and one trusted HTTPS proxy**. For the portable or concurrent Linux ARM64 server see [Linux deployment plans](../PORTABLE.md#gnulinux-arm64-deployment-plan). The proxy and app share a private Unix socket. The public listener belongs to the proxy. The HTTP supervisor and application workers are native ARM64 executables. The release includes the Python management commands for migrations, scheduling and queues. Use macOS with /usr/bin/python3 (3.9 or newer) available. Install the same optional database client libraries on build and target machines.
+The full starter’s reference deployment uses **one ARM64 host, one application account and one trusted HTTPS proxy**. For the portable or concurrent Linux ARM64 server see [Linux deployment plans](../PORTABLE.md#gnulinux-arm64-deployment-plan). The proxy and app share a private Unix socket. Run the proxy under the same application account so it can reach the 0600 socket inside the 0700 directory. The public listener belongs to the proxy. The HTTP supervisor and application workers are native ARM64 executables. The release includes the Python management commands for migrations, scheduling and queues. Build and deploy on the same platform. Use macOS on Apple Silicon or [GNU/Linux ARM64](../LINUX.md) with `/usr/bin/python3` (3.9 or newer) available. Install the same optional database client libraries on build and target machines.
 
 ## Prepare a directory
 
@@ -38,23 +38,26 @@ socket="$base/run/app.sock"
   --key-file "$base/key" --storage "$base/state"
 ```
 
-The server accepts HTTP on that socket only. Use `./web service:plan` to generate a [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) configuration and macOS launchd property lists for the web supervisor, queue worker and scheduler.
+The server accepts HTTP on that socket only. Use `./web service:plan` to generate a [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) configuration and three service definitions for the web supervisor, queue worker and scheduler. The default is systemd user units on Linux and launchd property lists on macOS. Select one explicitly with `--manager systemd` or `--manager launchd`.
 
 ```sh
 ./web service:plan --origin "$origin" --socket "$socket" \
   --storage "$base/state" --key-file "$base/key" \
   --label org.example.notes -o "$base/plan"
-plutil -lint "$base/plan/"*.plist
+case "$(uname -s)" in
+  Linux) systemd-analyze --user verify "$base/plan/"*.service ;;
+  Darwin) plutil -lint "$base/plan/"*.plist ;;
+esac
 caddy validate --config "$base/plan/Caddyfile" --adapter caddyfile
 ```
 
-The command writes files only. Review them before installing through your service manager. Use an unprivileged account, protect log files, configure rotation and supply required environment settings independently for each service. Choose either a managed or a manual instance per socket. Use a unique label and a new output directory for each plan. A public deployment needs its own DNS, certificate management and network controls. For a proxy on another host, design and verify a separate trust boundary first.
+The command writes files only. Review them before installing through your service manager. For Linux use the application account’s user manager and check its login and lingering policy. The generated user units have no `User=` directive. Do not load them as system services running as root. Use an unprivileged account, protect log files, configure rotation and supply required environment settings independently for each service. Choose either a managed or a manual instance per socket. Use a unique label and a new output directory for each plan. A public deployment needs its own DNS, certificate management and network controls. For a proxy on another host, design and verify a separate trust boundary first.
 
-Keep the endpoint's Host and overwrite X-Forwarded-For with the transport peer. The generated plan expects a direct TLS connection to Caddy. Adding another proxy changes these assumptions. The listener checks the exact host and HTTPS protocol and rejects a different browser Origin. The starter uses Secure session cookies, HSTS and generic server errors. Notes stay publicly readable. Writes require an authenticated account and signup defaults to closed. Set `VELA_REGISTRATION=1` only when public registration is intended. Review [accounts and recovery](auth.md) before enabling real users.
+Keep the endpoint's Host and overwrite X-Forwarded-For with the transport peer. The generated plan expects a direct TLS connection to Caddy. Adding another proxy changes these assumptions. The listener checks the exact host and HTTPS protocol and rejects a different browser Origin by default. See [cross-origin API requests](cors.md) for explicitly authorized exceptions. The starter uses Secure session cookies, HSTS and generic server errors. Notes stay publicly readable. Writes require an authenticated account and signup defaults to closed. Set `VELA_REGISTRATION=1` only when public registration is intended. Review [accounts and recovery](auth.md) before enabling real users.
 
 ## Switch between running releases
 
-A stable socket link lets Caddy use a new listener without changing its own configuration. Choose a separate socket and launchd service label for each release. The active link and its `.previous` link must live in a private directory owned by the app account. Use the same HTTPS origin on both servers.
+A stable socket link lets Caddy use a new listener without changing its own configuration. Choose a separate socket and service label for each release. The active link and its `.previous` link must live in a private directory owned by the app account. Use the same HTTPS origin on both servers.
 
 Generate a plan with `--active` for the proxy and `--socket` for the actual listener. Start the first listener before selecting it. From the first release directory, with the `app.sock` listener above already running, use
 

@@ -38,8 +38,46 @@ fn batch(database: string, key: string, jobs: string) -> Result {
     return start(database, key, "[{\"parallel\":" + jobs + "}]")
 }
 
+fn changed(rows: string) -> Result {
+    if json.get(json.at(rows, 0)?, "changed")? != "1" {
+        return failure("invalid workflow state for this operation")
+    }
+    return success("")
+}
+
+fn pause(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:pause", key, "", "", "") }
+    return changed(sqlite.batch(database, "UPDATE _vx_runs SET prior=state,state='paused' " +
+        "WHERE run_key=? AND state IN ('ready','waiting','sleeping'); SELECT changes() AS changed", key)?)
+}
+
+// A signal received while paused can change the state to restore.
+fn unpause(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:continue", key, "", "", "") }
+    return changed(sqlite.batch(database, "UPDATE _vx_runs SET state=prior,prior=NULL " +
+        "WHERE run_key=? AND state='paused'; SELECT changes() AS changed", key)?)
+}
+
+fn retry(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:retry", key, "", "", "") }
+    return changed(sqlite.batch(database, "UPDATE _vx_runs SET generation=generation+1,state='ready'," +
+        "attempts=0,error=NULL,deadline=NULL,waiting_for=NULL,available_at=unixepoch() " +
+        "WHERE run_key=? AND state='failed'; SELECT changes() AS changed", key)?)
+}
+
 fn cancel(database: string, key: string) -> Result {
     if services.distributed() { return services.queueCall("workflow:cancel", key, "", "", "") }
-    return sqlite.exec(database, "UPDATE _vx_runs SET generation=generation+1,state='cancelled' " +
-        "WHERE run_key=? AND state NOT IN ('cancelled','done')", key)
+    return changed(sqlite.batch(database, "UPDATE _vx_runs SET generation=generation+1,state='cancelled' " +
+        "WHERE run_key=? AND state NOT IN ('cancelled','done'); SELECT changes() AS changed", key)?)
+}
+
+// Remove checkpoints and signals in the same transaction as the terminal run.
+fn forget(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:forget", key, "", "", "") }
+    return changed(sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "CREATE TEMP TABLE finished AS SELECT run_key FROM _vx_runs " +
+        "WHERE run_key=? AND state IN ('done','cancelled','failed'); " +
+        "DELETE FROM _vx_steps WHERE run_key IN finished; DELETE FROM _vx_branches WHERE run_key IN finished; " +
+        "DELETE FROM _vx_signals WHERE run_key IN finished; DELETE FROM _vx_runs WHERE run_key IN finished; " +
+        "COMMIT; SELECT changes() AS changed", key)?)
 }

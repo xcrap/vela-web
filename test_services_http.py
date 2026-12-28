@@ -1,6 +1,7 @@
 """A compiled Vela client talks exclusively to a disposable HTTPS listener."""
 
 from contextlib import contextmanager
+import gzip
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,8 @@ fn main() {
         handle = httpClient.events("/events", 10)?
         print(httpClient.nextEvent(handle)?)
         httpClient.closeEvents(handle)?
+        again = httpClient.nextEvent(handle)
+        if again.ok { fail("closed stream is still available") }
     }
     if op == "pool" { print(httpClient.pool(arg(2), 5)?) }
     if op == "fake" {
@@ -64,6 +67,8 @@ fn main() {
     }
     if op == "get" { print(httpClient.get(arg(2))?) }
     if op == "post" { print(httpClient.post("/echo", arg(2))?) }
+    if op == "form" { print(httpClient.form("/form", arg(2))?) }
+    if op == "query" { print(httpClient.query(arg(2), arg(3))?) }
     if op == "status" {
         response = httpClient.get("/")?
         print(text(httpClient.status(response)))
@@ -88,23 +93,30 @@ class API(Relay):
             key, value = line.decode().split(":", 1)
             headers[key.lower()] = value.strip()
         body = self.rfile.read(int(headers.get("content-length", 0)))
-        self.server.commands.append((request, headers, json.loads(body) if body else {}))
+        if headers.get("content-type") == "application/x-www-form-urlencoded":
+            payload = body.decode("ascii")
+        else:
+            payload = json.loads(body) if body else {}
+        self.server.commands.append((request, headers, payload))
         if getattr(self.server, "events", False):
+            last = b'data: {"choices":[{"delta":{"content":"Jorge"}}]}\n\ndata: [DONE]\n\n' if getattr(self.server, "gate", None) else b""
+            size = len(self.server.body) + len(last)
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                             b"Connection: close\r\n\r\n")
+                             + f"Content-Length: {size}\r\nConnection: close\r\n\r\n".encode())
             self.wfile.write(self.server.body)
-            if getattr(self.server, "gate", None):
+            if last:
                 for _ in range(500):
                     if self.server.gate.exists():
                         break
                     time.sleep(0.01)
                 else:
                     return
-                self.wfile.write(b'data: {"choices":[{"delta":{"content":"Jorge"}}]}\n\ndata: [DONE]\n\n')
+                self.wfile.write(last)
             return
         size = self.server.size or len(self.server.body)
+        coding = "Content-Encoding: gzip\r\n" if getattr(self.server, "compressed", False) else ""
         self.wfile.write(f"HTTP/1.1 {self.server.status} Test\r\nContent-Length: {size}\r\n"
-                         f"Content-Type: application/json\r\nX-Test: hello\r\nConnection: close\r\n"
+                         f"{coding}Content-Type: application/json\r\nX-Test: hello\r\nConnection: close\r\n"
                          f"Location: /redirected\r\n\r\n".encode() + self.server.body)
 
 
@@ -117,7 +129,7 @@ class Client(unittest.TestCase):
         cls.root = Path(tmp.name)
         cls.tls = certificates(cls.root)
         cls.program = cls.root / "compiled"
-        for name in ("httpClient", "ai", "testing", "agent", "aiTools"):
+        for name in ("httpClient", "ai", "aiProviders", "testing", "agent", "aiTools"):
             shutil.copyfile(HERE / f"starter/{name}.vel", cls.root / f"{name}.vel")
         (cls.root / "main.vel").write_text(PROGRAM)
         compile_app(cls.root, cls.program)
@@ -203,6 +215,23 @@ class Client(unittest.TestCase):
             self.invoke("tools", one, allowed, json.dumps([later]), "once", error="round limit")
             self.assertEqual(server.commands, [])
 
+    def test_query_and_form(self):
+        with self.server() as server:
+            fields = json.dumps({"a&b": "São Jorge +/", "empty": "", "fragment": "#=1"})
+            encoded = "a%26b=S%C3%A3o+Jorge+%2B%2F&empty=&fragment=%23%3D1"
+            self.invoke("query", "/books?page=1", fields)
+            self.assertEqual(server.commands[-1][0], f"GET /v1/books?page=1&{encoded} HTTP/1.1")
+            self.invoke("query", "/books", "{}")
+            self.assertEqual(server.commands[-1][0], "GET /v1/books HTTP/1.1")
+            self.invoke("form", fields)
+            request, headers, body = server.commands[-1]
+            self.assertEqual(request, "POST /v1/form HTTP/1.1")
+            self.assertEqual(headers["content-type"], "application/x-www-form-urlencoded")
+            self.assertEqual(body, encoded)
+            self.invoke("form", '{"bad":1}', error="expected a JSON string")
+            self.invoke("form", json.dumps({str(i): "" for i in range(129)}), error="too many")
+            self.assertEqual(len(server.commands), 3)
+
     def test_https(self):
         with self.server() as server:
             self.assertEqual(self.invoke("status"), '200\nhello\n{"ok":true}')
@@ -220,12 +249,32 @@ class Client(unittest.TestCase):
             server.status, server.size = 200, 4194305
             self.invoke("get", "/large", error="exceeds")
             self.invoke("get", "//127.0.0.1", error="relative path")
-            self.invoke("get", "/%2E%2E/file", error="relative path")
+            for path in ("/%2E%2E/file", "/%252e%252e/file", "/a%5Cb", "/one/../two"):
+                self.invoke("get", path, error="relative path")
             self.invoke("request", "GET", '{"Host":"alternate"}', error="reserved HTTP header")
             os.environ["VELA_HTTP_CA"] = str(self.root / "missing.pem")
             self.invoke("get", "/", error="invalid HTTP CA")
             os.environ["VELA_HTTP_BASE"] = "http://127.0.0.1/"
             self.invoke("get", "/", error="HTTPS")
+
+    def test_response_decoding_and_stream_validation(self):
+        with self.server() as server:
+            self.invoke("events", error="expected a successful event stream")
+            server.body = b"\xff"
+            self.invoke("get", "/bad-text", error="not UTF-8")
+            server.compressed = True
+            server.body = gzip.compress(b'{"decoded":true}')
+            self.assertEqual(json.loads(self.invoke("get", "/small"))["body"], '{"decoded":true}')
+            server.body = gzip.compress(b"x" * (4 * 1024 * 1024 + 1))
+            self.invoke("get", "/expanded", error="exceeds")
+
+    def test_bad_event_data(self):
+        with self.server() as server:
+            server.events = True
+            server.body = b"data: malformed\xff\n\n"
+            self.invoke("events", error="invalid event UTF-8")
+            server.body = b"data: " + b"x" * 262144 + b"\n\n"
+            self.invoke("events", error="event line too large")
 
     def test_ai(self):
         schema = json.dumps({"type": "object", "properties": {"count": {"type": "integer"}},

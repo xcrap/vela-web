@@ -1,21 +1,62 @@
 #import "orm_relations.h"
 
-// The only dynamic SQL fragments are validated identifiers and bound marks.
-// Each query fetches a batch of distinct keys, including on the joined paths.
+// One join plan serves eager loading and correlated parent filters. Keep
+// aliases distinct from the outer table, including self-referential models.
+static NSString *source(VWConnection *db, VWRelation *plan, NSString *model,
+                        NSString *outer, NSString **alias, NSString **group) {
+    NSString *t = [outer.lowercaseString isEqual:@"t"] ? @"t2" : @"t";
+    NSString *p = [outer.lowercaseString isEqual:@"p"] ? @"p2" : @"p";
+    NSString *table = vwIdentifier(model, db.mysql);
+    *alias = t;
+    if (!plan.intermediate) {
+        *group = [NSString stringWithFormat:@"%@.%@", t, vwIdentifier(plan.target, db.mysql)];
+        return [NSString stringWithFormat:@"%@ %@", table, t];
+    }
+    *group = [NSString stringWithFormat:@"%@.%@", p, vwIdentifier(plan.ownerKey, db.mysql)];
+    NSString *link = vwIdentifier(plan.joinKey, db.mysql);
+    NSString *on = [NSString stringWithFormat:@"%@.%@ = %@.id", plan.pivot ? p : t, link, plan.pivot ? t : p];
+    return [NSString stringWithFormat:@"%@ %@ JOIN %@ %@ ON %@", table, t,
+            vwIdentifier(plan.intermediate, db.mysql), p, on];
+}
+
+static BOOL filters(VWConnection *db, VWRelation *plan, NSString *alias,
+                    NSMutableString *sql, NSMutableArray *values) {
+    for (NSArray *pair in plan.filters) {
+        NSString *mark = vwBind(values, pair[1], db.postgres);
+        if (!mark) return NO;
+        [sql appendFormat:@" AND %@.%@ = %@", alias, vwIdentifier(pair[0], db.mysql), mark];
+    }
+    return YES;
+}
+
+NSString *vwRelatedCondition(VWConnection *db, NSString *outer, NSArray *spec, NSMutableArray *values) {
+    if (![spec isKindOfClass:NSArray.class] || spec.count != 3 ||
+        ![spec[2] isKindOfClass:NSString.class] || [spec[2] length] > 19) return nil;
+    VWRelation *plan = vwPlanRelation(@"related", spec[0]);
+    if (!plan || plan.aggregate || plan.columns || plan.children.count || plan.models) return nil;
+    NSString *op = spec[1], *threshold = spec[2];
+    BOOL exists = [op isEqual:@"exists"], absent = [op isEqual:@"absent"];
+    if (!exists && !absent && (plan.single || ![@[@"=", @"<>", @"<", @"<=", @">", @">="] containsObject:op]))
+        return nil;
+    long long n = threshold.longLongValue;
+    if (n < 0 || ![@(n).stringValue isEqual:threshold]) return nil;
+    NSString *alias, *group;
+    NSString *from = source(db, plan, plan.model, outer, &alias, &group);
+    NSMutableString *sql = [NSMutableString stringWithFormat:@"SELECT %@ FROM %@ WHERE %@ = %@.%@",
+        exists || absent ? @"1" : @"COUNT(*)", from, group, vwIdentifier(outer, db.mysql),
+        vwIdentifier(plan.source, db.mysql)];
+    if (!filters(db, plan, alias, sql, values)) return nil;
+    if (exists || absent) return [NSString stringWithFormat:@"%@EXISTS (%@)", absent ? @"NOT " : @"", sql];
+    // SQLite compares COUNT(*) against a text binding by storage class.
+    NSString *mark = vwBind(values, threshold, db.postgres);
+    return [NSString stringWithFormat:@"(%@) %@ CAST(%@ AS %@)", sql, op, mark, db.mysql ? @"SIGNED" : @"BIGINT"];
+}
+
 NSArray *vwFetchRelation(VWConnection *db, VWRelation *plan, NSString *model,
                          NSArray *keys, NSUInteger limit, NSString **error) {
-    NSString *table = vwIdentifier(model, db.mysql);
-    NSString *join = @"", *projection = @"t.*";
-    NSString *group = [@"t." stringByAppendingString:vwIdentifier(plan.target, db.mysql)];
-    if (plan.intermediate) {
-        NSString *intermediate = vwIdentifier(plan.intermediate, db.mysql);
-        NSString *owner = vwIdentifier(plan.ownerKey, db.mysql);
-        NSString *link = vwIdentifier(plan.joinKey, db.mysql);
-        join = [NSString stringWithFormat:plan.pivot ? @" JOIN %@ p ON p.%@ = t.id" : @" JOIN %@ p ON t.%@ = p.id",
-                intermediate, link];
-        group = [@"p." stringByAppendingString:owner];
-        projection = [NSString stringWithFormat:@"t.*, %@ AS __vw_owner", group];
-    }
+    NSString *alias, *group;
+    NSString *from = source(db, plan, model, nil, &alias, &group);
+    NSString *projection = plan.intermediate ? [NSString stringWithFormat:@"t.*, %@ AS __vw_owner", group] : @"t.*";
     if (plan.columns) {
         NSMutableArray *fields = [NSMutableArray array];
         for (NSString *key in plan.columns)
@@ -23,27 +64,24 @@ NSArray *vwFetchRelation(VWConnection *db, VWRelation *plan, NSString *model,
         [fields addObject:[group stringByAppendingString:@" AS __vw_owner"]];
         projection = [fields componentsJoinedByString:@", "];
     }
-    if (plan.counted)
-        projection = [NSString stringWithFormat:@"%@ AS __vw_owner, COUNT(*) AS __vw_count", group];
-
+    if (plan.aggregate) {
+        NSString *value = @"COUNT(*)";
+        if (plan.measure) value = [NSString stringWithFormat:@"%@(t.%@)", plan.aggregate.uppercaseString,
+                                   vwIdentifier(plan.measure, db.mysql)];
+        projection = [NSString stringWithFormat:@"%@ AS __vw_owner, %@ AS __vw_value", group, value];
+    }
     NSMutableArray *values = [NSMutableArray array], *marks = [NSMutableArray array];
     for (NSString *key in keys) {
         NSString *mark = vwBind(values, key, db.postgres);
         if (!mark) return vwDatabaseError(error, @"Invalid relation key");
         [marks addObject:mark];
     }
-    NSMutableString *sql = [NSMutableString stringWithFormat:@"SELECT %@ FROM %@ t%@ WHERE %@ IN (%@)",
-                            projection, table, join, group, [marks componentsJoinedByString:@", "]];
-    for (NSArray *pair in plan.filters) {
-        NSString *mark = vwBind(values, pair[1], db.postgres);
-        if (!mark) return vwDatabaseError(error, @"Invalid relation filter");
-        [sql appendFormat:@" AND t.%@ = %@", vwIdentifier(pair[0], db.mysql), mark];
-    }
-    if (plan.counted) [sql appendFormat:@" GROUP BY %@", group];
+    NSMutableString *sql = [NSMutableString stringWithFormat:@"SELECT %@ FROM %@ WHERE %@ IN (%@)",
+                            projection, from, group, [marks componentsJoinedByString:@", "]];
+    if (!filters(db, plan, alias, sql, values)) return vwDatabaseError(error, @"Invalid relation filter");
+    if (plan.aggregate) [sql appendFormat:@" GROUP BY %@", group];
     else [sql appendFormat:@" ORDER BY t.id %@", plan.latest ? @"DESC" : @"ASC"];
     [sql appendFormat:@" LIMIT %lu", (unsigned long)limit + 1];
-    // A single related lookup in a loop can be just as expensive as find().
-    // Do not flag the last short batch of a larger eager read.
     NSString *lookup = keys.count == 1 && limit == 1000 ? model : nil;
     return [db query:sql values:values read:YES lookup:lookup error:error];
 }

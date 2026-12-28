@@ -18,6 +18,7 @@ BOOL VAMail(VAStore *db, NSString *recipient, NSString *subject, NSString *body)
 // Statement results are nil for errors, [] for no rows, or the single row.
 NSArray *VAQuery(VAStore *db, const char *sql, NSArray *args);
 id VATransaction(id (^body)(VAStore *db));
+id VAStoreTransaction(NSString *path, id (^body)(VAStore *db));
 NSString *VARandomToken(void);
 NSData *VADigest(NSString *text);
 BOOL VAHasAuthorization(void);

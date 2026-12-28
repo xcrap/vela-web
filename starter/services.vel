@@ -68,6 +68,28 @@ fn notifications(database: string, recipient: string) -> Result {
         "WHERE recipient=? ORDER BY id DESC LIMIT 100", recipient)
 }
 
+fn unread(database: string, recipient: string) -> Result {
+    return sqlite.query(database,
+        "SELECT id, message, created_at, read_at FROM _vx_notifications " +
+        "WHERE recipient=? AND read_at IS NULL ORDER BY id DESC LIMIT 100", recipient)
+}
+
+fn unreadCount(database: string, recipient: string) -> Result {
+    rows = sqlite.query(database, "SELECT count(*) AS total FROM _vx_notifications " +
+        "WHERE recipient=? AND read_at IS NULL", recipient)?
+    return json.get(json.at(rows, 0)?, "total")
+}
+
+fn markAllRead(database: string, recipient: string) -> Result {
+    return sqlite.exec(database, "UPDATE _vx_notifications SET read_at=unixepoch() " +
+        "WHERE recipient=? AND read_at IS NULL", recipient)
+}
+
+fn markUnread(database: string, recipient: string, id: u64) -> Result {
+    return sqlite.exec(database, "UPDATE _vx_notifications SET read_at=NULL WHERE recipient=? AND id=?",
+        recipient, text(id))
+}
+
 fn markRead(database: string, recipient: string, id: u64) -> Result {
     return sqlite.exec(database,
         "UPDATE _vx_notifications SET read_at=unixepoch() WHERE recipient=? AND id=? AND read_at IS NULL",
@@ -82,11 +104,44 @@ fn put(database: string, key: string, value: string, ttl: u64) -> Result {
         key, value, text(ttl))
 }
 
-fn get(database: string, key: string) -> Result {
-    rows = sqlite.query(database, "SELECT value FROM _vx_cache WHERE key=? AND expires_at>unixepoch()", key)?
+fn cacheValue(rows: string) -> Result {
     if rows == "[]" { return failure("cache miss") }
-    row = json.at(rows, 0)?
-    return json.getString(row, "value")
+    return json.getString(json.at(rows, 0)?, "value")
+}
+
+fn get(database: string, key: string) -> Result {
+    return cacheValue(sqlite.query(database,
+        "SELECT value FROM _vx_cache WHERE key=? AND expires_at>unixepoch()", key)?)
+}
+
+// The expiry trigger runs before the conflict check, so a stale key is free.
+fn add(database: string, key: string, value: string, ttl: u64) -> Result {
+    if ttl == 0 || ttl > 31_536_000 { return failure("invalid cache TTL") }
+    rows = sqlite.batch(database,
+        "INSERT INTO _vx_cache(key,value,expires_at) VALUES (?,?,unixepoch()+?) ON CONFLICT(key) DO NOTHING; " +
+        "SELECT changes() AS inserted", key, value, text(ttl))?
+    if json.get(json.at(rows, 0)?, "inserted")? == "1" { return success("true") }
+    return success("false")
+}
+
+// Keep the selected value on this connection while committing its removal.
+fn pull(database: string, key: string) -> Result {
+    rows = sqlite.batch(database,
+        "BEGIN IMMEDIATE; CREATE TEMP TABLE item AS SELECT value FROM _vx_cache " +
+        "WHERE key=? AND expires_at>unixepoch(); DELETE FROM _vx_cache WHERE key=?; COMMIT; " +
+        "SELECT value FROM item", key, key)?
+    return cacheValue(rows)
+}
+
+// Compute outside the write transaction. A concurrent writer wins the race.
+fn remember(database: string, key: string, ttl: u64, load: scoped fn() -> Result) -> Result {
+    if ttl == 0 || ttl > 31_536_000 { return failure("invalid cache TTL") }
+    if key == "" || key.len > 1024 { return failure("invalid cache key") }
+    cached = get(database, key)
+    if cached.ok || cached.error != "cache miss" { return cached }
+    value = load()?
+    if add(database, key, value, ttl)? == "true" { return success(value) }
+    return get(database, key)
 }
 
 fn forget(database: string, key: string) -> Result {
@@ -109,6 +164,23 @@ fn redisPut(scope: string, key: string, value: string, ttl: u64) -> Result {
 
 fn redisGet(scope: string, key: string) -> Result {
     return redis("GET", scope, key, "", 0)
+}
+
+fn redisAdd(scope: string, key: string, value: string, ttl: u64) -> Result {
+    return redis("ADD", scope, key, value, ttl)
+}
+
+fn redisPull(scope: string, key: string) -> Result {
+    return redis("GETDEL", scope, key, "", 0)
+}
+
+fn redisRemember(scope: string, key: string, ttl: u64, load: scoped fn() -> Result) -> Result {
+    if ttl == 0 || ttl > 31_536_000 { return failure("invalid cache TTL") }
+    cached = redisGet(scope, key)
+    if cached.ok || cached.error != "cache miss" { return cached }
+    value = load()?
+    if redisAdd(scope, key, value, ttl)? == "true" { return success(value) }
+    return redisGet(scope, key)
 }
 
 fn redisForget(scope: string, key: string) -> Result {

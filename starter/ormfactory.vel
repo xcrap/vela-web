@@ -1,4 +1,6 @@
 import json
+import orm
+import scan
 
 // Deterministic factory templates. "{index}" alone is an integer and inside
 // other text it expands to decimal digits. State overrides win over sequences.
@@ -36,6 +38,43 @@ fn startingAt(factory: Factory, first: u64) -> Factory {
     return next
 }
 
+// Evaluate the checked state generator once for each template position.
+// The resulting factory can be previewed, reused or overridden as usual.
+fn sequenceWith(factory: Factory, count: u64, build: scoped fn(u64) -> Result) -> Result<Factory> {
+    if count == 0 || count > 1000 || factory.first > 9223372036854775807 - (count - 1) {
+        return failure("Expected 1 to 1000 states with signed integer indexes")
+    }
+    steps = "["
+    for i in 0..count {
+        row = build(factory.first + i)?
+        if i != 0 { steps = steps + "," }
+        if row.len > 65536 || steps.len + row.len + 1 > 65536 { return failure("Factory sequence exceeds 64 KiB") }
+        json.parse(row)?
+        if row[json.skip(row, 0)] != '{' { return failure("Expected a factory state object") }
+        steps = steps + row
+    }
+    return success(sequence(factory, steps + "]"))
+}
+
+// The parent may be a generated row or an existing model. Carry the original
+// JSON type through to the foreign key and never expand an ID as a template.
+fn forParent(factory: Factory, key: string, parent: string) -> Result<Factory> {
+    id = json.raw(parent, "id")?
+    if id[0] == '"' {
+        value = json.getString(parent, "id")?
+        if value == "" { return failure("Expected a nonempty parent ID") }
+        for i in 0..value.len {
+            if json.wordEnd(value, i, "{index}") != 0 { return failure("Unexpected template in parent ID") }
+        }
+    } else {
+        number = scan.integer(id, 0)
+        if number.end != id.len || text(number.value) != id {
+            return failure("Expected an integer or text parent ID")
+        }
+    }
+    return success(state(factory, "{" + json.quote(key) + ":" + id + "}"))
+}
+
 fn batch(factory: Factory, count: u64) -> Result {
     return ormFactory("", factory.model, factory.defaults, "[" + factory.overrides + "]",
         factory.steps, factory.first, count, 0)
@@ -48,4 +87,33 @@ fn make(factory: Factory) -> Result {
 fn create(database: string, factory: Factory, count: u64) -> Result {
     return ormFactory(database, factory.model, factory.defaults, "[" + factory.overrides + "]",
         factory.steps, factory.first, count, 1)
+}
+
+// Visit the exact generated rows in order. A visitor can create another
+// related batch in the same transaction. The database supplies no implicit IDs.
+fn visitRows(database: string, factory: Factory, count: u64, rows: string,
+    after: scoped fn(string, string, u64) -> Result) -> Result {
+    written = create(database, factory, count)?
+    pos = json.skip(rows, 1)
+    for i in 0..count {
+        end = json.next(rows, pos)
+        if end == 0 { return failure("Invalid generated row") }
+        after(database, slice(rows, pos, end)?, factory.first + i)?
+        pos = json.skip(rows, json.skip(rows, end) + 1)
+    }
+    return success(written)
+}
+
+fn createEach(database: string, factory: Factory, count: u64,
+    after: scoped fn(string, string, u64) -> Result) -> Result {
+    rows = batch(factory, count)?
+    orm.begin(database)?
+    outcome = visitRows(database, factory, count, rows, after)
+    closed = orm.finish(database, outcome)
+    if outcome.ok && !closed.ok {
+        // A visitor can ignore a failed query, leaving this scope uncommittable.
+        cleanup = orm.rollback(database)
+        if !cleanup.ok { return failure(closed.error + ". " + cleanup.error) }
+    }
+    return closed
 }

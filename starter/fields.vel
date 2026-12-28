@@ -36,12 +36,93 @@ fn read(data: string, name: string, raw: bool) -> Result {
     return failure("Invalid template field")
 }
 
-fn matches(data: string, expression: string) -> Result<bool> {
-    equals = cut(expression, '=')
-    if equals < expression.len {
-        actual = read(data, slice(expression, 0, equals)?, false)?
-        return success(actual == slice(expression, equals + 1, expression.len)?)
+// Loops change the current value. Includes, components and conditions keep it.
+struct Scope {
+    data: string
+    root: string
+    parent: string
+    index: u64
+    last: bool
+}
+
+fn scope(data: string) -> Scope {
+    return Scope(data, data, "", 0, false)
+}
+
+fn resolve(s: Scope, name: string, raw: bool) -> Result {
+    if name == "." {
+        data = s.data
+        start = json.skip(data, 0)
+        end = json.next(data, start)
+        if end == 0 || json.skip(data, end) != data.len { return failure("Invalid current value") }
+        value = slice(data, start, end)?
+        if !raw && value[0] == '"' { return jsonUnquote(value) }
+        return success(value)
     }
-    value = read(data, expression, true)?
-    return success(!(value == "[]" || value == "false" || value == "null" || value == "\"\"" || value == "0"))
+    if name.len == 0 || name[0] != '@' { return read(s.data, name, raw) }
+    dot = cut(name, '.')
+    if dot < name.len {
+        prefix = slice(name, 0, dot)?
+        path = slice(name, dot + 1, name.len)?
+        if prefix == "@root" { return read(s.root, path, raw) }
+        if prefix == "@parent" && s.parent != "" { return read(s.parent, path, raw) }
+    }
+    if s.parent == "" { return failure("Expected a loop for " + name) }
+    if name == "@index" { return success(text(s.index)) }
+    if name == "@iteration" { return success(text(s.index + 1)) }
+    if name == "@first" || name == "@last" {
+        if (name == "@first" && s.index == 0) || (name == "@last" && s.last) { return success("true") }
+        return success("false")
+    }
+    return failure("Unknown loop field " + name)
+}
+
+fn operatorAt(expression: string) -> u64 {
+    for i in 0..expression.len {
+        c = expression[i]
+        if c == '=' || c == '!' || c == '<' || c == '>' { return i }
+    }
+    return expression.len
+}
+
+fn unsigned(value: string) -> Result<u64> {
+    if value.len == 0 { return failure("Expected an unsigned integer") }
+    n = 0
+    for c in value {
+        if !json.digit(c) { return failure("Expected an unsigned integer") }
+        digit = c - '0'
+        if n > (18446744073709551615 - digit) / 10 { return failure("Integer out of range") }
+        n = n * 10 + digit
+    }
+    return success(n)
+}
+
+fn condition(s: Scope, expression: string) -> Result<bool> {
+    at = operatorAt(expression)
+    key = slice(expression, 0, at)?
+    if at == expression.len {
+        value = resolve(s, key, true)?
+        if value.len > 0 && value[0] == '[' { return success(json.skip(value, 1) != value.len - 1) }
+        return success(!(value == "false" || value == "null" || value == "\"\"" || value == "0"))
+    }
+    actual = resolve(s, key, false)?
+    op = expression[at]
+    start = at + 1
+    if op == '=' { return success(actual == slice(expression, start, expression.len)?) }
+    equal = start < expression.len && expression[start] == '='
+    if equal { start = start + 1 }
+    literal = slice(expression, start, expression.len)?
+    if op == '!' {
+        if !equal { return failure("Expected != in condition") }
+        return success(actual != literal)
+    }
+    left = unsigned(actual)?
+    right = unsigned(literal)?
+    if left == right { return success(equal) }
+    if op == '<' { return success(left < right) }
+    return success(left > right)
+}
+
+fn matches(data: string, expression: string) -> Result<bool> {
+    return condition(scope(data), expression)
 }

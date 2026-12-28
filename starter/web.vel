@@ -1,5 +1,6 @@
 import validate
 import json
+import http
 
 struct Request {
     method: string
@@ -90,4 +91,25 @@ fn traceId() -> string {
     value = slice(header("traceparent"), 3, 35)
     if !value.ok { return "" }
     return value.value
+}
+
+// Call before middleware and dispatch when the app accepts HTML method overrides.
+// Only a form POST can become a write. JSON and read methods stay unchanged.
+fn formRequest(input: Request) -> Result<Request> {
+    if input.method != "POST" { return success(input) }
+    media = header("Content-Type")
+    i = 0
+    while i < media.len && media[i] != ';' { i = i + 1 }
+    kind = slice(media, 0, i)?
+    if !http.fieldEquals(kind, "application/x-www-form-urlencoded") && !http.fieldEquals(kind, "multipart/form-data") {
+        return success(input)
+    }
+    method = json.getString(input.body, "_method")
+    if !method.ok { return success(input) }
+    if method.value != "PUT" && method.value != "PATCH" && method.value != "DELETE" {
+        return failure("Invalid form method")
+    }
+    result = input
+    result.method = method.value
+    return success(result)
 }

@@ -1,4 +1,5 @@
 #import "transport.h"
+#import "cors.h"
 #include <sqlite3.h>
 #include <sys/socket.h>
 #include <poll.h>
@@ -10,12 +11,35 @@ NSString *VWDecode(NSData *data) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
-static NSString *unquote(NSString *input) {
-    NSString *s = [[input stringByReplacingOccurrencesOfString:@"+" withString:@" "]
-                   stringByRemovingPercentEncoding];
-    if (!s || [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != strlen(s.UTF8String)) return nil;
-    return s;
+static int hexDigit(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
 }
+
+// Reject incomplete escapes, NUL and malformed UTF-8 identically on both
+// hosts. Form decoding treats + as space, but a path segment keeps it.
+static NSString *decodePart(NSString *input, BOOL form) {
+    NSMutableData *data = [VWUTF8(input) mutableCopy];
+    uint8_t *bytes = data.mutableBytes;
+    NSUInteger out = 0;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        uint8_t c = bytes[i];
+        if (c == '%') {
+            if (data.length - i < 3) return nil;
+            int hi = hexDigit(bytes[i+1]), lo = hexDigit(bytes[i+2]);
+            if (hi < 0 || lo < 0) return nil;
+            c = (uint8_t)(hi * 16 + lo);
+            i += 2;
+        } else if (form && c == '+') c = ' ';
+        bytes[out++] = c;
+    }
+    data.length = out;
+    return VWDecode(data);
+}
+
+NSString *VWUnescape(NSString *raw) { return decodePart(raw, NO); }
 
 static NSDictionary *fields(NSString *source, BOOL query) {
     if (!source) return nil;
@@ -24,8 +48,8 @@ static NSDictionary *fields(NSString *source, BOOL query) {
     for (NSString *pair in [source componentsSeparatedByString:@"&"]) {
         NSRange eq = [pair rangeOfString:@"="];
         if (eq.location == NSNotFound && !query) return nil;
-        NSString *name = unquote(eq.location == NSNotFound ? pair : [pair substringToIndex:eq.location]);
-        NSString *value = eq.location == NSNotFound ? @"" : unquote([pair substringFromIndex:NSMaxRange(eq)]);
+        NSString *name = decodePart(eq.location == NSNotFound ? pair : [pair substringToIndex:eq.location], YES);
+        NSString *value = eq.location == NSNotFound ? @"" : decodePart([pair substringFromIndex:NSMaxRange(eq)], YES);
         if (!name.length || !value || result[name] || result.count >= 100) return nil;
         result[name] = value;
     }
@@ -43,7 +67,7 @@ static BOOL target(VWRequest *r, NSString *uri) {
     }
     NSMutableArray *parts = [NSMutableArray array];
     for (NSString *raw in [uri componentsSeparatedByString:@"/"]) {
-        NSString *part = raw.stringByRemovingPercentEncoding;
+        NSString *part = VWUnescape(raw);
         if (!part || [part isEqual:@"."] || [part isEqual:@".."] ||
             [part containsString:@"/"] || [part containsString:@"\\"] ||
             [part rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
@@ -53,9 +77,15 @@ static BOOL target(VWRequest *r, NSString *uri) {
     return YES;
 }
 
+BOOL VWLocalLocation(NSString *path) {
+    // Use the same decoded segment checks as the next request.
+    return path.length <= VWTargetLimit && VWMatch(path, @"/[A-Za-z0-9_./~%-]*") &&
+        target([VWRequest new], path);
+}
+
 // Keep the original JSON text, including integer and decimal spellings.
 // json_tree sees duplicate keys before a dictionary decoder could collapse them.
-static BOOL validObject(NSData *data) {
+BOOL VWValidJSONObject(NSData *data) {
     // Match the native JSON module's nesting bound before decoding.
     int depth = 0;
     BOOL quoted = NO;
@@ -100,6 +130,25 @@ static ssize_t readUntil(int fd, void *target, size_t count, uint64_t deadline) 
     }
 }
 
+// A proxy can write the headers and body separately. Closing a Unix socket
+// with an outstanding write may discard the 403 and give the proxy EPIPE.
+// Only discard a small, unambiguous body. Never decode it or extend the
+// request deadline to wait for a rejected client.
+static void discardRejectedBody(VWRequest *r, NSUInteger received, uint64_t deadline) {
+    NSString *length = r.headers[@"content-length"];
+    if (!length || r.headers[@"expect"] || r.headers[@"transfer-encoding"] ||
+        !VWMatch(length, @"[0-9]{1,8}")) return;
+    NSUInteger size = length.integerValue;
+    if (size > 16384 || received >= size) return;
+    uint64_t limit = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 250000000ULL;
+    uint8_t bytes[4096];
+    while (received < size) {
+        ssize_t n = readUntil(r.fd, bytes, MIN(sizeof bytes, size - received), MIN(deadline, limit));
+        if (n <= 0) break;
+        received += (NSUInteger)n;
+    }
+}
+
 static int readHead(VWRequest *r, NSMutableData *buffer, int port, uint64_t deadline) {
     NSData *delimiter = VWUTF8(@"\r\n\r\n");
     NSRange end;
@@ -122,7 +171,7 @@ static int readHead(VWRequest *r, NSMutableData *buffer, int port, uint64_t dead
     if (![@[@"GET", @"POST", @"PUT", @"PATCH", @"DELETE", @"HEAD", @"OPTIONS"] containsObject:request[0]]) return 501;
     r.head = [request[0] isEqual:@"HEAD"];
     r.method = r.head ? @"GET" : request[0];
-    if ([request[1] length] > 2048) return 414;
+    if ([request[1] length] > VWTargetLimit) return 414;
     r.target = request[1];
     if (!target(r, r.target)) return 400;
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
@@ -149,7 +198,9 @@ static int readHead(VWRequest *r, NSMutableData *buffer, int port, uint64_t dead
                 [NSString stringWithFormat:@"127.0.0.1:%d", port]] containsObject:host]) return 400;
         origin = [@"http://" stringByAppendingString:host];
     }
-    if (headers[@"origin"] && ![headers[@"origin"] isEqual:origin]) return 403;
+    int cors = VWCORSCheck(r, origin);
+    if (cors == 403) discardRejectedBody(r, buffer.length, deadline);
+    if (cors) return cors;
     if (headers[@"transfer-encoding"]) return 400;
     if (headers[@"content-encoding"]) return 415;
     if (headers[@"expect"]) return 417;
@@ -168,7 +219,7 @@ int VWReadRequest(VWRequest *r, int port) {
     BOOL multipart = [type.lowercaseString hasPrefix:@"multipart/form-data;"];
     if (length.length > 8 || length.integerValue > (multipart ? 2 * 1024 * 1024 : 16384)) return 413;
     NSUInteger size = length.integerValue;
-    if (data.length > size || (size && [r.method isEqual:@"GET"])) return 400;
+    if (data.length > size || (size && ([r.method isEqual:@"GET"] || r.state[@"preflight"]))) return 400;
     if (!size) return 0;
     uint8_t chunk[8192];
     while (data.length < size) {
@@ -181,7 +232,7 @@ int VWReadRequest(VWRequest *r, int port) {
     NSString *text = VWDecode(data);
     if (!text) return 400;
     if ([type.lowercaseString hasPrefix:@"application/json"]) {
-        if (!validObject(data)) return 400;
+        if (!VWValidJSONObject(data)) return 400;
         r.body = text;
     } else {
         NSDictionary *form = fields(text, NO);

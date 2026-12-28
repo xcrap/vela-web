@@ -3,11 +3,10 @@
 from base64 import b64decode, b64encode, urlsafe_b64encode
 from hashlib import sha256
 import hmac
-from pathlib import Path
 import time
 import unittest
 
-from test_auth import AuthHarness
+from test_auth import AuthHarness, SODIUM
 
 APP = """import crypto
 import json
@@ -67,6 +66,14 @@ class Crypto(AuthHarness):
         self.request(403, expired + "&signature=" + signature(origin, expired))
         self.request(200, self.sign("/")[len(origin):])
 
+    def test_signed_target_includes_signature_in_limit(self):
+        origin = f"http://127.0.0.1:{self.port}"
+        extra = 2048 - len(self.sign("/")[len(origin):])
+        target = self.sign("/" + "a" * extra)[len(origin):]
+        self.assertEqual(len(target), 2048)
+        self.request(200, target)
+        self.sign("/" + "a" * (extra + 1), 422)
+
     def test_signed_url_grace_period(self):
         def old_link():
             origin = f"http://127.0.0.1:{self.port}"
@@ -81,7 +88,15 @@ class Crypto(AuthHarness):
         self.rotate(previous=False)
         self.request(403, old_link())
 
-    @unittest.skipUnless(Path("/opt/homebrew/opt/libsodium/lib/libsodium.dylib").is_file(), "libsodium unavailable")
+    @unittest.skipUnless(SODIUM, "libsodium unavailable")
+    def test_existing_v1_ciphertext(self):
+        # libsodium XChaCha20-Poly1305, test app key, nonce bytes 0..23.
+        sealed = "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXHAugi+xhvDjEDdB9axZXCuGuDtu8b56uPDk="
+        data = {"value": sealed, "purpose": "contacts"}
+        self.assertEqual(self.request(200, "/decrypt", data=data)[1], "São Jorge")
+        self.request(422, "/decrypt", data=dict(data, purpose="wrong"))
+
+    @unittest.skipUnless(SODIUM, "libsodium unavailable")
     def test_encrypt_current_decrypt_previous(self):
         def crypto(path, value, status=200):
             return self.request(status, path, data={"value": value, "purpose": "rotation"})[1]
@@ -96,11 +111,12 @@ class Crypto(AuthHarness):
 
     def test_noncanonical_paths_and_duplicate_parameters(self):
         for path in ("//other", "https://example.org", "/../admin", "/%2E", "/a%2Fb", "/%252f", "/%00",
+                     "/%FF", "/ab%00cd", "/bad%", "/query?text=abc%00def",
                      "/x#fragment", "/x?foo=a+b", "/x?x=3&x=4", "/x?Signature=x", "/x?expires=1"):
             with self.subTest(path=path):
                 self.sign(path, 422)
 
-    @unittest.skipUnless(Path("/opt/homebrew/opt/libsodium/lib/libsodium.dylib").is_file(), "libsodium unavailable")
+    @unittest.skipUnless(SODIUM, "libsodium unavailable")
     def test_cipher_roundtrip_context_and_tamper(self):
         def cipher(path, text, purpose="contacts", status=200):
             return self.request(status, path, data={"value": text, "purpose": purpose})[1]

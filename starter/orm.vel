@@ -38,6 +38,16 @@ fn where(query: Query, key: string, value: string) -> Query {
     return filter(query, compare(key, "=", value))
 }
 
+fn whereBetween(query: Query, key: string, low: string, high: string) -> Query {
+    lower = filter(query, compare(key, ">=", low))
+    return filter(lower, compare(key, "<=", high))
+}
+
+fn when(query: Query, enabled: bool, scope: scoped fn(Query) -> Query) -> Query {
+    if enabled { return scope(query) }
+    return query
+}
+
 // Match a literal substring. %, _ and ! are values, never SQL wildcards.
 fn search(query: Query, key: string, value: string) -> Query {
     return filter(query, compare(key, "contains", value))
@@ -88,6 +98,22 @@ fn select(query: Query, columns: string) -> Result {
     return execute(query, "select", columns)
 }
 
+fn value(query: Query, column: string) -> Result {
+    return execute(query, "value", column)
+}
+
+fn pluck(query: Query, column: string) -> Result {
+    return execute(query, "pluck", column)
+}
+
+fn paginate(query: Query, number: u64, size: u64) -> Result {
+    return execute(page(query, number, size), "paginate", "")
+}
+
+fn simplePaginate(query: Query, number: u64, size: u64) -> Result {
+    return execute(page(query, number, size), "simplePaginate", "")
+}
+
 fn first(query: Query) -> Result {
     return execute(query, "first", "")
 }
@@ -124,6 +150,16 @@ fn find(database: string, model: string, id: string) -> Result {
     return first(where(table(database, model), "id", id))
 }
 
+fn firstOrFail(query: Query) -> Result {
+    row = first(query)?
+    if row == "null" { return failure("Model not found") }
+    return success(row)
+}
+
+fn findOrFail(database: string, model: string, id: string) -> Result {
+    return firstOrFail(where(table(database, model), "id", id))
+}
+
 fn parentId(parent: string) -> Result {
     if json.raw(parent, "id")? == "null" { return failure("Missing parent id") }
     return json.get(parent, "id")
@@ -148,6 +184,71 @@ fn insert(database: string, model: string, fields: string) -> Result {
 
 fn insertMany(database: string, model: string, rows: string) -> Result {
     return execute(table(database, model), "insertMany", rows)
+}
+
+fn upsert(database: string, model: string, rows: string, identity: string, changes: string) -> Result {
+    payload = "[" + json.quote(rows) + "," + json.quote(identity) + "," + json.quote(changes) + "]"
+    return execute(table(database, model), "upsert", payload)
+}
+
+fn referenceId(parent: string) -> Result {
+    id = json.raw(parent, "id")?
+    if id[0] == '"' && id.len > 2 { return success(id) }
+    n = scan.integer(id, 0)
+    if n.end != id.len || text(n.value) != id { return failure("Expected an integer or text parent ID") }
+    return success(id)
+}
+
+// Keep the parent's ID separate from caller-supplied values. A conflicting
+// foreign key is an error, even if its spelling differs only by case.
+fn createRelated(database: string, model: string, foreignKey: string, parent: string, fields: string) -> Result {
+    return insertWithKey(database, model, foreignKey, referenceId(parent)?, fields)
+}
+
+fn insertWithKey(database: string, model: string, key: string, raw: string, fields: string) -> Result {
+    payload = "[" + json.quote(key) + "," + json.parse(raw)? + "," + json.quote(fields) + "]"
+    return execute(table(database, model), "insertRelated", payload)
+}
+
+fn associate(query: Query, foreignKey: string, parent: string) -> Result {
+    return update(query, "{" + json.quote(foreignKey) + ":" + referenceId(parent)? + "}")
+}
+
+fn dissociate(query: Query, foreignKey: string) -> Result {
+    return update(query, "{" + json.quote(foreignKey) + ":null}")
+}
+
+// Require a unique index on the lookup column to arbitrate concurrent inserts.
+// On an existing match, hold the row lock until the write and reload finish.
+fn saveMatch(database: string, model: string, key: string, value: string, fields: string, change: bool) -> Result {
+    json.parse(fields)?
+    if fields[json.skip(fields, 0)] != '{' { return failure("Expected one model object") }
+    return transaction(database, fn[model, key, value, fields, change](db) {
+        target = where(table(db, model), key, value)
+        rows = forUpdate(page(target, 1, 2))?
+        second = json.at(rows, 1)
+        if second.ok { return failure("Expected a unique lookup key") }
+        found = json.at(rows, 0)
+        if found.ok {
+            if !change { return found }
+            update(where(target, "id", json.get(found.value, "id")?), fields)?
+        } else {
+            insertWithKey(db, model, key, json.quote(value), fields)?
+        }
+        saved = firstOrFail(target)?
+        if found.ok && json.raw(found.value, "id")? != json.raw(saved, "id")? {
+            return failure("A model update cannot change its ID")
+        }
+        return success(saved)
+    })
+}
+
+fn firstOrCreate(database: string, model: string, key: string, value: string, defaults: string) -> Result {
+    return saveMatch(database, model, key, value, defaults, false)
+}
+
+fn updateOrCreate(database: string, model: string, key: string, value: string, fields: string) -> Result {
+    return saveMatch(database, model, key, value, fields, true)
 }
 
 fn increment(query: Query, key: string, delta: i64) -> Result {
@@ -190,12 +291,57 @@ fn finish(database: string, outcome: Result) -> Result {
     return outcome
 }
 
+// Keep early returns and ? inside the callback, so finish sees every outcome.
+fn transaction(database: string, work: scoped fn(string) -> Result) -> Result {
+    begin(database)?
+    outcome = work(database)
+    closed = finish(database, outcome)
+    if outcome.ok && !closed.ok {
+        // A callback that ignored a failed query can leave a failed savepoint.
+        // A driver-level commit error already discarded the handle.
+        cleanup = rollback(database)
+        if !cleanup.ok { return failure(closed.error + ". " + cleanup.error) }
+    }
+    return closed
+}
+
 // Fetch one extra row to issue a cursor without a count or offset query.
 fn cursor(query: Query, token: string, size: u64) -> Result {
     if query.number != 0 || query.size != 0 { return failure("Choose page or cursor pagination") }
     next = query
     next.size = size
     return execute(next, "cursor", token)
+}
+
+// Use the original upper bound so a callback can safely append new IDs.
+// Rows may leave the filter during processing without shifting later pages.
+fn chunkById(query: Query, size: u64, visit: scoped fn(string, string) -> Result) -> Result {
+    if size == 0 || size > 1000 { return failure("Expected a chunk size from 1 to 1000") }
+    if query.ordering != "" || query.number != 0 || query.size != 0 {
+        return failure("Expected an unordered, unpaged query for chunkById")
+    }
+    high = max(query, "id")?
+    if high == "null" { return success("0") }
+    number = scan.integer(high, 0)
+    if number.end != high.len || text(number.value) != high {
+        return failure("chunkById requires signed integer IDs")
+    }
+    bounded = filter(query, compare("id", "<=", high))
+    token = ""
+    batches = 0
+    more = true
+    while more {
+        batch = cursor(bounded, token, size)?
+        rows = json.raw(batch, "data")?
+        firstRow = json.at(rows, 0)
+        if firstRow.ok {
+            visit(query.database, rows)?
+            batches = batches + 1
+        }
+        more = json.raw(batch, "next_cursor")? != "null"
+        if more { token = json.getString(batch, "next_cursor")? }
+    }
+    return success(text(batches))
 }
 
 struct Binding {
@@ -315,6 +461,44 @@ fn matching(relation: Relation, column: string, value: string) -> Relation {
 
 fn counted(relation: Relation) -> Relation {
     return Relation(relation.name + "_count", "[\"count\"," + relation.definition + "]")
+}
+
+fn withExists(relation: Relation) -> Relation {
+    return Relation(relation.name + "_exists", "[\"exists\"," + relation.definition + "]")
+}
+
+fn aggregate(relation: Relation, operation: string, key: string) -> Relation {
+    return Relation(relation.name + "_" + operation + "_" + key,
+        "[" + json.quote(operation) + "," + relation.definition + "," + json.quote(key) + "]")
+}
+
+fn withSum(relation: Relation, key: string) -> Relation {
+    return aggregate(relation, "sum", key)
+}
+
+fn withAvg(relation: Relation, key: string) -> Relation {
+    return aggregate(relation, "avg", key)
+}
+
+fn withMin(relation: Relation, key: string) -> Relation {
+    return aggregate(relation, "min", key)
+}
+
+fn withMax(relation: Relation, key: string) -> Relation {
+    return aggregate(relation, "max", key)
+}
+
+fn whereCount(query: Query, relation: Relation, op: string, threshold: u64) -> Query {
+    return filter(query, "[null,\"has\",[" + relation.definition + "," +
+        json.quote(op) + "," + json.quote(text(threshold)) + "]]")
+}
+
+fn whereHas(query: Query, relation: Relation) -> Query {
+    return whereCount(query, relation, "exists", 1)
+}
+
+fn whereMissing(query: Query, relation: Relation) -> Query {
+    return whereCount(query, relation, "absent", 0)
 }
 
 // Restrict related records to public fields. Include keys needed by children.

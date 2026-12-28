@@ -9,9 +9,11 @@
 @property(copy) NSArray<NSString *> *columns;
 @property(copy) NSArray<NSArray *> *filters;
 @property(copy) NSArray<VWRelation *> *children;
-@property BOOL pivot, single, latest, counted;
+@property(copy) NSString *aggregate, *measure;
+@property BOOL pivot, single, latest;
 @end
 
 VWRelation *vwPlanRelation(NSString *name, NSArray *definition);
+NSString *vwRelatedCondition(VWConnection *db, NSString *outer, NSArray *spec, NSMutableArray *values);
 NSArray *vwFetchRelation(VWConnection *db, VWRelation *plan, NSString *model,
                          NSArray *keys, NSUInteger limit, NSString **error);

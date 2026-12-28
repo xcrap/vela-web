@@ -112,7 +112,7 @@ def execute(app, program, routes, fixture):
                 if browser:
                     chromium(app, address, cases, observe, database.parent)
                 else:
-                    checks.run_cases(address, cases, observe=observe)
+                    checks.run_cases(address, cases, observe=observe, database=database)
         return name, len(cases), hits, None
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         return name, 0, hits, str(error)

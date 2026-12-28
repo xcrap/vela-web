@@ -8,7 +8,7 @@ Production closes public registration by default. Set `VELA_REGISTRATION=1` to a
 
 ## Shared authentication
 
-Use the full macOS starter with Homebrew `libpq` installed when building and running the server. Set **`VELA_AUTH_DATABASE_URL`** on every host to point to one PostgreSQL database for this app and environment. The ORM's `VELA_DATABASE_URL` setting is independent. A load balancer can route each request to any host.
+Build the full starter with PostgreSQL client headers and keep the client library available at runtime. Use Homebrew `libpq` on macOS or `libpq-dev` and `libpq5` on Debian. Set **`VELA_AUTH_DATABASE_URL`** on every host to point to one PostgreSQL database for this app and environment. The ORM's `VELA_DATABASE_URL` setting is independent. A load balancer can route each request to any host.
 
 1. Provision a private PostgreSQL database and a dedicated runtime role such as `vela_accounts`. As the schema owner, run `psql -X -v ON_ERROR_STOP=1 -f APP/database/auth_postgres.sql` once against the chosen database. The [schema](../starter/database/auth_postgres.sql) creates the `vela_auth` namespace. The runtime doesn't create tables or require owner rights.
 2. As the owner, grant the runtime role access. Keep administrative permission changes separate from the server role.
@@ -49,7 +49,7 @@ The browser sends codes in POST bodies. Verification and recovery email messages
 3. Registration returns 201. Completed password login returns 200. Both return the user ID and normalized email. A 202 with `{"two_factor":true}` requires the [second step](#authenticator-apps) below. Save the replacement cookie and request `GET /auth/csrf` again. The old session, values and token have been invalidated.
 4. Request `GET /auth/me` for the current identity. Use `POST /auth/logout` with the cookie and current CSRF token to end this browser session.
 
-Registration accepts common ASCII mailbox addresses. The account name is case-insensitive. Passwords require at least 15 Unicode code points and fit in 1,024 UTF-8 bytes. The local adapter uses Apple's CommonCrypto PBKDF2-HMAC-SHA256 with a fresh 16-byte salt and 600,000 iterations. Each email has five registration or login attempts per 60-second window. Success clears the counter. Further attempts return 429.
+Registration accepts common ASCII mailbox addresses. The account name is case-insensitive. Passwords require at least 15 Unicode code points and fit in 1,024 UTF-8 bytes. The server uses PBKDF2-HMAC-SHA256 with a fresh 16-byte salt and 600,000 iterations. CommonCrypto on macOS and OpenSSL on Linux read and write the same hashes. Each email has five registration or login attempts per 60-second window. Success clears the counter. Further attempts return 429.
 
 ## Verify an email or reset a password
 
@@ -169,7 +169,19 @@ Authenticator enrollment, protected cookies, signed links and encrypted values r
 1. Generate a new key at a different private path. Keep the existing key available.
 2. Restart with `--key-file NEW --previous-key-file OLD`. Repeat `--previous-key-file` for additional prior keys. Both `start` and `service:plan` accept these flags. Local processes can set `VELA_APP_PREVIOUS_KEYS` to a comma-separated list of the earlier base64 keys.
 3. New writes always use the current key. Readers try the primary key first, then each previous key. A valid authenticator code automatically rewraps that user's seed with the current key. A recovery code cannot migrate the seed.
-4. Before retiring a prior key, migrate persistent ciphertext by decrypting and encrypting it again, account for dormant authenticator users, and allow old links and cookies to expire. Retiring a key early can invalidate these credentials. Database-backed session IDs and password hashes are independent of this key.
+4. Migrate dormant and pending authenticator setups with `auth:rewrap`. Back up the account store first. Use a maintenance window and ensure every server writes with the new primary key. The command takes a SQLite writer lock or PostgreSQL table locks. Set the same `VELA_AUTH_DATABASE_URL` as the servers for shared authentication and run the command once per account store.
+
+```sh
+./vela web auth:rewrap APP --storage DATA --key-file NEW --previous-key-file OLD
+./vela web auth:rewrap APP --storage DATA --key-file NEW --previous-key-file OLD --apply
+./vela web auth:rewrap APP --storage DATA --key-file NEW
+```
+
+The first command verifies every stored seed and reports `store`, `confirmed`, `pending`, `needs_rewrap` and `updated` without changing the records. Check the store and counts before applying. The second runs the same check and commits the necessary updates together. A missing key, invalid seed or failed update rolls back the transaction. Rerunning the command skips seeds already protected by the primary key. In a release directory, use `./web auth:rewrap` with the same options and omit `APP`.
+
+For the last check, unset `VELA_APP_PREVIOUS_KEYS` in the maintenance shell. Expect `needs_rewrap` to be zero. To reverse a planned rotation while both keys are available, pause writes and repeat the preview and apply steps with the old and new key files exchanged.
+
+The command covers the framework's stored authenticator seeds only. Before retiring a prior key, migrate application ciphertext by decrypting and encrypting it again, and allow old signed links and cookies to expire. Database-backed session IDs and password hashes are independent of this key.
 
 Retaining a compromised key would keep its signatures valid. Treat a compromise as an incident requiring revocation and credential replacement. See [Laravel Rust key rotation](https://laravel.com/rust/docs/encryption).
 
@@ -193,7 +205,7 @@ For the JSON API, use a signed-in browser cookie and the current CSRF token for 
 
 Confirmation, regeneration and removal revoke all other sessions, personal tokens and pending challenges for the account. Each rotates the current session. Password rechecks and code checks have separate limits of five unsuccessful attempts per minute per account. A password reset alone cannot bypass an active second factor.
 
-The implementation follows [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238.html) and [OWASP guidance on authenticator secrets](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html). CommonCrypto computes HMAC-SHA1 for six digits at 30-second intervals and AES key wrap for the random seed. Each user has a separate wrapping key. The server accepts one adjacent time step on either side and rejects previously accepted steps. Keep the server clock synchronized. See also [Laravel Rust two-factor authentication](https://laravel.com/rust/docs/two-factor-authentication).
+The implementation follows [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238.html) and [OWASP guidance on authenticator secrets](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html). CommonCrypto on macOS and OpenSSL on Linux compute six digits with HMAC-SHA1 at 30-second intervals and protect the random seed with RFC 3394 AES-256 key wrap. QR generation uses Core Image on macOS or libqrencode and libpng on Linux. No secret is sent to an image service. Each user has a separate wrapping key. The server accepts one adjacent time step on either side and rejects previously accepted steps. Keep the server clock synchronized. See also [Laravel Rust two-factor authentication](https://laravel.com/rust/docs/two-factor-authentication).
 
 ## Provider sign-in
 
@@ -254,14 +266,14 @@ link = crypto.signedUrl("/reports/42?format=csv", 300)?
 if !crypto.validSignature() { return web.error(403, "Invalid or expired link") }
 ```
 
-The absolute URL uses the configured production origin or the validated loopback host. HMAC-SHA256 covers the origin, GET method, exact path, ordered query and expiration. HEAD follows GET. Use a lifetime of one second to 365 days. Pass an origin-relative path up to 4,096 bytes with canonical percent-encoding, unique ASCII query names and no fragments, empty segments, dot segments, `expires` or `signature`. Preserve the exact request target through the proxy. Anyone with the link can reuse it until expiration.
+The absolute URL uses the configured production origin or the validated loopback host. HMAC-SHA256 covers the origin, GET method, exact path, ordered query and expiration. HEAD follows GET. Use a lifetime of one second to 365 days. The complete request target including expiration and signature must fit in 2,048 bytes. Pass an origin-relative path with canonical percent-encoding, unique ASCII query names and no fragments, empty segments, dot segments, `expires` or `signature`. Preserve the exact request target through the proxy. Anyone with the link can reuse it until expiration.
 
 ```vela
 sealed = crypto.encrypt(contact, "profile.contact")?
 contactAgain = crypto.decrypt(sealed, "profile.contact")?
 ```
 
-Encryption uses [libsodium XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction) with a fresh 24-byte nonce and a separate application subkey. The adapter loads `/opt/homebrew/opt/libsodium/lib/libsodium.dylib` on demand. Missing keys or libraries return failure. Use a trusted purpose string of 1–256 bytes to bind values to a context, such as a field and owner ID. Text can contain up to 1 MiB of UTF-8. Changing the ciphertext or purpose causes decryption to fail. Encrypted values have no automatic expiration.
+Encryption uses [libsodium XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction) with a fresh 24-byte nonce and a separate application subkey. Linux links the system libsodium at build time. The macOS adapter loads `/opt/homebrew/opt/libsodium/lib/libsodium.dylib` on demand. Missing keys or unavailable encryption return failure. Use a trusted purpose string of 1–256 bytes to bind values to a context, such as a field and owner ID. Text can contain up to 1 MiB of UTF-8. Changing the ciphertext or purpose causes decryption to fail. Encrypted values have no automatic expiration.
 
 ## Tests
 

@@ -1,5 +1,9 @@
+#import "transport.h"
 #import "services_fake.h"
 #import "services_events.h"
+#if defined(__linux__) || defined(VW_USE_CURL)
+#import "services_curl.h"
+#else
 #import <Security/Security.h>
 
 // One short-lived session per request. A serial delegate queue bounds decoded
@@ -96,6 +100,8 @@ static NSArray *anchor(NSString *file) {
     return certificate ? @[certificate] : nil;
 }
 
+#endif
+
 static NSURL *endpoint(NSString *root, NSString *path) {
     NSURLComponents *base = [NSURLComponents componentsWithString:root ?: @""];
     if (![base.scheme.lowercaseString isEqual:@"https"] || !base.host.length || base.user || base.password ||
@@ -126,7 +132,8 @@ static BOOL headers(NSMutableURLRequest *request, const char *text) {
     return YES;
 }
 
-static vx_result sendRequest(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL stream) {
+#if !defined(__linux__) && !defined(VW_USE_CURL)
+static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL stream) {
     VWHTTPDelegate *client = [VWHTTPDelegate new];
     if (ca.length && !(client.roots = anchor(ca))) return vx_error("invalid HTTP CA file");
     client.finished = dispatch_semaphore_create(0);
@@ -165,22 +172,34 @@ static vx_result sendRequest(NSURLRequest *request, NSString *ca, uint64_t timeo
     return json ? vx_ok(json.bytes, json.length) : vx_error("invalid HTTP response");
 }
 
+#endif
+
 static vx_result perform(const char *profile, const char *method, const char *path, const char *fields,
                          const char *body, uint64_t seconds, BOOL stream, NSString *traceparent) {
     @autoreleasepool {
-        BOOL ai = !strcmp(profile, "ai");
+        BOOL anthropic = !strcmp(profile, "anthropic"), gemini = !strcmp(profile, "gemini");
+        BOOL ai = !strcmp(profile, "ai") || anthropic || gemini;
         if (!ai && strcmp(profile, "http")) return vx_error("unknown HTTP client");
+        NSString *prefix = anthropic ? @"VELA_ANTHROPIC" : gemini ? @"VELA_GEMINI" : ai ? @"VELA_AI" : @"VELA_HTTP";
         if (!seconds || seconds > 120 || vx_len(path) > 8192 || vx_len(fields) > 16384 ||
             vx_len(body) > 1048576) return vx_error("invalid HTTP size or timeout");
         NSDictionary *env = NSProcessInfo.processInfo.environment;
-        BOOL fake = VWIsFake(@(profile));
-        NSURL *url = endpoint(fake ? @"https://fixture.invalid" : env[ai ? @"VELA_AI_BASE" : @"VELA_HTTP_BASE"], @(path));
-        if (!url) return vx_error("expected an HTTPS base URL and a safe relative path");
+        NSString *kind = ai ? @"ai" : @"http";
+        BOOL fake = VWIsFake(kind);
+        NSURL *url = endpoint(fake ? @"https://fixture.invalid" : env[[prefix stringByAppendingString:@"_BASE"]], @(path));
+        if (!url || vx_len(path) != strlen(path))
+            return vx_error("expected an HTTPS base URL and a safe relative path");
         NSString *verb = @(method);
         if (![@[@"GET",@"POST",@"PUT",@"PATCH",@"DELETE",@"HEAD"] containsObject:verb] ||
             (([verb isEqual:@"GET"] || [verb isEqual:@"HEAD"]) && vx_len(body))) return vx_error("invalid HTTP method or body");
-        if (ai && (![verb isEqual:@"POST"] || (strcmp(path, "/chat/completions") && strcmp(path, "/embeddings"))))
-            return vx_error("invalid AI route");
+        // Each provider has its own credential, origin and fixed operation paths.
+        if (ai) {
+            BOOL valid = anthropic ? !strcmp(path, "/messages") :
+                gemini ? VWMatch(@(path), stream ? @"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:streamGenerateContent[?]alt=sse"
+                                                : @"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:generateContent")
+                       : !strcmp(path, "/chat/completions") || (!stream && !strcmp(path, "/embeddings"));
+            if (![verb isEqual:@"POST"] || !valid) return vx_error("invalid AI route");
+        }
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.HTTPMethod = verb;
         request.timeoutInterval = seconds;
@@ -190,7 +209,7 @@ static vx_result perform(const char *profile, const char *method, const char *pa
             [request setValue:traceparent forHTTPHeaderField:@"traceparent"];
         if (stream) [request setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
         if (fake) {
-            vx_result result = VWFakeHTTP(@(profile), verb, @(path), @(body));
+            vx_result result = VWFakeHTTP(kind, verb, @(path), @(body));
             if (!stream || *result.error) return result;
             NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:result.value
                 length:vx_len(result.value)] options:0 error:nil];
@@ -201,14 +220,22 @@ static vx_result perform(const char *profile, const char *method, const char *pa
             [reader finish:NULL];
             return [reader open];
         }
-        NSString *key = env[ai ? @"VELA_AI_KEY" : @"VELA_HTTP_TOKEN"];
-        if (ai && !key.length) return vx_error("set VELA_AI_KEY");
+        NSString *key = env[ai ? [prefix stringByAppendingString:@"_KEY"] : @"VELA_HTTP_TOKEN"];
+        if (ai && !key.length) return vx_error(anthropic ? "set VELA_ANTHROPIC_KEY" :
+                                              gemini ? "set VELA_GEMINI_KEY" : "set VELA_AI_KEY");
         if (key.length) {
             if ([key rangeOfString:@"[^!-~]" options:NSRegularExpressionSearch].location != NSNotFound)
                 return vx_error("invalid HTTP credential");
-            [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+            if (anthropic) {
+                [request setValue:key forHTTPHeaderField:@"x-api-key"];
+                [request setValue:@"2023-06-01" forHTTPHeaderField:@"anthropic-version"];
+            } else if (gemini) {
+                [request setValue:key forHTTPHeaderField:@"x-goog-api-key"];
+            } else {
+                [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+            }
         }
-        return sendRequest(request, env[ai ? @"VELA_AI_CA" : @"VELA_HTTP_CA"], seconds, stream);
+        return VWSendHTTP(request, env[[prefix stringByAppendingString:@"_CA"]], seconds, stream);
     }
 }
 

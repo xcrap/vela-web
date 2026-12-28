@@ -1,6 +1,6 @@
 # From a resource to a client
 
-These commands start from the workspace root on Apple Silicon. The API generators also work with [portable applications](../PORTABLE.md). The resource generator uses the full framework.
+These commands start from the workspace root on Apple Silicon or [Linux ARM64](../LINUX.md). The API generators also work with [portable applications](../PORTABLE.md). The resource generator uses the full framework.
 
 ```sh
 app=.build/catalog

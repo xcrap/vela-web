@@ -1,3 +1,4 @@
+import http
 import json
 
 // Profiles select deployment-owned HTTPS origins and credentials.
@@ -9,6 +10,35 @@ fn request(method: string, path: string, headers: string, data: string, seconds:
 
 fn get(path: string) -> Result {
     return request("GET", path, "{}", "", 10)
+}
+
+// Keep field order and escape each key and value separately. Only text
+// values are accepted, so arrays and objects never become implicit strings.
+fn parameters(fields: string) -> Result {
+    if fields.len > 65536 { return failure("HTTP fields exceed 64 KiB") }
+    values = dict()
+    json.index(fields, mut values)?
+    if values.len > 128 { return failure("too many HTTP fields") }
+    pairs = stringVector()
+    for i in 0..values.len {
+        name = keyAt(values, i)
+        value = json.stringAt(fields, values[name])?
+        pair = http.form("", name, value)?
+        push(mut pairs, pair)
+    }
+    return success(joinText(pairs, "&"))
+}
+
+fn query(path: string, fields: string) -> Result {
+    data = parameters(fields)?
+    if data == "" { return get(path) }
+    if contains(path, "?") { return get(path + "&" + data) }
+    return get(path + "?" + data)
+}
+
+fn form(path: string, fields: string) -> Result {
+    return request("POST", path, "{\"Content-Type\":\"application/x-www-form-urlencoded\"}",
+        parameters(fields)?, 10)
 }
 
 fn head(path: string) -> Result {

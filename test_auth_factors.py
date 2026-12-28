@@ -1,12 +1,13 @@
 """End-to-end authenticator tests. All accounts, codes and keys are disposable."""
 
-from base64 import b32decode, b64decode
+from base64 import b32decode, b32encode, b64decode
 from hashlib import sha256
 from hmac import digest
 from http.client import HTTPConnection
 from contextlib import closing
 from urllib.parse import urlencode
 import re
+import struct
 import time
 import unittest
 
@@ -30,7 +31,11 @@ class Factors(AuthHarness):
         _, setup = self.request(200, BASE + "/enroll", *session, PASSWORD)
         secret = setup["secret"]
         self.assertIn("secret=" + secret, setup["uri"])
-        self.assertTrue(b64decode(setup["qr_png"]).startswith(b"\x89PNG\r\n\x1a\n"))
+        png = b64decode(setup["qr_png"], validate=True)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        width, height = struct.unpack(">II", png[16:24])
+        self.assertEqual(width, height)
+        self.assertGreaterEqual(width, (21 + 8) * 6)
         return secret
 
     def enable(self, session):
@@ -56,6 +61,20 @@ class Factors(AuthHarness):
         self.assertNotEqual(cookie, guest[0])
         self.request(401, "/auth/me", cookie)
         return self.session(cookie)
+
+    def test_existing_wrapped_seed(self):
+        # CommonCrypto RFC 3394 output for account 1 and seed bytes 32..63.
+        self.register()
+        wrapped = bytes.fromhex("b1fbf0fd27138dac37b15ce6a6be4183c1dc7c95"
+                                "f113e535ca196753ddff599203aba3ad30f3c695")
+        with self.db:
+            self.db.execute("INSERT INTO auth_factors(user_id,wrapped,last_step) VALUES(1,?,0)", (wrapped,))
+        session = self.login()
+        secret = b32encode(bytes(range(32, 64))).decode().rstrip("=")
+        code = totp(secret, int(time.time()) // 30)
+        self.request(200, BASE + "/challenge", *session, {"code": code})
+        # A successful proof re-wraps with the primary key on either host.
+        self.assertEqual(self.db.execute("SELECT wrapped FROM auth_factors").fetchone(), (wrapped,))
 
     def test_challenge_and_single_use_codes(self):
         session = self.register()

@@ -85,7 +85,7 @@ vx_result vx_ext_storeFile(const char *owner, const char *field) {
     if (!data) return vx_error("Missing file");
     int dir = directory(@(owner), YES);
     if (dir < 0) return vx_error("Storage unavailable");
-    NSString *key = NSUUID.UUID.UUIDString.lowercaseString;
+    NSString *key = VWUUID();
     const char *name = key.fileSystemRepresentation;
     int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     BOOL ok = fd >= 0;
@@ -99,7 +99,11 @@ vx_result vx_ext_storeFile(const char *owner, const char *field) {
         }
         // Metadata is optional. On filesystems without xattrs, list the ID.
         NSData *label = VWUTF8(file[@"label"]);
+#ifdef __linux__
+        if (ok) fsetxattr(fd, "user.vela.label", label.bytes, label.length, 0);
+#else
         if (ok) fsetxattr(fd, "local.vela.label", label.bytes, label.length, 0, 0);
+#endif
         if (close(fd) != 0) ok = NO;
         if (!ok) unlinkat(dir, name, 0);
     }
@@ -152,7 +156,11 @@ vx_result vx_ext_storedFiles(const char *owner) {
             struct stat st;
             if (fstat(file, &st) == 0 && S_ISREG(st.st_mode)) {
                 char name[256];
+#ifdef __linux__
+                ssize_t n = fgetxattr(file, "user.vela.label", name, sizeof name);
+#else
                 ssize_t n = fgetxattr(file, "local.vela.label", name, sizeof name, 0, 0);
+#endif
                 NSString *label = n > 0 ? [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding] : nil;
                 [records addObject:@{@"key":key, @"name":label ?: key, @"size":@(st.st_size)}];
             }

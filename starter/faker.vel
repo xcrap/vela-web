@@ -1,0 +1,50 @@
+import json
+
+// SplitMix64 indexed by row. Fixture values remain stable when tests run in
+// parallel or a batch is split. Never use these values for keys or passwords.
+fn sample(seed: u64, index: u64) -> u64 {
+    n = seed + (index + 1) * 0x9e3779b97f4a7c15
+    n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9
+    n = (n ^ (n >> 27)) * 0x94d049bb133111eb
+    return n ^ (n >> 31)
+}
+
+fn number(seed: u64, index: u64, low: u64, high: u64) -> Result<u64> {
+    if low > high { return failure("Expected an ordered number range") }
+    value = sample(seed, index)
+    span = high - low + 1
+    if span == 0 { return success(value) }
+    return success(low + value % span)
+}
+
+fn pick(seed: u64, index: u64, choices: string) -> Result {
+    if choices.len > 65536 { return failure("Choice list exceeds 64 KiB") }
+    json.parse(choices)?
+    start = json.skip(choices, 0)
+    if choices[start] != '[' { return failure("Expected an array of strings") }
+    pos = json.skip(choices, start + 1)
+    count = 0
+    while choices[pos] != ']' {
+        if choices[pos] != '"' { return failure("Expected a text choice") }
+        count = count + 1
+        pos = json.skip(choices, json.next(choices, pos))
+        if choices[pos] == ',' { pos = json.skip(choices, pos + 1) }
+    }
+    if count == 0 { return failure("Expected at least one choice") }
+    return json.at(choices, sample(seed, index) % count)
+}
+
+fn name(seed: u64, index: u64) -> Result {
+    given = pick(seed, index, "[\"Ana\",\"João\",\"Sofia\",\"Luís\",\"Diana\",\"Miguel\",\"Inês\",\"Rui\"]")?
+    family = pick(seed + 1, index, "[\"Silva\",\"Santos\",\"Matos\",\"Sousa\",\"Costa\",\"Reis\",\"Lima\",\"Paz\"]")?
+    return success(given + " " + family)
+}
+
+fn email(seed: u64, index: u64) -> string {
+    return "user-" + text(seed) + "-" + text(index) + "@example.test"
+}
+
+fn person(seed: u64, index: u64) -> Result {
+    return success("{\"name\":" + json.quote(name(seed, index)?) +
+        ",\"email\":" + json.quote(email(seed, index)) + "}")
+}

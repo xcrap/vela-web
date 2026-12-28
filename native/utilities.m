@@ -1,15 +1,42 @@
 #import "web.h"
+#ifdef __linux__
+#include <unicode/ubrk.h>
+#endif
 
 static const uint64_t maxSecond = 253402300799ULL;  // 9999-12-31T23:59:59Z
 
-static NSMutableDictionary *testClock(void) {
+static NSMutableDictionary *testScope(void) {
     const char *env = getenv("VELA_ENV");
     if (!env || strcmp(env, "testing")) return nil;
     return VWState() ?: NSThread.currentThread.threadDictionary;
 }
 
+vx_result vx_ext_lotterySequence(const char *sequence) {
+    NSMutableDictionary *state = testScope();
+    if (!state) return vx_error("Lottery overrides require VELA_ENV=testing");
+    if (strcmp(sequence, "win") && strcmp(sequence, "lose") &&
+        (strlen(sequence) > 256 || sequence[strspn(sequence, "01")]))
+        return vx_error("Invalid lottery sequence");
+    state[@"vx-lottery"] = *sequence ? @(sequence) : nil;
+    state[@"vx-lottery-index"] = nil;
+    return vx_ok("", 0);
+}
+
+uint64_t vx_ext_lottery(uint64_t wins, uint64_t total) {
+    if (!total || total > UINT32_MAX || wins > total) return 0;
+    NSMutableDictionary *state = testScope();
+    NSString *sequence = state[@"vx-lottery"];
+    if (!sequence) return arc4random_uniform((uint32_t)total) < wins;
+    if ([sequence isEqual:@"win"]) return 1;
+    if ([sequence isEqual:@"lose"]) return 0;
+    NSUInteger index = [state[@"vx-lottery-index"] unsignedIntegerValue];
+    if (index + 1 < sequence.length) state[@"vx-lottery-index"] = @(index + 1);
+    else [state removeObjectForKey:@"vx-lottery"];
+    return [sequence characterAtIndex:index] == '1';
+}
+
 uint64_t VWClockNow(void) {
-    NSNumber *frozen = testClock()[@"vx-clock-ms"];
+    NSNumber *frozen = testScope()[@"vx-clock-ms"];
     return frozen ? frozen.unsignedLongLongValue / 1000 : (uint64_t)time(NULL);
 }
 
@@ -20,7 +47,7 @@ static vx_result dateDecimal(uint64_t n) {
 }
 
 uint64_t vx_ext_clockMilliseconds(void) {
-    NSNumber *frozen = testClock()[@"vx-clock-ms"];
+    NSNumber *frozen = testScope()[@"vx-clock-ms"];
     if (frozen) return frozen.unsignedLongLongValue;
     struct timespec value;
     clock_gettime(CLOCK_REALTIME, &value);
@@ -28,7 +55,7 @@ uint64_t vx_ext_clockMilliseconds(void) {
 }
 
 vx_result vx_ext_clockChange(const char *action, uint64_t amount) {
-    NSMutableDictionary *state = testClock();
+    NSMutableDictionary *state = testScope();
     if (!state) return vx_error("clock changes require VELA_ENV=testing");
     if (amount > maxSecond) return vx_error("clock outside supported range");
     uint64_t current = vx_ext_clockMilliseconds();
@@ -48,7 +75,7 @@ vx_result vx_ext_clockChange(const char *action, uint64_t amount) {
 
 vx_result vx_ext_pauseMilliseconds(uint64_t amount) {
     if (amount > 5000) return vx_error("pause limited to five seconds");
-    if (testClock()) return vx_ext_clockChange("pause", amount);
+    if (testScope()) return vx_ext_clockChange("pause", amount);
     if (amount) [NSThread sleepForTimeInterval:amount / 1000.0];
     return vx_ok("", 0);
 }
@@ -91,9 +118,33 @@ vx_result vx_ext_dateParse(const char *input) {
         }
         NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
         calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:offset];
-        if (![c isValidDateInCalendar:calendar]) return vx_error("invalid calendar date");
-        return timestamp([calendar dateFromComponents:c]);
+        NSDate *date = [calendar dateFromComponents:c];
+        NSCalendarUnit units = NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay |
+            NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+        NSDateComponents *actual = [calendar components:units fromDate:date];
+        if (!date || actual.year != c.year || actual.month != c.month || actual.day != c.day ||
+            (s.length > 10 && (actual.hour != c.hour || actual.minute != c.minute || actual.second != c.second)))
+            return vx_error("invalid calendar date");
+        return timestamp(date);
     }
+}
+
+static NSDate *dayStart(NSCalendar *calendar, NSDate *date) {
+#ifdef __linux__
+    return [calendar dateFromComponents:[calendar components:NSCalendarUnitYear | NSCalendarUnitMonth |
+        NSCalendarUnitDay fromDate:date]];
+#else
+    return [calendar startOfDayForDate:date];
+#endif
+}
+
+static NSDate *shift(NSCalendar *calendar, NSDate *date, NSCalendarUnit field, NSInteger change) {
+    NSDateComponents *delta = [NSDateComponents new];
+    if (field == NSCalendarUnitYear) delta.year = change;
+    else if (field == NSCalendarUnitMonth) delta.month = change;
+    else if (field == NSCalendarUnitWeekOfYear) delta.day = change * 7;
+    else delta.day = change;
+    return [calendar dateByAddingComponents:delta toDate:date options:0];
 }
 
 vx_result vx_ext_dateShift(uint64_t seconds, const char *zone, const char *unit, uint64_t amount, uint64_t subtract) {
@@ -105,10 +156,10 @@ vx_result vx_ext_dateShift(uint64_t seconds, const char *zone, const char *unit,
         NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
         calendar.timeZone = tz;
         NSDate *date = [NSDate dateWithTimeIntervalSince1970:seconds];
-        if (!strcmp(unit, "start")) return timestamp([calendar startOfDayForDate:date]);
+        if (!strcmp(unit, "start")) return timestamp(dayStart(calendar, date));
         if (!strcmp(unit, "end")) {
-            NSDate *next = [calendar dateByAddingUnit:NSCalendarUnitDay value:1 toDate:date options:0];
-            return timestamp([[calendar startOfDayForDate:next] dateByAddingTimeInterval:-1]);
+            NSDate *next = shift(calendar, date, NSCalendarUnitDay, 1);
+            return timestamp([dayStart(calendar, next) dateByAddingTimeInterval:-1]);
         }
         NSDictionary *units = @{@"year":@(NSCalendarUnitYear), @"month":@(NSCalendarUnitMonth),
             @"week":@(NSCalendarUnitWeekOfYear), @"day":@(NSCalendarUnitDay), @"hour":@(NSCalendarUnitHour),
@@ -123,7 +174,7 @@ vx_result vx_ext_dateShift(uint64_t seconds, const char *zone, const char *unit,
             int scale = field == NSCalendarUnitSecond ? 1 : field == NSCalendarUnitMinute ? 60 : 3600;
             return timestamp([date dateByAddingTimeInterval:change * scale]);
         }
-        return timestamp([calendar dateByAddingUnit:field value:change toDate:date options:0]);
+        return timestamp(shift(calendar, date, field, change));
     }
 }
 
@@ -136,20 +187,47 @@ static vx_result checkedText(NSString *text) {
     return utf8 ? vx_ok(utf8.bytes, utf8.length) : vx_error("invalid string result");
 }
 
+#ifdef __linux__
+// GNUstep composed sequences can split joined emoji. ICU implements the
+// extended grapheme boundaries used by the same helpers on Apple Silicon.
+static NSUInteger boundaries(NSString *text, NSMutableArray *result) {
+    if (!text.length || text.length > INT32_MAX) return 0;
+    NSMutableData *utf16 = [NSMutableData dataWithLength:text.length * sizeof(UChar)];
+    [text getCharacters:utf16.mutableBytes range:NSMakeRange(0, text.length)];
+    UErrorCode status = U_ZERO_ERROR;
+    UBreakIterator *it = ubrk_open(UBRK_CHARACTER, "root", utf16.bytes, (int32_t)text.length, &status);
+    if (!it || U_FAILURE(status)) return 0;
+    NSUInteger count = 0;
+    int32_t start = ubrk_first(it), end;
+    while ((end = ubrk_next(it)) != UBRK_DONE) {
+        if (result) [result addObject:[text substringWithRange:NSMakeRange(start, end - start)]];
+        start = end;
+        ++count;
+    }
+    ubrk_close(it);
+    return count;
+}
+#endif
+
 static NSArray *characters(NSString *text) {
     NSMutableArray *result = [NSMutableArray array];
+#ifdef __linux__
+    boundaries(text, result);
+#else
     [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
                             options:NSStringEnumerationByComposedCharacterSequences
                          usingBlock:^(NSString *part, NSRange range, NSRange all, BOOL *stop) {
         (void)range; (void)all; (void)stop;
         [result addObject:part];
     }];
+#endif
     return result;
 }
 
 static NSString *regexReplace(NSString *s, NSString *pattern, NSString *replacement) {
-    return [s stringByReplacingOccurrencesOfString:pattern withString:replacement
-        options:NSRegularExpressionSearch range:NSMakeRange(0, s.length)];
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:NULL];
+    return [regex stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length)
+                                      withTemplate:replacement];
 }
 
 static NSString *caseWords(NSString *input, NSString *mode) {
@@ -263,8 +341,16 @@ vx_result vx_ext_randomText(uint64_t length) {
     return vx_ok(output, length);
 }
 
+NSString *VWUUID(void) {
+    unsigned char bytes[16];
+    arc4random_buf(bytes, sizeof bytes);
+    bytes[6] = 0x40 | (bytes[6] & 0x0f);
+    bytes[8] = 0x80 | (bytes[8] & 0x3f);
+    return [[NSUUID alloc] initWithUUIDBytes:bytes].UUIDString.lowercaseString;
+}
+
 const char *vx_ext_randomUuid(void) {
-    return VWText(NSUUID.UUID.UUIDString.lowercaseString);
+    return VWText(VWUUID());
 }
 
 uint64_t vx_ext_validUuid(const char *input) {
@@ -274,6 +360,9 @@ uint64_t vx_ext_validUuid(const char *input) {
 uint64_t vx_ext_graphemes(const char *text) {
     @autoreleasepool {
         NSString *s = @(text);
+#ifdef __linux__
+        return boundaries(s, nil);
+#else
         __block uint64_t count = 0;
         [s enumerateSubstringsInRange:NSMakeRange(0, s.length)
                                 options:NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired
@@ -282,5 +371,6 @@ uint64_t vx_ext_graphemes(const char *text) {
             ++count;
         }];
         return count;
+#endif
     }
 }

@@ -6,15 +6,19 @@ from http.client import HTTPConnection, HTTPException
 from http.cookies import SimpleCookie
 import json
 import re
-from urllib.parse import quote
+import sqlite3
+from urllib.parse import quote, urlencode
+
+import fixture_assertions as assertions
 
 from migrations import migrate
 from services import prepare
 from transport import local_server
 
-JSON_FIELDS = {"json", "jsonPath", "jsonMissing", "jsonCount", "save"}
+JSON_FIELDS = {"json", "jsonPath", "jsonMissing", "jsonCount", "jsonTypes", "save"}
 FIELDS = JSON_FIELDS | {"method", "path", "body", "multipart", "status", "text", "base64", "contains",
-                        "notContains", "location", "csrf", "headers", "expectHeaders", "follow"}
+                        "notContains", "location", "csrf", "headers", "expectHeaders", "follow", "session", "form",
+                        "database", "head", "expectCookies", "containsInOrder"}
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MISSING = object()
 
@@ -102,12 +106,17 @@ def expand(path, saved):
 def send_case(address, cookies, case, path, *, observe=None):
     method = case["method"]
     headers = dict(case.get("headers", {}))
-    if "multipart" in case and "body" in case:
-        raise ValueError("choose body or multipart")
+    if len(case.keys() & {"multipart", "body", "form"}) > 1:
+        raise ValueError("choose body or multipart or form")
     body = None
     if "multipart" in case:
         body, headers["Content-Type"] = multipart(case["multipart"])
-    elif case.get("body") is not None:
+    elif "form" in case:
+        if not all(isinstance(value, str) for value in case["form"].values()):
+            raise ValueError("form needs string fields")
+        body = urlencode(case["form"])
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif "body" in case:
         body = json.dumps(case["body"], allow_nan=False)
         headers["Content-Type"] = "application/json"
     if case.get("csrf"):
@@ -171,6 +180,7 @@ def check_json(case, document, saved):
         value = lookup(document, path)
         if type(count) is not int or not isinstance(value, (list, dict)) or len(value) != count:
             raise ValueError(f"expected {count} JSON entries at {path}")
+    assertions.json_types(case.get("jsonTypes", {}), document, lookup)
     captures = {}
     for key, path in case.get("save", {}).items():
         value = lookup(document, path)
@@ -180,13 +190,13 @@ def check_json(case, document, saved):
     saved.update(captures)
 
 
-def check(address, cookies, case, saved=None, *, observe=None):
+def check(address, cookies, case, saved=None, *, observe=None, database=None):
     if not isinstance(case, dict):
         raise ValueError("expected an object")
     unknown = case.keys() - FIELDS
     if unknown:
         raise ValueError(f"Unknown test fields: {sorted(unknown)}")
-    for key in ("headers", "expectHeaders", "jsonPath", "jsonCount", "save"):
+    for key in ("headers", "expectHeaders", "jsonPath", "jsonCount", "save", "jsonTypes", "form", "expectCookies", "head"):
         if key in case and not isinstance(case[key], dict):
             raise ValueError(f"{key} needs an object")
     for key in ("csrf", "follow"):
@@ -214,6 +224,9 @@ def check(address, cookies, case, saved=None, *, observe=None):
         for needle in needles if isinstance(needles, list) else [needles]:
             if (needle in data.decode()) != (field == "contains"):
                 raise ValueError(f"{field} failed for {needle!r}")
+    assertions.response(case, reply, data, cookies)
+    if "database" in case:
+        assertions.database(database, case["database"])
     if JSON_FIELDS & case.keys():
         if reply.headers.get_content_type() != "application/json":
             raise ValueError("expected an application/json response")
@@ -227,12 +240,16 @@ def read_cases(path):
     return cases
 
 
-def run_cases(address, cases, *, observe=None, verbose=False):
-    cookies, saved = SimpleCookie(), {}
+def run_cases(address, cases, *, observe=None, verbose=False, database=None):
+    jars, saved = {}, {}
     for i, case in enumerate(cases, 1):
         try:
-            check(address, cookies, case, saved, observe=observe)
-        except (KeyError, TypeError, ValueError, OSError, HTTPException) as error:
+            name = case.get("session", "default") if isinstance(case, dict) else "default"
+            if not isinstance(name, str) or not NAME.fullmatch(name):
+                raise ValueError("session needs an identifier")
+            cookies = jars.setdefault(name, SimpleCookie())
+            check(address, cookies, case, saved, observe=observe, database=database)
+        except (KeyError, TypeError, ValueError, OSError, HTTPException, sqlite3.Error) as error:
             raise ValueError(f"case {i}: {error}") from error
         if verbose:
             print(f"PASS  {case['method']} {case['path']}  {case['status']}")
@@ -244,7 +261,7 @@ def run(app, program, database):
     prepare(database)
     with local_server(app, program, database, isolated=True) as address:
         try:
-            run_cases(address, cases, verbose=True)
+            run_cases(address, cases, verbose=True, database=database)
         except ValueError as error:
             raise ValueError(f"tests.json {error}") from error
     print(f"{len(cases)} HTTP tests passed")

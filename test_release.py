@@ -5,7 +5,9 @@ from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 from pathlib import Path
+import plistlib
 import selectors
+import sys
 import socket
 import sqlite3
 import ssl
@@ -15,7 +17,7 @@ import time
 import unittest
 
 from build import HERE, ROOT, SCRATCH
-from deployment import proxy as caddy_proxy
+from deployment import proxy as caddy_proxy, unit
 
 CADDY = os.getenv("VELA_TEST_CADDY")
 WEB = [ROOT / "vela", "web"]
@@ -162,6 +164,13 @@ class Release(unittest.TestCase):
             self.get("/ready", 200)
             host.kill()
             host.wait(timeout=5)
+        owner = Path(str(self.path) + ".owner")
+        record = owner.read_bytes()
+        self.assertEqual(record[:8], b"vela01\0\0")
+        owner.write_bytes(record[:7] + b"!" + record[8:])
+        self.cli(*self.start, "https://notes.test", ok=False)
+        self.assertTrue(self.path.is_socket())
+        owner.write_bytes(record)
         with self.serving():
             self.get("/ready", 200)
         self.path.write_text("unrelated")
@@ -281,8 +290,37 @@ class Release(unittest.TestCase):
         run("service:plan", "--origin", "https://notes.test", "--socket", self.path, "--active", active,
             "--key-file", self.key, "--storage", self.storage, "--output", alternate)
         self.assertIn(str(active), (alternate / "Caddyfile").read_text())
-        self.assertIn(str(self.path), next(alternate.glob("*.web.plist")).read_text())
+        ext = "service" if sys.platform == "linux" else "plist"
+        self.assertIn(str(self.path), next(alternate.glob("*.web." + ext)).read_text())
+        self.assertEqual(len(list(plan.glob("*." + ext))), 3)
+        for manager in ("systemd", "launchd"):
+            run("service:plan", "--origin", "https://notes.test", "--socket", self.path, "--key-file",
+                self.key, "--storage", self.storage, "--output", self.base / manager, "--manager", manager)
+        units = list((self.base / "systemd").glob("*.service"))
+        self.assertEqual(len(units), 3)
+        for file in units:
+            text = file.read_text()
+            self.assertIn('ExecStart="' + str(self.release / "web") + '"', text)
+            self.assertIn('UMask=0077', text)
+            self.assertNotIn(self.key.read_text().strip(), text)
+        plan = self.base / "launchd"
         self.assertEqual(len(list(plan.glob("*.plist"))), 3)
         for file in plan.glob("*.plist"):
             self.assertNotIn(self.key.read_text().strip(), file.read_text())
-            subprocess.run(["/usr/bin/plutil", "-lint", file], capture_output=True, check=True)
+            self.assertEqual(plistlib.loads(file.read_bytes())["Umask"], 0o077)
+            if sys.platform == "darwin":
+                subprocess.run(["/usr/bin/plutil", "-lint", file], capture_output=True, check=True)
+
+
+class Units(unittest.TestCase):
+    def test_origin_matches_listener(self):
+        for origin in ("https://notes.test:65536", "https://notes.test.", "https://test-", "https://a..b"):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                caddy_proxy(origin, Path("/tmp/notes.sock"))
+        self.assertIn("https://a:65535", caddy_proxy("https://a:65535", Path("/tmp/notes.sock")))
+
+    def test_literal_arguments(self):
+        text = unit("local.web", ["/opt/a dir/web", "--key-file", "/data/%n/$KEY"])
+        self.assertIn('ExecStart="/opt/a dir/web" "--key-file" "/data/%%n/$$KEY"', text)
+        with self.assertRaises(ValueError):
+            unit("local.web", ["/opt/web", "x\nExecStart=unsafe"])

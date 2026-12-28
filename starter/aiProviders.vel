@@ -1,0 +1,178 @@
+import httpClient
+import json
+
+// Application-selected names only. HTTPS origins and credentials stay in the host.
+fn valid(provider: string, model: string) -> bool {
+    if model == "" || model.len > 128 { return false }
+    if provider == "openai" || provider == "anthropic" { return true }
+    if provider != "gemini" { return false }
+    for i in 0..model.len {
+        c = model[i]
+        alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !alnum && (i == 0 || (c != '-' && c != '.' && c != '_')) { return false }
+    }
+    return true
+}
+
+fn request(provider: string, model: string, input: string, stream: bool) -> Result {
+    if !valid(provider, model) { return failure("invalid AI provider or model") }
+    profile = provider
+    path = "/chat/completions"
+    body = ""
+    if provider == "gemini" {
+        path = "/models/" + model + ":generateContent"
+        if stream { path = "/models/" + model + ":streamGenerateContent?alt=sse" }
+        body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":" + json.quote(input) + "}]}]}"
+    } else {
+        body = "{\"model\":" + json.quote(model) + ",\"messages\":[{\"role\":\"user\",\"content\":" + json.quote(input) + "}]"
+        if provider == "anthropic" {
+            path = "/messages"
+            body = body + ",\"max_tokens\":4096"
+        } else {
+            profile = "ai"
+        }
+        if stream { body = body + ",\"stream\":true" }
+        body = body + "}"
+    }
+    headers = "{\"Content-Type\":\"application/json\"}"
+    if stream { return httpClient.clientEvents(profile, "POST", path, headers, body, 30) }
+    return httpClient.clientRequest(profile, "POST", path, headers, body, 30)
+}
+
+fn parts(list: string, gemini: bool) -> Result {
+    output = stringVector()
+    json.at(list, 0)?
+    for i in 0..33 {
+        item = json.select(list, "", i, false, false, true)
+        if !item.ok { return success(joinText(output, "")) }
+        if i == 32 { return failure("too many AI content blocks") }
+        visible = true
+        if gemini {
+            thought = json.raw(item.value, "thought")
+            if thought.ok && thought.value != "true" && thought.value != "false" {
+                return failure("invalid AI thought flag")
+            }
+            visible = !thought.ok || thought.value == "false"
+        } else {
+            kind = json.getString(item.value, "type")?
+            visible = kind != "thinking" && kind != "redacted_thinking"
+            if visible && kind != "text" { return failure("expected AI text") }
+        }
+        if visible {
+            value = json.getString(item.value, "text")?
+            push(mut output, value)
+        }
+    }
+    return failure("invalid AI content")
+}
+
+fn textOf(provider: string, reply: string) -> Result {
+    if provider == "anthropic" {
+        if json.getString(reply, "stop_reason")? != "end_turn" { return failure("incomplete chat response") }
+        return parts(json.raw(reply, "content")?, false)
+    }
+    if provider == "gemini" {
+        first = json.at(json.raw(reply, "candidates")?, 0)?
+        if json.getString(first, "finishReason")? != "STOP" { return failure("incomplete chat response") }
+        answer = parts(json.raw(json.raw(first, "content")?, "parts")?, true)?
+        if answer == "" { return failure("expected AI text") }
+        return success(answer)
+    }
+    choice = json.at(json.raw(reply, "choices")?, 0)?
+    if json.getString(choice, "finish_reason")? != "stop" { return failure("incomplete chat response") }
+    return json.getString(json.raw(choice, "message")?, "content")
+}
+
+fn temporary(status: u64) -> bool {
+    return status == 408 || status == 429 || status == 500 || status == 502 ||
+        status == 503 || status == 504 || status == 529
+}
+
+struct Chunk {
+    token: string
+    stopped: bool
+}
+
+fn begins(field: Result, byte: u64) -> bool {
+    value = field.value
+    return field.ok && value.len > 0 && value[0] == byte
+}
+
+// A final usage-only event has an empty choices array. A normal choice can
+// contain role metadata, a text fragment, a stop reason, or a combination.
+fn openChunk(event: string, stopped: bool) -> Result<Chunk> {
+    choices = json.raw(event, "choices")?
+    if choices[0] != '[' { return failure("invalid AI stream") }
+    choice = json.select(choices, "", 0, false, false, true)
+    if !choice.ok {
+        usage = json.raw(event, "usage")
+        if stopped && begins(usage, '{') { return success(Chunk("", true)) }
+        return failure("invalid AI stream")
+    }
+    if stopped { return failure("invalid AI stream") }
+    delta = json.raw(choice.value, "delta")
+    if !begins(delta, '{') { return failure("invalid AI stream") }
+    piece = json.raw(delta.value, "content")
+    token = ""
+    if piece.ok && piece.value != "null" {
+        if !begins(piece, '"') { return failure("invalid AI stream") }
+        token = json.getString(delta.value, "content")?
+    }
+    reason = json.raw(choice.value, "finish_reason")
+    if !reason.ok || reason.value == "null" { return success(Chunk(token, false)) }
+    if !begins(reason, '"') { return failure("invalid AI stream") }
+    if json.getString(choice.value, "finish_reason")? != "stop" { return failure("incomplete chat response") }
+    return success(Chunk(token, true))
+}
+
+// No automatic retries after opening a stream. The callback may have
+// already delivered part of the answer or requested cancellation.
+fn consume(provider: string, handle: string, emit: scoped fn(string) -> Result) -> Result {
+    ended = false
+    emitted = false
+    while true {
+        event = httpClient.nextEvent(handle)?
+        token = ""
+        if provider == "anthropic" {
+            kind = json.getString(event, "type")?
+            if kind == "error" { return failure("AI stream error") }
+            if kind == "message_stop" {
+                if ended { return success("") }
+                return failure("incomplete chat response")
+            }
+            if kind == "message_delta" {
+                reason = json.getString(json.raw(event, "delta")?, "stop_reason")?
+                if reason != "end_turn" { return failure("incomplete chat response") }
+                ended = true
+            }
+            if kind == "content_block_delta" {
+                delta = json.raw(event, "delta")?
+                if json.getString(delta, "type")? == "text_delta" { token = json.getString(delta, "text")? }
+            }
+        } else if provider == "gemini" {
+            candidate = json.at(json.raw(event, "candidates")?, 0)?
+            finish = json.getString(candidate, "finishReason")
+            if finish.ok && finish.value != "STOP" { return failure("incomplete chat response") }
+            content = json.raw(candidate, "content")
+            if content.ok { token = parts(json.raw(content.value, "parts")?, true)? }
+            ended = finish.ok
+        } else {
+            if event == "[DONE]" {
+                if ended { return success("") }
+                return failure("incomplete chat response")
+            }
+            chunk = openChunk(event, ended)?
+            token = chunk.token
+            ended = chunk.stopped
+        }
+        if token != "" {
+            emit(token)?
+            emitted = true
+        }
+        if provider == "gemini" && ended {
+            if !emitted { return failure("expected AI text") }
+            return success("")
+        }
+    }
+    return failure("incomplete AI stream")
+}

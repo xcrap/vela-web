@@ -1,7 +1,11 @@
 #import "auth_store.h"
 #import "transport.h"
-#import <CommonCrypto/CommonHMAC.h>
+#import "auth_crypto.h"
+#ifdef __linux__
+#import <sodium.h>
+#else
 #import <dlfcn.h>
+#endif
 
 NSData *VAMac(NSData *key, NSString *text) {
     NSData *message = VWUTF8(text);
@@ -34,7 +38,7 @@ static vx_result textResult(NSString *text) {
 // Accept one representation per component. Encoded separators can change
 // routing across proxies, and a plus in a query decodes as a space.
 static BOOL canonical(NSString *raw, BOOL path) {
-    NSString *decoded = raw.stringByRemovingPercentEncoding;
+    NSString *decoded = VWUnescape(raw);
     if (!decoded || [decoded rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
         return NO;
     if (path && (!raw.length || [decoded isEqual:@"."] || [decoded isEqual:@".."] ||
@@ -46,7 +50,7 @@ static BOOL canonical(NSString *raw, BOOL path) {
 }
 
 static BOOL validTarget(NSString *target) {
-    if (target.length > 4096 || ![target hasPrefix:@"/"]) return NO;
+    if (target.length > VWTargetLimit || ![target hasPrefix:@"/"]) return NO;
     NSArray *parts = [target componentsSeparatedByString:@"?"];
     if (parts.count > 2) return NO;
     if (![parts[0] isEqual:@"/"]) {
@@ -70,13 +74,14 @@ static BOOL validTarget(NSString *target) {
 static NSString *signedTarget(NSString *target, NSString *origin, uint64_t expires, NSData *key) {
     if (!key || !origin.length || !validTarget(target)) return nil;
     NSString *delimiter = [target containsString:@"?"] ? @"&" : @"?";
-    NSString *timed = [NSString stringWithFormat:@"%@%@expires=%llu", target, delimiter, expires];
+    NSString *timed = [NSString stringWithFormat:@"%@%@expires=%llu", target, delimiter, (unsigned long long)expires];
     NSString *input = [NSString stringWithFormat:@"GET\n%@\n%@", origin, timed];
     NSString *sig = [VAMac(key, input) base64EncodedStringWithOptions:0];
     sig = [sig stringByReplacingOccurrencesOfString:@"+" withString:@"-"];
     sig = [sig stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
     sig = [sig stringByReplacingOccurrencesOfString:@"=" withString:@""];
-    return [timed stringByAppendingFormat:@"&signature=%@", sig];
+    NSString *result = [timed stringByAppendingFormat:@"&signature=%@", sig];
+    return result.length <= VWTargetLimit ? result : nil;
 }
 
 static NSString *appOrigin(void) {
@@ -109,10 +114,18 @@ uint64_t vx_ext_authValidSignature(void) {
     return 0;
 }
 
-// This optional adapter loads only the installed Homebrew library. A missing
-// library fails explicitly, with no fallback encryption format.
 typedef const unsigned char *Bytes;
 typedef unsigned long long VABoxSize;
+#ifdef __linux__
+// The Linux binary links the distribution's libsodium directly.
+#define seal crypto_aead_xchacha20poly1305_ietf_encrypt
+#define openBox crypto_aead_xchacha20poly1305_ietf_decrypt
+static BOOL sodium(void) {
+    return sodium_init() >= 0;
+}
+#else
+// This optional adapter loads only the installed Homebrew library. A missing
+// library fails explicitly, with no fallback encryption format.
 static int (*seal)(unsigned char *, VABoxSize *, Bytes, VABoxSize, Bytes, VABoxSize, Bytes, Bytes, Bytes);
 static int (*openBox)(unsigned char *, VABoxSize *, unsigned char *, Bytes, VABoxSize, Bytes, VABoxSize, Bytes, Bytes);
 
@@ -129,6 +142,7 @@ static BOOL sodium(void) {
     });
     return ready;
 }
+#endif
 
 enum { Nonce = 24, Tag = 16, MaxBytes = 1024 * 1024 };
 
@@ -136,7 +150,7 @@ static vx_result cipher(const char *input, const char *purpose, BOOL decrypt, NS
     if (!*purpose || strlen(purpose) > 256) return vx_error("Expected a purpose of 1 to 256 bytes");
     NSArray<NSData *> *keys = VAKeys(domain);
     if (!keys.count) return vx_error("Expected a valid VELA_APP_KEY and previous keys");
-    if (!sodium()) return vx_error("Encryption requires /opt/homebrew/opt/libsodium/lib/libsodium.dylib");
+    if (!sodium()) return vx_error("Encryption requires libsodium with XChaCha20-Poly1305 support");
     NSData *context = VWUTF8(@(purpose));
     VABoxSize length = 0;
     if (!decrypt) {

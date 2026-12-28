@@ -8,8 +8,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+extern int VARewrapCommand(int argc, char **argv);
 extern vx_result vx_ext_ormConsole(const char *database);
-extern int VelaMain(void) __asm__("_main");
+#include "entry.h"
 static int stopPipe[2];
 static int owner = -1;
 static ino_t boundInode;
@@ -60,7 +61,10 @@ static void removeOwnedSocket(NSString *path) {
 
 static int privateSocket(NSString *path) {
     const char *name = path.fileSystemRepresentation;
-    struct sockaddr_un address = {.sun_len = sizeof address, .sun_family = AF_UNIX};
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+#ifdef __APPLE__
+    address.sun_len = sizeof address;
+#endif
     if (strlcpy(address.sun_path, name, sizeof address.sun_path) >= sizeof address.sun_path) {
         errno = ENAMETOOLONG;
         return -1;
@@ -74,10 +78,12 @@ static int privateSocket(NSString *path) {
     struct stat s;
     if (owner < 0 || fstat(owner, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() ||
         s.st_nlink != 1 || (s.st_mode & 0077) || flock(owner, LOCK_EX | LOCK_NB)) return -1;
-    struct { char tag[8]; ino_t inode; } record = {"vela01", 0};
+    static const char signature[8] = "vela01";
+    struct { char tag[sizeof signature]; ino_t inode; } record = {0};
+    memcpy(record.tag, signature, sizeof signature);
     if (!fresh) {
         if (s.st_size != sizeof record || pread(owner, &record, sizeof record, 0) != sizeof record ||
-            memcmp(record.tag, "vela01", 8)) { errno = EEXIST; return -1; }
+            memcmp(record.tag, signature, sizeof signature)) { errno = EEXIST; return -1; }
         boundInode = record.inode;
         removeOwnedSocket(path);
         boundInode = 0;
@@ -94,8 +100,11 @@ static int privateSocket(NSString *path) {
 
 static int loopback(int *port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0), reuse = 1;
-    struct sockaddr_in address = {.sin_len = sizeof address, .sin_family = AF_INET,
+    struct sockaddr_in address = {.sin_family = AF_INET,
         .sin_port = htons(*port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+#ifdef __APPLE__
+    address.sin_len = sizeof address;
+#endif
     socklen_t length = sizeof address;
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) ||
         bind(fd, (struct sockaddr *)&address, length) ||
@@ -165,6 +174,7 @@ int vw_server_main(int argc, char **argv) {
             vx_release(result.error);
             return failed ? 1 : 0;
         }
+        if (argc > 1 && !strcmp(argv[1], "--auth-rewrap")) return VARewrapCommand(argc, argv);
         if (argc == 2 && !strcmp(argv[1], "--web-worker")) return VWWorkerMain();
         if (argc > 1 && !strcmp(argv[1], "--production")) {
             if (argc != 5 || !production(@(argv[2]), @(argv[3]), @(argv[4]))) return 2;

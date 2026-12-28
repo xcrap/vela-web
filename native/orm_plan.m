@@ -66,8 +66,12 @@ static VWRelation *parse(NSString *name, NSArray *spec, unsigned depth, unsigned
         } else if ([kind isEqual:@"where"] && spec.count == 4) {
             if (filters.count >= 8 || !valid(spec[2]) || ![spec[3] isKindOfClass:NSString.class]) return nil;
             [filters addObject:@[spec[2], spec[3]]];
-        } else if ([kind isEqual:@"count"] && spec.count == 2 && !plan.counted) {
-            plan.counted = YES;
+        } else if (spec.count == 2 && !plan.aggregate && [@[@"count", @"exists"] containsObject:kind]) {
+            plan.aggregate = kind;
+        } else if (spec.count == 3 && !plan.aggregate &&
+                   [@[@"sum", @"avg", @"min", @"max"] containsObject:kind] && valid(spec[2])) {
+            plan.aggregate = kind;
+            plan.measure = spec[2];
         } else if ([kind isEqual:@"columns"] && spec.count == 3 && !plan.columns) {
             if (![spec[2] isKindOfClass:NSString.class]) return nil;
             NSMutableArray *columns = [NSMutableArray array];
@@ -82,7 +86,8 @@ static VWRelation *parse(NSString *name, NSArray *spec, unsigned depth, unsigned
         } else break;
         spec = spec[1];
     }
-    if (!base(plan, spec) || (plan.counted && (children.count || plan.single || plan.columns))) return nil;
+    if (!base(plan, spec) || (plan.aggregate && (children.count || plan.columns ||
+        (plan.single && ![plan.aggregate isEqual:@"exists"])))) return nil;
     if (plan.columns) {
         for (VWRelation *child in children) {
             if (![plan.columns containsObject:child.source] ||

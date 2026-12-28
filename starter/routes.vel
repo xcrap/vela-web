@@ -2,6 +2,8 @@ import web
 import router
 import orm
 import json
+import template
+import inertia
 
 // Bound only on a match. The database is the configured ORM connection.
 struct Action {
@@ -41,6 +43,15 @@ fn group(current: Group, prefix: string, register: scoped fn(Group) -> Group) ->
     return done
 }
 
+fn respond(group: Group, result: web.Response) -> Group {
+    next = group
+    next.status = result.status
+    next.format = result.format
+    next.allow = result.allow
+    next.prefixOrBody = result.body
+    return next
+}
+
 fn bind(group: Group, method: string, path: string, action: scoped fn(Action) -> web.Response) -> Group {
     if group.status != 0 { return group }
     next = group
@@ -49,10 +60,7 @@ fn bind(group: Group, method: string, path: string, action: scoped fn(Action) ->
     next.allow = match.allow
     if match.matched {
         result = action(Action(group.method, group.path, group.input, match.params, orm.connection(group.database)))
-        next.status = result.status
-        next.format = result.format
-        next.allow = result.allow
-        next.prefixOrBody = result.body
+        return respond(next, result)
     }
     return next
 }
@@ -92,4 +100,126 @@ fn finish(group: Group) -> web.Response {
         return router.unmatched(router.Router(group.method, group.path, false, "{}", group.allow))
     }
     return web.Response(group.status, group.format, group.allow, group.prefixOrBody)
+}
+
+// Register both concrete paths. Route inspection and OpenAPI see each one.
+fn optional(group: Group, method: string, prefix: string, key: string, action: scoped fn(Action) -> web.Response) -> Group {
+    if key == "" || key[0] >= '0' && key[0] <= '9' { fail("Invalid optional parameter name") }
+    for c in key {
+        if c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') {
+            fail("Invalid optional parameter name")
+        }
+    }
+    first = bind(group, method, prefix, action)
+    if prefix == "/" { return bind(first, method, "/{" + key + "}", action) }
+    return bind(first, method, prefix + "/{" + key + "}", action)
+}
+
+fn value(action: Action, key: string, fallback: string) -> string {
+    field = json.getString(action.params, key)
+    if field.ok { return field.value }
+    return fallback
+}
+
+// A constraint is a pure predicate on one decoded path segment. It also
+// determines whether a route contributes to the Allow response header.
+fn where(group: Group, method: string, path: string, key: string,
+    accepts: scoped fn(string) -> bool, action: scoped fn(Action) -> web.Response) -> Group {
+    if group.status != 0 { return group }
+    if group.method != "--routes" {
+        params = router.capture(group.prefixOrBody + path, group.path)
+        if !params.ok { return group }
+        field = json.getString(params.value, key)
+        if !field.ok || !accepts(field.value) { return group }
+    }
+    return bind(group, method, path, action)
+}
+
+fn digits(value: string) -> bool {
+    if value == "" { return false }
+    for c in value {
+        if c < '0' || c > '9' { return false }
+    }
+    return true
+}
+
+// Run request middleware only for a matching method and path. A zero status
+// continues dispatch. A rejection terminates the group before the handler.
+fn protect(group: Group, method: string, path: string, check: scoped fn(Action) -> web.Response,
+    action: scoped fn(Action) -> web.Response) -> Group {
+    if group.status != 0 { return group }
+    if group.method == method && group.method != "--routes" {
+        match = router.capture(group.prefixOrBody + path, group.path)
+        if match.ok {
+            router.routeMatched(method, group.prefixOrBody + path)
+            matched = Action(method, group.path, group.input, match.value, orm.connection(group.database))
+            decision = check(matched)
+            if decision.status != 0 { return respond(group, decision) }
+            return respond(group, action(matched))
+        }
+    }
+    return bind(group, method, path, action)
+}
+
+fn fallback(group: Group, missing: scoped fn(string) -> web.Response) -> web.Response {
+    if group.status != 0 || group.allow != "" || group.method == "--routes" { return finish(group) }
+    return missing(group.path)
+}
+
+// Register ordinary operations so the CLI and schema see every method.
+fn on(group: Group, methods: string, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    if group.status != 0 { return group }
+    current = group
+    start = 0
+    seen = ""
+    while start <= methods.len {
+        end = start
+        while end < methods.len && methods[end] != '|' { end = end + 1 }
+        part = slice(methods, start, end)
+        method = part.value
+        if method != "GET" && method != "POST" && method != "PUT" &&
+            method != "PATCH" && method != "DELETE" && method != "OPTIONS" {
+            fail("Invalid route method " + method)
+        }
+        if contains(seen, "|" + method + "|") { fail("Duplicate route method " + method) }
+        seen = seen + "|" + method + "|"
+        current = bind(current, method, path, action)
+        start = end + 1
+    }
+    return current
+}
+
+fn any(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return on(group, "GET|POST|PUT|PATCH|DELETE|OPTIONS", path, action)
+}
+
+fn redirectTo(group: Group, path: string, destination: string, status: u64) -> Group {
+    return get(group, path, fn[destination, status](action) {
+        next = router.path(destination, action.params)
+        if !next.ok { return web.error(500, "Invalid redirect route") }
+        return web.Response(status, "redirect", "", next.value)
+    })
+}
+
+fn redirect(group: Group, path: string, destination: string) -> Group {
+    return redirectTo(group, path, destination, 302)
+}
+
+fn permanentRedirect(group: Group, path: string, destination: string) -> Group {
+    return redirectTo(group, path, destination, 301)
+}
+
+fn view(group: Group, path: string, name: string) -> Group {
+    return get(group, path, fn[name](action) {
+        page = template.view(name, action.params)
+        if !page.ok { return web.error(500, "View unavailable") }
+        return web.html(200, page.value)
+    })
+}
+
+fn page(group: Group, path: string, component: string, locale: string, title: string) -> Group {
+    return get(group, path, fn[component, locale, title](action) {
+        return inertia.page(component, action.params, locale, title, "")
+    })
 }

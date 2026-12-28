@@ -26,7 +26,11 @@ def operations(doc, client):
             if client and (not re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII) or
                            not re.fullmatch(r"/((?:[a-zA-Z0-9_~-]+|[{]\w+[}])(?:/[a-zA-Z0-9_~{}-]+)*)?", path)):
                 raise ValueError(f"Unsupported client operation or path: {name} {path}")
-            yield {"method": method.upper(), "path": path, "name": name,
+            template = path
+            if "x-vela-wildcard" in operation:
+                key = operation["x-vela-wildcard"]
+                template = path.replace("{" + key + "}", "{*" + key + "}")
+            yield {"method": method.upper(), "path": template, "name": name,
                    "summary": operation.get("summary") or operation.get("description", ""),
                    "contract": "" if client else json.dumps(operation, ensure_ascii=False, indent=2)}
 

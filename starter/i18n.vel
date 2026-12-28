@@ -14,22 +14,69 @@ fn language(locale: string) -> string {
     return locale
 }
 
+fn validLocale(locale: string) -> bool {
+    if locale.len > 64 || !template.valid(locale) { return false }
+    empty = true
+    for c in locale {
+        separator = c == '-' || c == '_'
+        if empty && separator { return false }
+        empty = separator
+    }
+    return !empty
+}
+
+fn parent(locale: string) -> Result {
+    i = locale.len
+    while i > 0 {
+        i = i - 1
+        if locale[i] == '-' || locale[i] == '_' { return slice(locale, 0, i) }
+    }
+    return success("")
+}
+
 fn lookup(locale: string, key: string) -> Result {
+    if !validLocale(locale) { return failure("Invalid locale") }
     return json.getString(readFile("lang/" + locale + ".json")?, key)
 }
 
+// Drop one part at a time, keeping the requested region's count rule for
+// its parents. A separate fallback language starts with its own rule.
+fn search(locale: string, key: string, count: u64, counted: bool) -> Result {
+    current = locale
+    form = category(locale, count)
+    while current != "" {
+        if counted {
+            entry = lookupCount(current, key, count, form)
+            if entry.ok { return entry }
+        } else {
+            message = lookup(current, key)
+            if message.ok { return message }
+        }
+        current = parent(current)?
+    }
+    return failure("Missing translation for " + key)
+}
+
+fn translateWithFallback(locale: string, key: string, fallback: string) -> Result {
+    if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
+    entry = search(locale, key, 0, false)
+    if entry.ok || locale == fallback { return entry }
+    return search(fallback, key, 0, false)
+}
+
 fn translate(locale: string, key: string) -> Result {
-    if !template.valid(locale) { return failure("Invalid locale") }
-    base = language(locale)
-    entry = lookup(locale, key)
-    if !entry.ok && base != locale { entry = lookup(base, key) }
-    if entry.ok || base == "en" { return entry }
-    return lookup("en", key)
+    return translateWithFallback(locale, key, "en")
 }
 
 // Catalog markup is trusted. Named fields are escaped once for HTML.
 fn message(locale: string, key: string, data: string) -> Result {
     return template.render(translate(locale, key)?, data)
+}
+
+fn brazilian(locale: string) -> bool {
+    if locale.len < 5 || (locale.len > 5 && locale[5] != '-' && locale[5] != '_') { return false }
+    region = slice(locale, 0, 5)
+    return region.value == "pt-BR" || region.value == "pt_BR"
 }
 
 fn category(locale: string, count: u64) -> string {
@@ -51,24 +98,41 @@ fn category(locale: string, count: u64) -> string {
         return "many"
     }
     if (base == "cs" || base == "sk") && count >= 2 && count <= 4 { return "few" }
-    if count == 1 || (count == 0 && (base == "fr" || locale == "pt_BR" || locale == "pt-BR")) { return "one" }
+    if count == 1 || (count == 0 && (base == "fr" || brazilian(locale))) { return "one" }
     return "other"
 }
 
 fn lookupCount(locale: string, key: string, count: u64, form: string) -> Result {
+    if !validLocale(locale) { return failure("Invalid locale") }
     catalog = readFile("lang/" + locale + ".json")?
     exact = json.getString(catalog, key + "." + text(count))
     if exact.ok { return exact }
-    return json.getString(catalog, key + "." + form)
+    categoryEntry = json.getString(catalog, key + "." + form)
+    if categoryEntry.ok || form == "other" { return categoryEntry }
+    return json.getString(catalog, key + ".other")
+}
+
+fn pluralWithFallback(locale: string, key: string, count: u64, data: string, fallback: string) -> Result {
+    if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
+    choice = search(locale, key, count, true)
+    if !choice.ok && locale != fallback { choice = search(fallback, key, count, true) }
+    if !choice.ok { return failure("Missing plural form") }
+    // Reserve count so the displayed number always matches the chosen form.
+    json.parse(data)?
+    start = json.skip(data, 0)
+    if data[start] != '{' { return failure("Expected an object for plural fields") }
+    existing = json.raw(data, "count")
+    if existing.ok { return failure("Reserved plural field count") }
+    content = json.skip(data, start + 1)
+    fields = "{\"count\":" + text(count)
+    if data[content] != '}' { fields = fields + "," }
+    return template.render(choice.value, fields + slice(data, content, data.len)?)
+}
+
+fn pluralMessage(locale: string, key: string, count: u64, data: string) -> Result {
+    return pluralWithFallback(locale, key, count, data, "en")
 }
 
 fn plural(locale: string, key: string, count: u64) -> Result {
-    if !template.valid(locale) { return failure("Invalid locale") }
-    base = language(locale)
-    form = category(locale, count)
-    choice = lookupCount(locale, key, count, form)
-    if !choice.ok && base != locale { choice = lookupCount(base, key, count, form) }
-    if !choice.ok && base != "en" { choice = lookupCount("en", key, count, category("en", count)) }
-    if !choice.ok { return failure("Missing plural form") }
-    return template.render(choice.value, "{\"count\":" + text(count) + "}")
+    return pluralMessage(locale, key, count, "{}")
 }

@@ -60,7 +60,9 @@ NSString *VWCloudResult(NSData *data, NSString *bucket, NSString *key, BOOL init
     if (!xml.length || [xml containsString:@"<!"] || [xml containsString:@"<?"]) return nil;
     NSXMLParser *parser = [[NSXMLParser alloc] initWithData:VWUTF8(xml)];
     parser.shouldResolveExternalEntities = NO;
+#ifdef __APPLE__
     parser.externalEntityResolvingPolicy = NSXMLParserResolveExternalEntitiesNever;
+#endif
     VWMultipartResult *result = [VWMultipartResult new];
     result.root = initiating ? @"InitiateMultipartUploadResult" : @"CompleteMultipartUploadResult";
     result.fields = [NSMutableDictionary dictionary];

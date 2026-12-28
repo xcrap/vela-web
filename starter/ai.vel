@@ -1,3 +1,4 @@
+import aiProviders
 import httpClient
 import json
 
@@ -78,4 +79,48 @@ fn next(handle: string) -> Result {
         }
     }
     return failure("AI stream ended")
+}
+
+fn promptWith(provider: string, model: string, input: string) -> Result {
+    reply = aiProviders.request(provider, model, input, false)?
+    return aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)
+}
+
+// Validate the entire ordered list before sending input to any provider.
+// Return the responder alongside the answer for application-level auditing.
+fn failover(chain: string, input: string) -> Result {
+    if chain.len > 4096 { return failure("AI provider list too large") }
+    schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\"}," +
+        "\"model\":{\"type\":\"string\"}},\"required\":[\"provider\",\"model\"],\"additionalProperties\":false}}"
+    aiCheck(schema, json.parse(chain)?)?
+    targets = stringVector()
+    for i in 0..5 {
+        row = json.at(chain, i)
+        if row.ok {
+            if i == 4 { return failure("expected one to four AI providers") }
+            if !aiProviders.valid(json.getString(row.value, "provider")?, json.getString(row.value, "model")?) {
+                return failure("invalid AI provider or model")
+            }
+            push(mut targets, row.value)
+        }
+    }
+    for i in 0..targets.len {
+        provider = json.getString(targets[i], "provider")?
+        model = json.getString(targets[i], "model")?
+        reply = aiProviders.request(provider, model, input, false)?
+        if i + 1 == targets.len || !aiProviders.temporary(httpClient.status(reply)) {
+            answer = aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)?
+            return success("{\"provider\":" + json.quote(provider) + ",\"model\":" + json.quote(model) +
+                ",\"text\":" + json.quote(answer) + "}")
+        }
+    }
+    return failure("expected one to four AI providers")
+}
+
+fn streamTo(provider: string, model: string, input: string, emit: scoped fn(string) -> Result) -> Result {
+    handle = aiProviders.request(provider, model, input, true)?
+    outcome = aiProviders.consume(provider, handle, emit)
+    closed = close(handle)
+    if !outcome.ok { return outcome }
+    return closed
 }

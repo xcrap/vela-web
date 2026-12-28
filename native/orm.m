@@ -1,4 +1,4 @@
-#import "orm.h"
+#import "orm_relations.h"
 
 NSString *vwIdentifier(id name, BOOL mysql) {
     if (![name isKindOfClass:NSString.class] || ![name length] || [name length] > 63) return nil;
@@ -23,37 +23,6 @@ NSString *vwBind(NSMutableArray *values, id value, BOOL postgres) {
     }
     [values addObject:value];
     return postgres ? [NSString stringWithFormat:@"$%lu", (unsigned long)values.count] : @"?";
-}
-
-// All rows share one column list and one atomic INSERT statement.
-id vwInsertRows(VWConnection *connection, NSString *table, NSArray *rows, NSString **error) {
-    if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 128 ||
-        ![rows.firstObject isKindOfClass:NSDictionary.class])
-        return vwDatabaseError(error, @"Expected a nonempty array of objects");
-    NSArray *keys = [[rows.firstObject allKeys] sortedArrayUsingSelector:@selector(compare:)];
-    if (!keys.count || keys.count > 64 || rows.count * keys.count > 128)
-        return vwDatabaseError(error, @"Expected 1 to 64 fields and up to 128 total bindings");
-    NSMutableArray *columns = [NSMutableArray array], *groups = [NSMutableArray array];
-    NSMutableArray *values = [NSMutableArray array];
-    for (NSString *key in keys) {
-        NSString *name = vwIdentifier(key, connection.mysql);
-        if (!name) return vwDatabaseError(error, @"Invalid insert column");
-        [columns addObject:name];
-    }
-    for (NSDictionary *row in rows) {
-        if (![row isKindOfClass:NSDictionary.class] || row.count != keys.count)
-            return vwDatabaseError(error, @"Insert rows must share the same columns");
-        NSMutableArray *marks = [NSMutableArray array];
-        for (NSString *key in keys) {
-            NSString *mark = vwBind(values, row[key], connection.postgres);
-            if (!mark) return vwDatabaseError(error, @"Missing insert column or non-scalar value");
-            [marks addObject:mark];
-        }
-        [groups addObject:[NSString stringWithFormat:@"(%@)", [marks componentsJoinedByString:@", "]]];
-    }
-    NSString *sql = [NSString stringWithFormat:@"INSERT INTO %@ (%@) VALUES %@", table,
-                     [columns componentsJoinedByString:@", "], [groups componentsJoinedByString:@", "]];
-    return [connection query:sql values:values read:NO error:error];
 }
 
 static NSString *fullText(NSString *model, NSString *field, NSString *words,
@@ -85,6 +54,8 @@ static NSString *fullText(NSString *model, NSString *field, NSString *words,
 
 static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connection, NSMutableArray *values) {
     if (![pair isKindOfClass:NSArray.class] || pair.count != 3) return nil;
+    if (pair[0] == NSNull.null && [pair[1] isEqual:@"has"])
+        return vwRelatedCondition(connection, model, pair[2], values);
     NSString *column = vwIdentifier(pair[0], connection.mysql);
     if (!column) return nil;
     if (pair[2] == NSNull.null) {
@@ -141,13 +112,16 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     if (!table || ![pairs isKindOfClass:NSArray.class] || pairs.count > 64)
         return vwDatabaseError(error, @"Invalid model name or filters");
 
-    BOOL insert = [op isEqual:@"insert"] || [op isEqual:@"insertMany"];
+    BOOL upsert = [op isEqual:@"upsert"];
+    BOOL insert = upsert || [op isEqual:@"insert"] || [op isEqual:@"insertMany"] || [op isEqual:@"insertRelated"];
     BOOL update = [op isEqual:@"update"], remove = [op isEqual:@"delete"], increment = [op isEqual:@"increment"];
-    BOOL first = [op isEqual:@"first"], exists = [op isEqual:@"exists"];
+    BOOL scalar = [op isEqual:@"value"], pluck = [op isEqual:@"pluck"];
+    BOOL first = scalar || [op isEqual:@"first"], exists = [op isEqual:@"exists"];
+    BOOL simple = [op isEqual:@"simplePaginate"], paginate = simple || [op isEqual:@"paginate"];
     BOOL aggregate = [@[@"count", @"sum", @"avg", @"min", @"max"] containsObject:op];
     BOOL select = [op isEqual:@"select"], lock = [op isEqual:@"forUpdate"];
     BOOL cursor = [op isEqual:@"cursor"];
-    BOOL read = cursor || first || aggregate || exists || select || lock || [op isEqual:@"all"];
+    BOOL read = cursor || first || aggregate || exists || select || lock || paginate || pluck || [op isEqual:@"all"];
     if (lock && !connection.depth) return vwDatabaseError(error, @"Row locks require a transaction");
     if (!read && !insert && !update && !remove && !increment) return vwDatabaseError(error, @"Unknown model operation");
     if ((update || remove || increment) && !pairs.count) return vwDatabaseError(error, @"A write requires a filter");
@@ -162,7 +136,33 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     if (insert) {
         id data = vwParse(fields);
         if (!data) return vwDatabaseError(error, @"Expected valid JSON");
+        if (upsert) {
+            id result = vwUpsert(connection, table, data, error);
+            return observed ? vwMutation(connection, op, model, nil, pairs, result) : result;
+        }
+        if ([op isEqual:@"insertRelated"]) {
+            NSArray *args = data;
+            if (![args isKindOfClass:NSArray.class] || args.count != 3 || !vwIdentifier(args[0], mysql) ||
+                ![args[2] isKindOfClass:NSString.class] || args[1] == NSNull.null)
+                return vwDatabaseError(error, @"Invalid relationship insert");
+            id input = vwParse(args[2]);
+            NSArray *rows = [input isKindOfClass:NSDictionary.class] ? @[input] : input;
+            if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 128)
+                return vwDatabaseError(error, @"Expected one or more related rows");
+            NSMutableArray *linked = [NSMutableArray array];
+            for (NSDictionary *row in rows) {
+                if (![row isKindOfClass:NSDictionary.class]) return vwDatabaseError(error, @"Expected a related row");
+                for (NSString *key in row)
+                    if ([key caseInsensitiveCompare:args[0]] == NSOrderedSame)
+                        return vwDatabaseError(error, @"Related rows cannot supply their foreign key");
+                NSMutableDictionary *child = [row mutableCopy];
+                child[args[0]] = args[1];
+                [linked addObject:child];
+            }
+            data = linked;
+        }
         id result = vwInsertRows(connection, table, [op isEqual:@"insert"] ? @[data] : data, error);
+        if (observed && [op isEqual:@"insertRelated"] && [data count] == 1) data = [data firstObject];
         return observed ? vwMutation(connection, op, model, data, pairs, result) : result;
     } else if (increment) {
         NSArray *args = vwParse(fields);
@@ -187,6 +187,11 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
         [sql appendFormat:@"DELETE FROM %@", table];
     } else {
         NSString *projection = exists ? @"1" : @"*";
+        if (scalar || pluck) {
+            projection = vwIdentifier(fields, mysql);
+            if (!projection) return vwDatabaseError(error, @"Expected a single column");
+            projection = [projection stringByAppendingString:@" AS __vw_value"];
+        }
         if (aggregate) {
             NSString *column = [op isEqual:@"count"] ? @"*" : vwIdentifier(fields, mysql);
             if (!column) return vwDatabaseError(error, @"Invalid aggregate column");
@@ -212,17 +217,19 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
         [clauses addObject:condition];
     }
     if (cursor) return vwCursor(connection, model, order, clauses, values, fields, size, error);
-    if (clauses.count) [sql appendFormat:@" WHERE %@", [clauses componentsJoinedByString:@" AND "]];
+    NSString *where = clauses.count ? [@" WHERE " stringByAppendingString:[clauses componentsJoinedByString:@" AND "]] : @"";
+    [sql appendString:where];
     if (exists) [sql appendString:@" LIMIT 1"];
     else if (read && !aggregate) {
-        if (!page && !size) { page = 1; size = 100; }
+        if (!paginate && !page && !size) { page = 1; size = 100; }
         if (!page || !size || size > 1000 || page-1 > INT64_MAX/size)
             return vwDatabaseError(error, @"Expected a positive page and a page size from 1 to 1000");
         NSString *column = vwIdentifier(order.length ? [order substringFromIndex:1] : @"id", mysql);
         if (!column) return vwDatabaseError(error, @"Invalid sort column");
         [sql appendFormat:@" ORDER BY %@ %@", column, [order hasPrefix:@"-"] ? @"DESC" : @"ASC"];
         if (![column isEqual:vwIdentifier(@"id", mysql)]) [sql appendString:@", id ASC"];
-        [sql appendFormat:@" LIMIT %llu OFFSET %llu", first ? 1ULL : size, (page-1)*size];
+        [sql appendFormat:@" LIMIT %llu OFFSET %llu", (unsigned long long)(first ? 1 : size + (simple ? 1 : 0)),
+                          (unsigned long long)((page - 1) * size)];
         if (lock && (postgres || mysql)) [sql appendString:@" FOR UPDATE"];
     }
     // Per-row lookups have a bound filter. A bulk IN or a paginated scan
@@ -233,8 +240,32 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     }
     id result = [connection query:sql values:values read:read lookup:lookup ? model : nil error:error];
     if (!result) return nil;
+    if (paginate) {
+        NSArray *rows = result;
+        NSUInteger count = MIN(rows.count, size);
+        uint64_t offset = (page - 1) * size;
+        NSMutableDictionary *out = [@{@"data":rows.count == count ? rows : [rows subarrayWithRange:NSMakeRange(0, count)],
+            @"current_page":@(page), @"per_page":@(size), @"from":count ? @(offset + 1) : NSNull.null,
+            @"to":count ? @(offset + count) : NSNull.null, @"prev_page":page > 1 ? @(page - 1) : NSNull.null} mutableCopy];
+        BOOL more = rows.count > size;
+        if (!simple) {
+            NSString *tally = [NSString stringWithFormat:@"SELECT COUNT(*) AS total FROM %@%@", table, where];
+            NSArray *totals = [connection query:tally values:values read:YES error:error];
+            if (!totals) return nil;
+            uint64_t total = [totals.firstObject[@"total"] unsignedLongLongValue];
+            uint64_t last = total ? (total - 1) / size + 1 : 1;
+            out[@"total"] = @(total);
+            out[@"last_page"] = @(last);
+            more = page < last;
+        }
+        out[@"has_more_pages"] = [NSNumber numberWithBool:more];
+        out[@"next_page"] = more ? @(page + 1) : NSNull.null;
+        return out;
+    }
+    if (scalar) return [result firstObject][@"__vw_value"] ?: NSNull.null;
+    if (pluck) return [result valueForKey:@"__vw_value"];
     if (first) return [result firstObject] ?: NSNull.null;
-    if (exists) return [result count] ? @YES : @NO;
+    if (exists) return [NSNumber numberWithBool:[result count] != 0];
     if (aggregate) return [result firstObject][@"total"];
     if (observed) return vwMutation(connection, op, model, nil, pairs, result);
     return result;

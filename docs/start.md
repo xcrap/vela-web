@@ -4,7 +4,7 @@ Run a notebook, add your own route and test it over HTTP. Vela Web keeps the rou
 
 ## Choose a starter
 
-The full framework runs on **macOS on Apple Silicon**. For **Linux ARM64**, use the [portable notebook](../PORTABLE.md) or the [concurrent starter](../PORTABLE.md#concurrent-starter). Both smaller starters also work on Apple Silicon.
+All three starters run on **macOS on Apple Silicon** and **[GNU/Linux ARM64](../LINUX.md)**. The [portable notebook](../PORTABLE.md) and [concurrent starter](../PORTABLE.md#concurrent-starter) use fewer native libraries.
 
 | Starter | Use it for | Server |
 | --- | --- | --- |
@@ -14,18 +14,18 @@ The full framework runs on **macOS on Apple Silicon**. For **Linux ARM64**, use 
 
 ## Install and run
 
-On Apple Silicon, install Rust, the Xcode Command Line Tools and Python 3.9 or later. The first run builds the compiler. This walkthrough uses the full framework and the system SQLite library.
+On Apple Silicon, install Rust, the Xcode Command Line Tools and Python 3.9 or later. On Linux, clone the repository first and follow the [native installation guide](../LINUX.md) before running the Web commands. The first run builds the compiler. This walkthrough uses the full framework and the system SQLite library.
 
 ```sh
 git clone https://github.com/xcrap/vela.git
 cd vela
-./vela web new notes
+./vela web --framework new notes
 ./vela web test notes
 ./vela web migrate notes
 ./vela web serve notes --port 8000
 ```
 
-Already working in a Vela checkout? Start at `./vela web new notes` with a fresh directory name. Run the remaining commands from the repository root.
+Already working in a Vela checkout? Start at `./vela web --framework new notes` with a fresh directory name. Run the remaining commands from the repository root.
 
 Open `http://127.0.0.1:8000/` in your browser. Add a note and open its title to see the permalink. Return to **All notes** and choose **View JSON**. On loopback, use synthetic accounts and files. Anyone with local access can read and add notes.
 

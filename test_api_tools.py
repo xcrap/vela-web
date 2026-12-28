@@ -27,6 +27,10 @@ class Catalog(unittest.TestCase):
         return subprocess.check_output([ROOT / "vela", *args], env=self.env, cwd=self.root, timeout=90, text=True)
 
     def test_vela_module_from_full_app(self):
+        config = self.app / "config/openapi.json"
+        spec = json.loads(config.read_text())
+        spec["operations"]["HEAD /api/notes"] = {"operationId": "notesHead"}
+        config.write_text(json.dumps(spec))
         self.cli("web", "api:client", self.app, "-o", "api.vel")
         (self.root / "main.vel").write_text(r'''import api
 import http
@@ -42,6 +46,8 @@ fn main() {
     print(saved.body)
     rows = http.response(http.send(api.call_notesIndex(arg(1), "{}")?)?)
     print(json.getString(json.at(rows.body, 0)?, "title")?)
+    metadata = http.response(http.send(api.call_notesHead(arg(1), "{}")?)?)
+    if metadata.status != 200 || metadata.body != "" { fail("unexpected HEAD response") }
 }
 ''')
         db = self.app / "storage/app.sqlite3"
@@ -63,19 +69,23 @@ fn main() {
         self.assertNotIn("/up", doc["paths"])
         (app / "config").mkdir(exist_ok=True)
         (app / "config/openapi.json").write_text(json.dumps({
-            "operations": {"GET /notes/{id}": {"summary": "<script>alert(1)</script>"}}}))
+            "operations": {"GET /notes/{id}": {"summary": "<script>alert(1)</script>"},
+                           "HEAD /notes/{id}": {"operationId": "noteHead"}}}))
+        paths = json.loads(self.cli("web", "openapi", app))["paths"]
+        self.assertEqual(paths["/notes/{id}"]["head"]["parameters"][0]["name"], "id")
         self.cli("web", "api:docs", app, "-o", "catalog.html")
         page = (self.root / "catalog.html").read_text()
-        self.assertEqual(page.count("<details "), sum(len(v) for v in doc["paths"].values()))
+        self.assertEqual(page.count("<details "), sum(len(v) for v in doc["paths"].values()) + 1)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
         self.cli("web", "api:client", app, "-o", "client.mjs")
         if shutil.which("node"):
             subprocess.run(["node", "--input-type=module", "-e", """
-                import {call_get_notes_id} from './client.mjs'
+                import {call_get_notes_id, call_noteHead} from './client.mjs'
                 import assert from 'node:assert/strict'
                 globalThis.fetch = async (path,options) => [path,options.method]
                 assert.deepEqual(await call_get_notes_id({params:{id:3},query:{q:'a b'}}),
                                  ['/notes/3?q=a+b','GET'])
+                assert.deepEqual(await call_noteHead({params:{id:3}}), ['/notes/3','HEAD'])
                 await assert.rejects(call_get_notes_id({params:{id:'..'}}))
                 await assert.rejects(call_get_notes_id({params:{id:'a/b'}}))
             """], check=True, cwd=self.root)

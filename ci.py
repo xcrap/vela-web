@@ -9,6 +9,8 @@ import platform
 import sys
 import unittest
 
+import linux_build
+
 HERE = Path(__file__).resolve().parent
 PORTABLE = ("test.py", "native/test_http.py", "native/test_cli.py", "native/test_pool.py",
             "concurrent/test_cli.py", "concurrent/test_isolation.py", "concurrent/test_plan.py")
@@ -29,7 +31,9 @@ PORTABLE_REQUIREMENTS = {"deploy"}
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--portable-only", action="store_true", help="run just the cross-platform suites on macOS")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--portable-only", action="store_true", help="run just portable and concurrent suites")
+    scope.add_argument("--framework", action="store_true", help="require the full framework host")
     parser.add_argument("--require", action="append", choices=REQUIREMENTS, default=[], help="fail if skipped, repeatable")
     parser.add_argument("--require-integrations", action="store_true", help="fail on every skipped test")
     parser.add_argument("--list", action="store_true", help="show suite selection without running tests")
@@ -37,7 +41,10 @@ def arguments():
     args = parser.parse_args()
     if (sys.platform, platform.machine()) not in {("darwin", "arm64"), ("linux", "aarch64")}:
         parser.error("Use an Apple Silicon or Linux ARM64 runner")
-    args.framework = sys.platform == "darwin" and not args.portable_only
+    available = sys.platform == "darwin" or linux_build.available()
+    if not available and (args.framework or args.require_integrations and not args.portable_only):
+        parser.error("Install the full framework host (LINUX.md) or explicitly select --portable-only")
+    args.framework = available and not args.portable_only
     if not args.framework and set(args.require) - PORTABLE_REQUIREMENTS:
         parser.error("Only deploy is an optional integration in portable mode")
     return args
@@ -76,7 +83,7 @@ def main():
     if args.framework:
         files.append("framework_tests.py")
     else:
-        print("Portable scope. The Apple framework suite is excluded.", flush=True)
+        print("Portable scope. The full framework suite is excluded.", flush=True)
     tests = unittest.TestSuite()
     for path in files:
         group = load(path)

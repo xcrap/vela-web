@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
@@ -15,20 +16,33 @@ SCRATCH = ROOT / ".build"
 CC = ["/usr/bin/clang", "-arch", "arm64", "-O2", "-fobjc-arc", "-Wall"]
 
 
-def adapters(work, compiler):
+def include_dir(compiler):
     # A sibling prebuilt driver ships its matching adapter ABI in the same tree.
     binary = Path(compiler).resolve()
     sibling = binary.parent.parent / "packages/vela/src"
-    include = sibling if binary.parent.name == ".build" and (sibling / "vela.h").is_file() else INCLUDE
-    cc = [*CC, "-I", str(include)]
+    return sibling if binary.parent.name == ".build" and (sibling / "vela.h").is_file() else INCLUDE
+
+
+def adapters(work, compiler):
+    include = include_dir(compiler)
+    cc = CC
+    if sys.platform == "linux":
+        import linux_build
+        cc = linux_build.compiler(NATIVE)
+    cc = [*cc, "-I", str(include)]
     # Sources and headers are the only native inputs. Publish completed objects
     # atomically so concurrent CLI invocations never observe half-written files.
     cache = SCRATCH / "web-objects"
     cache.mkdir(exist_ok=True)
     inputs = sha256(repr(cc).encode())
     inputs.update((include / "vela.h").read_bytes())
-    for header in ("libpq/include/libpq-fe.h", "mariadb/include/mysql/mysql.h"):
-        path = Path("/opt/homebrew/opt") / header
+    if sys.platform == "linux":
+        headers = [Path("/usr/include/postgresql/libpq-fe.h"), Path("/usr/include/mariadb/mysql.h"),
+                   *sorted((NATIVE / "linux").glob("*.h"))]
+    else:
+        headers = [Path("/opt/homebrew/opt") / header for header in
+                   ("libpq/include/libpq-fe.h", "mariadb/include/mysql/mysql.h")]
+    for path in headers:
         if path.is_file():
             inputs.update(str(path.resolve()).encode())
             inputs.update(path.read_bytes())
@@ -63,7 +77,9 @@ def compile_app(app, program):
         if not program.is_file():
             raise ValueError(f"Expected an output file at {program}")
         with program.open("rb") as old:
-            if old.read(4) != b"\xcf\xfa\xed\xfe" or b"_vw_server_main" not in old.read():
+            magic, symbol = ((b"\x7fELF", b"vw_server_main") if sys.platform == "linux" else
+                             (b"\xcf\xfa\xed\xfe", b"_vw_server_main"))
+            if old.read(4) != magic or symbol not in old.read():
                 raise ValueError(f"Refusing to overwrite an unrelated file at {program}")
     if program.suffix.lower() in (".vel", ".sql", ".json", ".html"):
         raise ValueError(f"Refusing to overwrite source file {program}")
@@ -77,9 +93,14 @@ def compile_app(app, program):
         # per request, or exactly once for a command such as --routes.
         with tempfile.TemporaryDirectory(dir=program.parent) as output:
             executable = Path(output) / "web"
-            subprocess.run([CC[0], "-arch", "arm64", asm, *adapters(work, compiler),
-                            "-framework", "Foundation", "-framework", "CoreImage",
-                            "-framework", "CoreGraphics", "-framework", "Security",
-                            "-lcurl", "-lsqlite3", "-Wl,-e,_vw_server_main",
-                            "-o", executable], check=True)
+            if sys.platform == "linux":
+                import linux_build
+                linux_build.link(asm, list(adapters(work, compiler)), executable, work,
+                                 include_dir(compiler), NATIVE, SCRATCH / "web-objects")
+            else:
+                subprocess.run([CC[0], "-arch", "arm64", asm, *adapters(work, compiler),
+                                "-framework", "Foundation", "-framework", "CoreImage",
+                                "-framework", "CoreGraphics", "-framework", "Security",
+                                "-lcurl", "-lsqlite3", "-Wl,-e,_vw_server_main",
+                                "-o", executable], check=True)
             executable.replace(program)

@@ -27,6 +27,23 @@ fn segment(input: string) -> Result {
     return success(out)
 }
 
+fn parameter(key: string, params: string) -> Result {
+    if key.len == 0 { return failure("Missing path parameter") }
+    if key[0] != '*' { return segment(json.getString(params, key)?) }
+    value = json.getString(params, slice(key, 1, key.len)?)?
+    if value.len > 2048 { return failure("Invalid path parameter") }
+    start = 0
+    result = ""
+    while start <= value.len {
+        end = start
+        while end < value.len && value[end] != '/' { end = end + 1 }
+        if start > 0 { result = result + "/" }
+        result = result + segment(slice(value, start, end)?)?
+        start = end + 1
+    }
+    return success(result)
+}
+
 fn dispatch(origin: string, method: string, path: string, params: string, data: string) -> Result<http.Request> {
     url = origin
     start = 0
@@ -38,12 +55,14 @@ fn dispatch(origin: string, method: string, path: string, params: string, data: 
             while i < path.len && path[i] != '}' { i = i + 1 }
             if i == path.len { return failure("Invalid path template") }
             key = slice(path, start, i)?
-            url = url + segment(json.getString(params, key)?)?
+            url = url + parameter(key, params)?
             start = i + 1
         }
         i = i + 1
     }
-    req = http.request(method, url + slice(path, start, path.len)?)
+    url = url + slice(path, start, path.len)?
+    if url.len - origin.len > 2048 { return failure("URL exceeds the request target limit") }
+    req = http.request(method, url)
     if data != "" {
         req.body = json.parse(data)?
         req.kind = "json"

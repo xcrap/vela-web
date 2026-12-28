@@ -1,6 +1,6 @@
 # Private S3-compatible file storage
 
-The [cloud module](../starter/cloud.vel) supports private objects and multipart uploads with a path-style S3 API. Configure a pre-existing bucket, keep it private and grant the app only the permissions it needs. Each request is synchronous and signed with AWS Signature Version 4 by the system libcurl. Single-request object reads and writes are limited to 2 MiB. Multipart writes accept up to 8 MiB per part.
+The [cloud module](../starter/cloud.vel) supports private objects and multipart uploads with a path-style S3 API. Configure a pre-existing bucket, keep it private and grant the app only the permissions it needs. Each request is synchronous and signed with AWS Signature Version 4 using CommonCrypto on macOS and OpenSSL on Linux. Single-request object reads and writes are limited to 2 MiB. Multipart writes accept up to 8 MiB per part.
 
 Set these variables in the server process environment. The adapter does not search local credential files or contact a metadata service.
 

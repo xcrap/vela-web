@@ -1,5 +1,7 @@
 # HTTP and views
 
+Follow a request from route matching through validation to a response. These examples use the full framework on Apple Silicon or [Linux ARM64](../LINUX.md).
+
 ## Dispatch
 
 The [entry point](../starter/main.vel) passes a [web.Request](../starter/web.vel) to [middleware](../starter/middleware.vel). `before` can return a response immediately. A zero status continues to the router. `after` can add headers before `web.send`.
@@ -25,6 +27,69 @@ Use `router.group(request.path, "/account")` to delegate a prefix to another mod
 Production preference cookies use authenticated encryption and require libsodium. Loopback preference cookies are plain by default. See [account cookies](auth.md) for explicit signed and encrypted APIs. The separate session cookie is an opaque random ID.
 
 Use [OpenAPI](development.md#openapi) to enumerate the running application's HTTP routes. For scoped model binding, pass a query to `orm.bind` as in [controller.show](../starter/controller.vel). The handler decides which ID formats and scopes are appropriate.
+
+## Short routes
+
+Use [routes.vel](../starter/routes.vel) to group methods that share the same action, redirect local paths or render a page directly.
+
+```vela
+g = routes.on(g, "GET|POST", "/search", search)
+g = routes.redirect(g, "/today", "/photos")
+g = routes.permanentRedirect(g, "/old/{id}", "/photos/{id}")
+g = routes.view(g, "/show/{id}", "photo")
+g = routes.page(g, "/preview/{id}", "Photo", "en", "Snapshot")
+```
+
+[Route inspection](commands.md#list-routes) lists one entry per registered method. Use `routes.any(g, "/events", handle)` for GET, POST, PUT, PATCH, DELETE and OPTIONS together. HEAD follows GET. Apply access checks for every accepted verb.
+
+The redirect helpers register GET routes. Temporary redirects use 302 and permanent ones use 301. Path parameters are percent-encoded into the local destination. A form handler can still use `web.redirect` for a 303 after a successful write.
+
+The view helper renders `views/photo.html` with escaped path parameters, so `<p>{{id}}</p>` displays the captured identifier. The page helper passes the parameters to the named [Inertia component](frontend.md) as props. It needs a built frontend. Use a controller for additional data or access checks.
+
+## Route options and named links
+
+The [route helpers](../starter/routes.vel) use the same inspection path as the CLI. An optional trailing segment registers two operations. Read its value with `routes.value(action, "id", "album")` to supply a default when it is absent.
+
+```vela
+g = routes.start(request, router.start(request))
+g = routes.optional(g, "GET", "/photos", "id", photo)
+g = routes.where(g, "GET", "/orders/{id}", "id", routes.digits, order)
+g = routes.protect(g, "DELETE", "/photos/{id}", guard, remove)
+return routes.fallback(g, fn[](path) {
+    return web.html(404, "Missing " + escapeHtml(path))
+})
+```
+
+The predicate receives one decoded segment. If it rejects the input, that route contributes nothing to the Allow header. The guard runs only for a matching method and path. Return status zero to continue or an error response to stop dispatch. A custom fallback handles an unknown path and preserves the 405 response for a known path with the wrong method.
+
+Use [url.vel](../starter/url.vel) inside a function that returns `Result`. Look up an explicit, unique `operationId` in [config/openapi.json](../starter/config/openapi.json). Supply path parameters as a JSON object of strings.
+
+```vela
+path = url.named("notesIndex", "{}")?
+return url.query(path, "q", "Pico & Faial")
+```
+
+This returns `/api/notes?q=Pico%20%26%20Faial`. For an expiring GET link, use `url.signed("notesIndex", "{}", 300)` with a configured application key and [signature verification](auth.md) on the receiving route.
+
+For HTML forms that need PUT, PATCH or DELETE, call `web.formRequest(web.request())` before applying middleware. The result contains a request with the effective method or an error for an invalid override. Only POST forms encoded as URL-encoded fields or multipart data can opt in via `_method`. Keep authorization and CSRF checks on every write. JSON requests keep the original method.
+
+For a separate frontend domain, configure [cross-origin API requests](cors.md) on selected operations. Browser sessions stay same-origin.
+
+## Wildcard and resource routes
+
+Match one decoded segment with `{year}` and the rest of the path with a final `{*file}`. In a [route group](../starter/routes.vel), pass a handler that accepts `routes.Action` and returns `web.Response`.
+
+```vela
+g = routes.get(g, "/archives/{year}/{*file}", inspect)
+g = records.only(g, "/teams/{team}/posts", "post", "index|show", inspect)
+g = records.singleton(g, "/profile", "show|update", inspect)
+```
+
+For `/archives/2026/June/Day%201`, the action parameters contain `{"year":"2026","file":"June/Day 1"}`. Read the matched pattern with `router.current()` or check `router.is("/archives/{year}/{*file}")` in a guard or handler. Give every parameter a unique name across the group prefix and child path. Each placeholder occupies a whole segment. A wildcard requires one or more nonempty segments. Dot segments, backslashes and encoded path separators are invalid. Keep filesystem authorization separate from path matching.
+
+Use the original pattern, including the star, for the operation in `config/openapi.json`. Pass the unescaped tail to `url.named` or to a generated client. Each part is encoded separately. OpenAPI exposes `/archives/{year}/{file}` with `x-vela-wildcard` set to `file`. See the [link and client tests](../test_route_paths.py).
+
+[records.only](../starter/records.vel) accepts a pipe-separated list of `index`, `store`, `show`, `update` and `destroy`. The example registers GET for the collection and GET for a post with its own `{post}` key. Scope the lookup to the parent team and check the caller's permissions. A singleton has no child key or index. The profile above accepts GET, PUT and PATCH. Route coverage records the effective method after a valid form override.
 
 ## Validate input
 

@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import auth_rotate
 import dbtools
 import deployment
 import development
@@ -21,14 +23,16 @@ from migrations import migrate
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+ROUTE_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 PACKAGED = HERE.name == "runtime" and (HERE.parent / "release.json").is_file()
 
 
 def arguments():
     parser = argparse.ArgumentParser(prog="vela web", description=__doc__,
-        epilog=None if PACKAGED else "For Linux-compatible projects use vela web --portable --help or vela web deploy:plan --help.")
+        epilog=None if PACKAGED else "Select a starter with vela web --framework new APP or vela web --portable new APP.")
     commands = parser.add_subparsers(dest="command", required=True)
     snapshots.register(commands)
+    auth_rotate.add_commands(commands)
     if not PACKAGED:
         import frontend
         import api_tools
@@ -59,12 +63,18 @@ def arguments():
     development.add_commands(commands, packaged=PACKAGED)
     release.add_commands(commands, packaged=PACKAGED)
     services.add_commands(commands)
+    routes = commands.add_parser("routes", aliases=["route:list"], help="list routes declared by the compiled application")
+    routes.set_defaults(command="routes")
+    routes.add_argument("app", nargs="?", type=Path, default=Path.cwd())
+    routes.add_argument("--json", action="store_true", help="print a JSON array of method and path pairs")
+    routes.add_argument("--method", action="append", type=str.upper, choices=ROUTE_METHODS,
+                        help="include an HTTP method, repeat for more than one")
+    routes.add_argument("--path", default="", help="match a literal substring of the declared path")
     for name, summary in (
         ("db:setup", "create the notebook table on VELA_DATABASE_URL"),
         ("build", "link the app and native host into one executable"),
         ("migrate", "apply pending SQLite migrations"),
         ("openapi", "describe compiled HTTP routes as OpenAPI JSON"),
-        ("routes", "list routes declared by the compiled application"),
         ("test", "run tests.json against a disposable SQLite database"),
         ("serve", "compile and serve on 127.0.0.1"),
     ):
@@ -118,6 +128,25 @@ def scaffold(app, typed=False, *, quiet=False):
         print(f"Created {app}")
 
 
+def list_routes(args, app, program):
+    command = [program, "--routes"]
+    if not (args.json or args.method or args.path):
+        subprocess.run(command, cwd=app, check=True)
+        return
+    rows = []
+    for line in subprocess.check_output(command, cwd=app, text=True).splitlines():
+        method, _, path = line.partition("\t")
+        if method not in ROUTE_METHODS or not path.startswith("/") or "\t" in path:
+            raise ValueError(f"Invalid route listing: {line}")
+        if (not args.method or method in args.method) and args.path in path:
+            rows.append({"method": method, "path": path})
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for row in rows:
+            print(row["method"], row["path"], sep="\t")
+
+
 def main():
     args = arguments()
     if snapshots.dispatch(args):
@@ -136,7 +165,7 @@ def main():
         switch.run(args)
         return
     if args.command == "package:new":
-        development.new_provider(args.directory.absolute())
+        development.new_provider(args.directory.absolute(), args.service, args.lifetime)
         return
     if args.command == "key:generate":
         release.generate_key(args.path)
@@ -148,7 +177,7 @@ def main():
     database = (storage.absolute() if storage else app / "storage") / "app.sqlite3"
     bundle = (app / "release.json").is_file() and (app / "server").is_file()
     service = getattr(args, "service", False)
-    bundled = bundle and (args.command in ("service:plan", "call", "migrate", "start", "db:migrate", "db:status",
+    bundled = bundle and (args.command in ("service:plan", "auth:rewrap", "call", "migrate", "start", "db:migrate", "db:status",
                                           "db:rollback", "db:seed", "db:setup", "routes", "openapi") or service)
     if args.command in ("start", "service:plan") or bundled:
         os.environ["VELA_ENV"] = "production"
@@ -161,6 +190,9 @@ def main():
             return
     if (not bundled and not (app / "main.vel").is_file()) or not (app / "migrations").is_dir():
         raise ValueError(f"Expected main.vel and migrations/ in {app}")
+    if args.command == "auth:rewrap":
+        auth_rotate.run(args, app, database, bundled)
+        return
     if args.command == "package:update":
         import provider_update
         provider_update.run(app, args.directory.absolute(), args.apply)
@@ -186,9 +218,11 @@ def main():
         import openapi
         openapi.write(app, app / "server", args.output)
         return
-    if bundled and args.command in ("routes", "db:setup"):
-        option = "--routes" if args.command == "routes" else "--setup-db"
-        subprocess.run([app / "server", option], cwd=app, check=True)
+    if bundled and args.command == "routes":
+        list_routes(args, app, app / "server")
+        return
+    if bundled and args.command == "db:setup":
+        subprocess.run([app / "server", "--setup-db"], cwd=app, check=True)
         return
     if getattr(args, "dbtool", False):
         dbtools.run(args, app, database, bundled)
@@ -251,7 +285,7 @@ def main():
             import openapi
             openapi.write(app, program, args.output)
         elif args.command == "routes":
-            subprocess.run([program, "--routes"], cwd=app, check=True)
+            list_routes(args, app, program)
         elif args.command == "test":
             import checks
             checks.run(app, program, Path(work) / "test.sqlite3")
@@ -268,12 +302,19 @@ def main():
 def portable_mode():
     if PACKAGED:
         return False
+    if sys.argv[1:2] == ["--framework"]:
+        del sys.argv[1]
+        return False
     if sys.argv[1:2] == ["--portable"]:
         del sys.argv[1]
         return True
-    if sys.platform == "linux" or "--concurrent" in sys.argv[2:] or sys.argv[1:2] == ["deploy:plan"]:
+    if "--concurrent" in sys.argv[2:] or sys.argv[1:2] == ["deploy:plan"]:
         return True
     command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if sys.platform == "linux" and command in ("new", "scaffold"):
+        import linux_build
+        if not any(arg in sys.argv[2:] for arg in ("--teams", "--typed", "--frontend")):
+            return not linux_build.available()
     if command not in ("build", "serve", "test", "migrate", "routes", "api:docs", "api:client", "openapi"):
         return False
     if command in ("serve", "test") and "--native" in sys.argv[2:]:
@@ -284,6 +325,8 @@ def portable_mode():
     # here, leaving validation and help to the selected CLI.
     probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     probe.add_argument("--handler-timeout-ms", "-o", "--output", "--workers", "--port", "--sysroot", "--storage")
+    if command == "routes":
+        probe.add_argument("--method", "--path")
     probe.add_argument("app", nargs="?", type=Path, default=Path.cwd())
     try:
         options, _ = probe.parse_known_args(sys.argv[2:])

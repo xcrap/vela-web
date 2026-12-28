@@ -1,6 +1,6 @@
 #import "channels.h"
 #import "broker.h"
-#include <CommonCrypto/CommonDigest.h>
+#import "auth_crypto.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 

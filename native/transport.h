@@ -17,6 +17,7 @@ BOOL VWMatch(NSString *text, NSString *pattern);
 NSString *VWDecode(NSData *data);
 NSData *VWUTF8(NSString *text);
 BOOL VWWrite(int fd, NSData *data);
+BOOL VWLocalLocation(NSString *path);
 int VWReadRequest(VWRequest *request, int port);
 BOOL VWMultipart(VWRequest *request, NSData *data, NSString *contentType);
 BOOL VWUpgrade(VWRequest *request);

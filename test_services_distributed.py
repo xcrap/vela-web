@@ -100,6 +100,28 @@ class Distributed(unittest.TestCase):
             self.web(self.b, "workflow:cancel", "report")
             self.assertEqual(json.loads(self.invoke(self.a, "status", "report"))["state"], "cancelled")
 
+    def test_workflow_controls(self):
+        plan = '[{"wait":"approved"},{"job":"gate","from":0,"tries":1}]'
+        with self.server():
+            self.invoke(self.a, "start", "controls", plan)
+            self.web(self.b, "queue:work")
+            self.invoke(self.a, "pause", "controls")
+            self.invoke(self.b, "resume", "controls", "granted")
+            for op in ("pause", "retry", "remove"):
+                self.invoke(self.a, op, "controls", error=True)
+            self.invoke(self.b, "unpause", "controls")
+            self.web(self.a, "queue:work", error=True)
+            self.invoke(self.a, "enable", "")
+            self.invoke(self.b, "retry", "controls")
+            self.web(self.b, "queue:work")
+            self.assertEqual(self.invoke(self.a, "result", "controls"), "granted")
+            self.invoke(self.b, "cancel", "controls", error=True)
+            self.invoke(self.b, "remove", "controls")
+            self.invoke(self.a, "result", "controls", error=True)
+            self.invoke(self.a, "start", "controls", plan)
+            self.invoke(self.b, "cancel", "controls")
+            self.assertEqual(json.loads(self.invoke(self.a, "status", "controls"))["state"], "cancelled")
+
     def test_parallel_retries_across_volumes(self):
         plan = [{"parallel": [{"job": "count", "payload": "once"}, {"job": "gate", "payload": "ok"}], "tries": 1}]
         with self.server():

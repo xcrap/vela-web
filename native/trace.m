@@ -3,7 +3,7 @@
 
 // The listener owns spans. A worker crash cannot prevent an error span.
 static NSString *identifier(BOOL span) {
-    NSString *value = [NSUUID.UUID.UUIDString.lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    NSString *value = [VWUUID() stringByReplacingOccurrencesOfString:@"-" withString:@""];
     return span ? [value substringToIndex:16] : value;
 }
 

@@ -6,13 +6,15 @@
 
 The starter uses the SQLite file supplied by the host. Its model calls `orm.connection(database)`, which reads `VELA_DATABASE_URL` when set and otherwise returns that file path. Pass a path or URL directly to `orm.table` to choose a different connection. Keep credentials in the process environment and application configuration. Never derive connection strings from request fields.
 
-| Backend | Connection | Client on Apple Silicon |
-| --- | --- | --- |
-| SQLite | Absolute file path | System SQLite |
-| PostgreSQL | `postgresql://dev@127.0.0.1:5432/notebook` | Homebrew `libpq` |
-| MySQL or MariaDB | `mysql://dev@127.0.0.1:3306/notebook` | Homebrew `mariadb` Connector/C |
+Use the [full framework starter](../README.md) on Apple Silicon macOS or Debian ARM64 with the GNUstep host. The portable and concurrent notebooks use their own SQLite helpers.
 
-The optional adapters use headers from `/opt/homebrew/opt` when building and load the matching client library on first use. Rebuild the app after installing a driver. The aliases `postgres://` and `mariadb://` work too. Use `mysql://dev@localhost/notebook?socket=/path/to/db.sock` for a local Unix socket.
+| Backend | Connection | macOS client | Debian build package |
+| --- | --- | --- | --- |
+| SQLite | Absolute file path | System SQLite | `libsqlite3-dev` |
+| PostgreSQL | `postgresql://dev@127.0.0.1:5432/notebook` | Homebrew `libpq` | `libpq-dev` |
+| MySQL or MariaDB | `mysql://dev@127.0.0.1:3306/notebook` | Homebrew `mariadb` Connector/C | `libmariadb-dev` |
+
+Install optional client headers **before building** and rebuild after adding a driver. The macOS adapters look under `/opt/homebrew/opt`. The Debian adapters use the system headers under `/usr/include/postgresql` and `/usr/include/mariadb`. At runtime the dynamic loader needs `libpq.so.5` for PostgreSQL and `libmariadb.so.3` for MySQL or MariaDB. Neither server client is loaded for a SQLite-only app. The aliases `postgres://` and `mariadb://` work too. Use `mysql://dev@localhost/notebook?socket=/path/to/db.sock` for a local Unix socket.
 
 To try the starter with a server, create an empty development database and a user with table creation and data access privileges. Beginning in the Vela repository root, choose the URL for that database and run
 
@@ -134,6 +136,8 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | Operation | Behavior |
 | --- | --- |
 | `where(q, key, value)`, `whereNull(q, key)`, `whereNotNull(q, key)` | Add an equality or SQL NULL condition. Successive conditions use AND. |
+| `whereBetween(q, key, low, high)` | Add two bound comparisons including both endpoints. |
+| `when(q, enabled, scope)` | Apply a checked query callback when enabled. Otherwise keep the input query. |
 | `whereIn(q, key, "[1,2]")` | Bind each item in a JSON array of non-null scalars. An empty array matches no rows. |
 | `search(q, key, text)` | Literal substring search with escaped LIKE wildcards. |
 | `fullText(q, key, words)` | Database-native token search on a column with a `fulltext` migration. |
@@ -141,6 +145,8 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | `orderBy(q, key, descending)`, `page(q, number, size)` | Default order is ascending ID. Pages start at 1 and default to 100 rows, maximum 1,000. |
 | `all(q)`, `select(q, "id, title")` | JSON array of records, with all columns or a chosen subset. |
 | `first(q)`, `find(db, table, id)` | One JSON record or the literal `null` on a miss. |
+| `firstOrFail(q)`, `findOrFail(db, table, id)` | Return a failed result on a miss. |
+| `value(q, column)`, `pluck(q, column)` | One JSON scalar from the first match, or an ordered JSON array for the selected page. A missing scalar returns `null`. |
 | `count(q)`, `exists(q)` | Matching row count or JSON Boolean, ignoring pagination. |
 | `min(q, key)`, `max(q, key)`, `sum(q, key)`, `avg(q, key)` | JSON scalar over all matching rows. Empty groups return `null`. Exact decimals may be strings. |
 | `insert(db, table, fields)`, `update(q, fields)`, `delete(q)` | Affected row count. Updates and deletes require filters and reject ordering or pagination. |
@@ -150,6 +156,43 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | `schema(db, ddl)` | One trusted `CREATE TABLE` statement. |
 
 All terminal operations return a text `Result`. Propagate failures with `?` or inspect `.ok`, `.error` and `.value`. Supply writes as JSON objects with up to 64 scalar fields. Use JSON numbers, strings and null for portable data. SQL comparisons, numeric conversion and text collation follow the selected engine. The builder checks identifiers and values at runtime.
+
+### Find or write one record
+
+Use a database **unique constraint** on the lookup column. Pass an object containing the other fields. Both helpers return the stored row with its generated ID and defaults.
+
+```vela
+import orm
+
+fn register(db: string, code: string) -> Result {
+    return orm.firstOrCreate(db, "aliases", "code", code, "{\"label\":\"new\"}")
+}
+
+fn revise(db: string, code: string) -> Result {
+    return orm.updateOrCreate(db, "aliases", "code", code, "{\"label\":\"revised\"}")
+}
+```
+
+`firstOrCreate` leaves an existing match unchanged. `updateOrCreate` updates it and reloads the record. Both lock existing matches in a transaction and reject ambiguous matches. A failed insert, changed identity or missing lookup after an update rolls back that scope. A concurrent insert can still win the race for a missing key. The losing call returns a failure without retrying. Handle conflicts explicitly, especially when writing inside a larger transaction.
+
+### Atomic upserts
+
+Use `orm.upsert(db, table, rows, identity, changes)` for a single bound statement that inserts missing rows and updates only the listed columns on a matching identity. The example requires a composite unique index on `(area, code)`.
+
+```vela
+import orm
+
+fn setRates(db: string) -> Result {
+    rows = "[{\"area\":7,\"code\":\"A\",\"price\":9},{\"area\":8,\"code\":\"A\",\"price\":1}]"
+    return orm.upsert(db, "stock_rates", rows, "area, code", "price")
+}
+```
+
+Supply a nonempty JSON array with identical field names in every row and at most 128 bindings in total. Both comma-separated lists must be nonempty, use distinct supplied columns and have no overlap. Identity values must be non-null and unique within the batch under the database’s type and collation rules. The builder rejects repeated literal identities. Normalize values first when the server treats different spellings as equal.
+
+Use a primary key or complete, nonpartial unique index on exactly the identity columns. SQLite and PostgreSQL use a named conflict target. MySQL and MariaDB use `ON DUPLICATE KEY UPDATE` and check that the conflicting row matches the supplied identity before updating. A mismatch fails the statement. Those engines do not verify that you created the required unique index. Use transactional tables such as InnoDB. Avoid batches that conflict with different existing rows on multiple unique indexes.
+
+Success returns the number of submitted rows, including unchanged matches. An observer receives one `upserted` event with that count. A failed statement or a rolled-back transaction produces no event. See the [cross-driver checks](../test_orm_query.py).
 
 ### Indexed search
 
@@ -203,6 +246,12 @@ Write calls return an asynchronous receipt with `taskUid`, `indexUid` and `statu
 
 Index names and document IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Documents require distinct IDs within each request. Text queries accept up to 4,096 UTF-8 bytes. The client caps outgoing bodies at 512 KiB and replies at 1 MiB. It verifies HTTPS, disables redirects and proxies, and allows 1.5 seconds to connect and 4 seconds total. Only `VELA_ENV=testing` permits plain HTTP to `127.0.0.1` with an explicit port.
 
+### Numbered pagination
+
+`orm.paginate(query, number, size)` reads a page and counts all matches with a second query. The response includes `data`, `current_page`, `per_page`, `from`, `to`, `prev_page`, `next_page`, `has_more_pages`, `total` and `last_page`. Empty results have one page and null row positions. A missing neighbor has a null page number.
+
+`orm.simplePaginate(query, number, size)` reads one extra record to decide whether another page exists. It uses one query and omits `total` and `last_page`. Both variants accept pages starting at 1 and sizes from 1 to 1,000. Concurrent changes may shift offset pages or affect the separate count. Use a cursor to traverse a changing feed.
+
 ### Cursor pagination
 
 ```vela
@@ -215,6 +264,35 @@ fn feed(db: string, token: string) -> Result {
 ```
 
 Pass an empty token for the first page. The JSON object contains `data`, `per_page`, `next_cursor` and `previous_cursor`. A missing neighbor has a null cursor. Each query fetches at most one extra record. Ordering defaults to ascending ID, and other orders use ascending ID as the tie-breaker. Use non-null sortable columns and index the sort keys. Cursors carry the public order values and ID. Always rebuild the same authorized filters on each request. The opaque token supplies a position and carries no access rights. Avoid combining a cursor with numbered pagination.
+
+### Process matching rows in batches
+
+`orm.chunkById(query, size, visit)` gives the visitor the database and a JSON array containing up to 1,000 records. Pass an unordered, unpaged query over signed integer IDs. The return value is the number of nonempty batches as text. An empty result invokes no visitor. A visitor failure stops the scan immediately.
+
+```vela
+import orm
+import json
+
+fn archive(db: string, restricted: bool, ceiling: string) -> Result {
+    pending = orm.where(orm.table(db, "work_items"), "state", "pending")
+    selected = orm.when(pending, restricted, fn[ceiling](q) {
+        return orm.whereBetween(q, "id", "1", ceiling)
+    })
+    return orm.chunkById(selected, 50, fn[](connection, rows) {
+        i = 0
+        row = json.at(rows, i)
+        while row.ok {
+            item = orm.where(orm.table(connection, "work_items"), "id", json.get(row.value, "id")?)
+            orm.update(orm.where(item, "state", "pending"), "{\"state\":\"done\"}")?
+            i = i + 1
+            row = json.at(rows, i)
+        }
+        return success("")
+    })
+}
+```
+
+The scan reads the highest matching ID once, then pages by ascending ID. Records can leave the filter during the scan without shifting later batches. New IDs above the initial maximum stay out of this run. Keep IDs stable. Other changes within the original range can affect later pages. Each batch performs its own read. Use a transaction around the scan if its database changes must commit together.
 
 ### Route model binding
 
@@ -246,12 +324,13 @@ fn writePair(db: string) -> Result {
 }
 
 fn createPair(db: string) -> Result {
-    orm.begin(db)?
-    return orm.finish(db, writePair(db))
+    return orm.transaction(db, writePair)
 }
 ```
 
-`finish` commits a successful result or rolls back a failure. Pass the whole result to `finish` so both paths reach it. Direct `commit(db)` and `rollback(db)` calls are also available. Nested calls to `begin` create savepoints, up to 32 levels including the outer transaction. A SQL failure blocks further statements at that level until rollback. The host discards connections with unfinished transactions after the handler returns. Keep schema operations outside data transactions on MySQL and MariaDB.
+`orm.transaction(db, work)` begins a transaction, invokes the [checked callback](../../../docs/callbacks.md#scoped-captures) once with the database and returns the callback's result after commit. Returning failure or propagating an error with `?` rolls back that scope. A nested transaction uses a savepoint. Keep the transaction boundaries in the helper. External effects such as sending a message cannot be rolled back.
+
+For manual control, call `orm.begin(db)?` and then `return orm.finish(db, writePair(db))`. Pass the entire result to `finish` so both paths reach it. Direct `commit(db)` and `rollback(db)` calls are also available. Nested calls to `begin` create savepoints, up to 32 levels including the outer transaction. A SQL failure blocks further statements at that level until rollback. The host discards connections with unfinished transactions after the handler returns. Keep schema operations outside data transactions on MySQL and MariaDB.
 
 ## Typed records
 
@@ -289,6 +368,42 @@ if author != "null" {
 ```
 
 `hasOne` returns the first matching child by ID. Use a unique constraint for a one-to-one relationship. `hasMany` returns the first 100 matches. Use a filtered query with `page` for additional records. A NULL foreign key produces `null` from `belongsTo`.
+
+### Write related rows
+
+`createRelated` accepts a single JSON object or a batch and sets the foreign key from an explicit integer or text parent ID. It rejects a supplied foreign key, including a spelling that differs only in case. All rows go into one bound insert. Use a database foreign key to require an existing parent.
+
+```vela
+import orm
+
+fn publish(db: string, authorId: string) -> Result {
+    author = orm.findOrFail(db, "authors", authorId)?
+    return orm.createRelated(db, "articles", "author_id", author, "{\"title\":\"Ocean islands\"}")
+}
+
+fn reassign(db: string, articleId: string, authorId: string) -> Result {
+    article = orm.where(orm.table(db, "articles"), "id", articleId)
+    if authorId == "" { return orm.dissociate(article, "author_id") }
+    return orm.associate(article, "author_id", orm.findOrFail(db, "authors", authorId)?)
+}
+```
+
+`associate` and `dissociate` update all matching rows and require a filter. Dissociation writes SQL NULL, so the column must be nullable. All three helpers return the affected row count. Scope both sides to authorized records before writing.
+
+### Filter by related rows
+
+```vela
+import orm
+
+fn activeWriters(db: string, page: u64) -> Result {
+    essays = orm.children("essays", "writer_id")
+    ready = orm.matching(essays, "state", "ready")
+    writers = orm.whereCount(orm.table(db, "writers"), ready, ">=", 2)
+    return orm.simplePaginate(writers, page, 25)
+}
+```
+
+Use `whereHas(query, relation)` or `whereMissing(query, relation)` to check existence. `whereCount` compares a collection size against a nonnegative signed 64-bit threshold with `=`, `<>`, `<`, `<=`, `>` or `>=`. The database evaluates the correlated condition before pagination. Direct, through and many-to-many relations support `matching` filters. Keep nested loads, projections, aggregates and dynamic `morphTo` descriptors out of these predicates.
 
 ### Eager loading
 
@@ -340,6 +455,10 @@ For up to 127 essays this takes at most four queries. The approval filter occupi
 | `through("reviews", "essays", "writer_id", "essay_id")` | All reviews for a writer via `essays.writer_id` and `reviews.essay_id`. Intermediate rows stay out of the result. |
 | `oneThrough(...)` | The lowest-ID match on the same joined path. |
 | `counted(relation)` | Group a collection by parent and return an integer, including zero for missing matches. The default field ends in `_count`. Counts cannot have nested children or a projection. |
+| `withExists(relation)` | Boolean existence flag ending in `_exists`, including for single-valued relations. |
+| `withSum(relation, column)`, `withAvg(relation, column)`, `withMin(relation, column)`, `withMax(relation, column)` | One grouped aggregate per parent key. The default name includes operation and column, such as `essays_sum_rating`. |
+
+For example, `orm.eager(writers, orm.withSum(essays, "rating"))?` loads totals without fetching every essay. Use `orm.load` for additional aggregates or `orm.named` for a custom result key. Empty groups and all-null measures yield zero for sums and null for averages and extremes. Exact decimals may be strings. Aggregates accept related filters and reject projections and nested children.
 
 Use explicit projections before returning data to clients. An unrestricted load reads every column. Use `orm.select` followed by `orm.load` to project the root records. Choose all table and column names in application code. The loader reserves `__vw_owner` internally on joins and projections. A relationship may not overwrite a parent field or a sibling branch. Link writes accept plain pivot descriptors only.
 
@@ -443,18 +562,57 @@ fn sampleTags(db: string) -> Result {
 
 `make(factory)` previews one row. `batch(factory, count)` returns a JSON array without writing. `create(db, factory, count)` writes the whole batch in one transaction, dividing inserts to respect the binding limit. Every row must share the same 1–64 columns. A batch accepts 1–1,000 rows, 64 KiB of input and up to 4 MiB of output. The index starts at 1. A standalone `"{index}"` becomes a number. Inside a longer string it expands to digits. The sequence repeats, then `state(factory, fields)` overrides the supplied fields. Later state overrides take precedence.
 
+### Seeded states and related rows
+
+Use [faker.vel](../starter/faker.vel) to generate the same fixture from a seed and an index. `faker.person` returns a JSON object with a name and a synthetic `@example.test` email. The email uniquely identifies the pair. Names may repeat. `faker.name`, `faker.email`, `faker.pick(seed, index, choices)` and `faker.number(seed, index, low, high)` are also available individually. Pass a nonempty JSON array of strings for choices. Both unsigned number bounds are inclusive. `faker.sample` produces an indexed SplitMix64 value. Use these helpers only for test data.
+
+The following fixture expects tables `writers(id, name, email)` and `books(id, title, writer_id)`. It inserts three writers with two books each. The same seed and index give the same person even if you split the batch.
+
+```vela
+import ormfactory
+import faker
+
+fn addBooks(db: string, writer: string, index: u64) -> Result {
+    books = ormfactory.define("books", "{\"id\":\"{index}\",\"title\":\"Book {index}\"}")
+    related = ormfactory.forParent(books, "writer_id", writer)?
+    return ormfactory.create(db, ormfactory.startingAt(related, index * 2), 2)
+}
+
+fn library(db: string, seed: u64) -> Result {
+    writers = ormfactory.define("writers", "{\"id\":\"{index}\"}")
+    people = ormfactory.sequenceWith(writers, 3, fn[seed](index) {
+        return faker.person(seed, index)
+    })?
+    return ormfactory.createEach(db, people, 3, addBooks)
+}
+```
+
+`sequenceWith(factory, count, build)` calls the generator once per position, beginning at the factory’s current start. Each result must contain one JSON object. The resulting sequence replaces any earlier sequence and cycles if you request more rows. Set `startingAt` before generating to align the seed with the template index. Apply `state` to override generated values.
+
+`createEach` inserts the batch, then calls the visitor for each generated row in order. It passes the database, the generated JSON object and its absolute index. The return value counts the parent rows. Visitors can call `createEach` again to add grandchildren. Propagate child errors with `?` so a failure rolls back the entire graph and its pending model events. Keep external effects outside the transaction.
+
+`forParent` copies an explicit integer or nonempty text `id` to the child factory as a state override. It accepts a generated parent or an existing model row. Generated rows omit database defaults and automatically assigned IDs, so include the parent ID in the template. Text IDs containing the factory marker `{index}` are rejected. See the [three-level fixture test](../test_orm_factory.py) for nested saves and rollback.
+
 ## Driver checks
 
 `python3 packages/vela-web/test_orm_blueprint.py -v` checks invalid schema definitions and a detached release with its own storage directory. `python3 packages/vela-web/test_orm_search.py -v` exercises the external search adapter against an isolated loopback fixture with synthetic keys and a temporary HTTPS certificate. It does not require a live search provider.
 
-`python3 packages/vela-web/test_orm.py` runs the SQLite cases and verifies that setup rejects a missing URL or SQLite path. To also run the server tests, point `VELA_TEST_PGBIN` at a PostgreSQL installation containing `initdb`, `postgres` and `pg_isready`. The tests also need Homebrew MariaDB server tools. Both servers use new private data directories under `.build` and Unix sockets with TCP disabled. They ignore your application database URL.
+Run `python3 packages/vela-web/test_orm.py` for SQLite, including [query and relationship checks](../test_orm_query.py), [transaction and batch callbacks](../test_orm_callbacks.py), and the checks for missing or local URLs during server setup. Set `VELA_WEB_TEST_SERVERS=1` to include disposable PostgreSQL and MariaDB clusters. Run as an unprivileged user. The tests use new private data directories under `.build` and Unix sockets with TCP disabled. They ignore your application database URL.
+
+On Debian ARM64, provide the server tools from `postgresql`, `mariadb-server` and `mariadb-client` in the test environment. The runner selects the highest installed PostgreSQL version under `/usr/lib/postgresql`. Set `VELA_TEST_PGBIN` to choose another directory containing `initdb`, `postgres` and `pg_isready`. The MariaDB fixture expects `/usr/bin/mariadb-install-db`, `/usr/bin/mariadb` and `/usr/sbin/mariadbd`.
+
+```sh
+VELA_WEB_TEST_SERVERS=1 python3 packages/vela-web/test_orm.py -v
+```
+
+On macOS, provide Homebrew MariaDB and a PostgreSQL server installation.
 
 ```sh
 VELA_WEB_TEST_SERVERS=1 VELA_TEST_PGBIN=/opt/homebrew/opt/postgresql@16/bin \
   python3 packages/vela-web/test_orm.py -v
 ```
 
-To exercise Oracle MySQL separately, set `VELA_TEST_MYSQL_HOME` to an extracted macOS ARM64 MySQL Community Server directory containing `bin/mysqld` and `bin/mysql`. The client adapter still uses MariaDB Connector/C. The test creates a private data directory, disables MySQL TCP and X Protocol, then runs the model and notebook HTTP tests over a private Unix socket.
+To exercise Oracle MySQL separately on either platform, set `VELA_TEST_MYSQL_HOME` to a MySQL Community Server directory for the host containing `bin/mysqld` and `bin/mysql`. The client adapter still uses MariaDB Connector/C. The test creates a private data directory, disables MySQL TCP and X Protocol, then runs the model and notebook HTTP tests over a private Unix socket.
 
 ```sh
 VELA_TEST_MYSQL_HOME=/path/to/mysql \

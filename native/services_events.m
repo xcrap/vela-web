@@ -1,6 +1,17 @@
 #import "services_events.h"
 
-static NSMutableDictionary *readers(void) {
+// Retain the reader through an owner distinct from the transfer. When a
+// request forgets to close its stream, releasing request state cancels it
+// even while a delegate or curl task still retains the reader.
+@interface VWEventHandle : NSObject
+@property(nonatomic, strong) VWEventReader *reader;
+@end
+
+@implementation VWEventHandle
+- (void)dealloc { [_reader cancel]; }
+@end
+
+static NSMutableDictionary<NSString *, VWEventHandle *> *readers(void) {
     NSMutableDictionary *state = VWState() ?: NSThread.currentThread.threadDictionary;
     if (!state[@"vx-streams"]) state[@"vx-streams"] = [NSMutableDictionary dictionary];
     return state[@"vx-streams"];
@@ -10,7 +21,7 @@ static NSMutableDictionary *readers(void) {
     NSCondition *_lock;
     NSMutableData *_data;
     NSUInteger _start, _scan;
-    BOOL _finished;
+    BOOL _finished, _cancelled;
     const char *_problem;
 }
 
@@ -22,19 +33,46 @@ static NSMutableDictionary *readers(void) {
     return self;
 }
 
+- (BOOL)cancelled {
+    [_lock lock];
+    BOOL closed = _cancelled;
+    [_lock unlock];
+    return closed;
+}
+
+- (void)cancel {
+    [_lock lock];
+    if (_cancelled) {
+        [_lock unlock];
+        return;
+    }
+    _cancelled = YES;
+    [_lock broadcast];
+    [_lock unlock];
+#if !defined(__linux__) && !defined(VW_USE_CURL)
+    [_session invalidateAndCancel];
+#endif
+}
+
 - (vx_result)open {
     if (readers().count >= 4) {
-        [_session invalidateAndCancel];
+        [self cancel];
         return vx_error("too many event streams");
     }
-    NSString *key = NSUUID.UUID.UUIDString;
-    readers()[key] = self;
+    NSString *key = VWUUID();
+    VWEventHandle *handle = [VWEventHandle new];
+    handle.reader = self;
+    readers()[key] = handle;
     return vx_ok(key.UTF8String, strlen(key.UTF8String));
 }
 
 - (void)append:(NSData *)bytes {
+    [self appendBytes:bytes.bytes length:bytes.length];
+}
+
+- (void)appendBytes:(const void *)bytes length:(NSUInteger)length {
     [_lock lock];
-    [_data appendData:bytes];
+    if (!_cancelled) [_data appendBytes:bytes length:length];
     [_lock signal];
     [_lock unlock];
 }
@@ -45,7 +83,9 @@ static NSMutableDictionary *readers(void) {
     _finished = YES;
     [_lock broadcast];
     [_lock unlock];
+#if !defined(__linux__) && !defined(VW_USE_CURL)
     [_session finishTasksAndInvalidate];
+#endif
 }
 
 - (vx_result)next {
@@ -53,6 +93,7 @@ static NSMutableDictionary *readers(void) {
     @try {
         NSMutableArray *lines = [NSMutableArray array];
         for (;;) {
+            if (_cancelled) return vx_error("event stream cancelled");
             if (_problem) return vx_error(_problem);
             const uint8_t *bytes = _data.bytes;
             while (_scan < _data.length) {
@@ -86,20 +127,20 @@ static NSMutableDictionary *readers(void) {
 @end
 
 vx_result vx_ext_closeEvents(const char *token) {
-    VWEventReader *reader = readers()[@(token)];
+    VWEventReader *reader = readers()[@(token)].reader;
     if (!reader) return vx_error("unknown event stream");
-    [reader.session invalidateAndCancel];
+    [reader cancel];
     [readers() removeObjectForKey:@(token)];
     return vx_ok("", 0);
 }
 
 vx_result vx_ext_nextEvent(const char *token) {
     @autoreleasepool {
-        VWEventReader *reader = readers()[@(token)];
+        VWEventReader *reader = readers()[@(token)].reader;
         if (!reader) return vx_error("unknown event stream");
         vx_result result = [reader next];
         if (*result.error) {
-            [reader.session invalidateAndCancel];
+            [reader cancel];
             [readers() removeObjectForKey:@(token)];
         }
         return result;

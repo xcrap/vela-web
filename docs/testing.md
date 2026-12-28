@@ -1,6 +1,6 @@
 # Ordered HTTP tests
 
-On Apple Silicon macOS, use a fresh directory in the Vela checkout to create a framework app and run its [starter cases](../starter/tests.json).
+On Apple Silicon macOS or [Linux ARM64](../LINUX.md), use a fresh directory in the Vela checkout to create a framework app and run its [starter cases](../starter/tests.json).
 
 ```sh
 ./vela web new .build/check-book
@@ -38,20 +38,48 @@ Each case requires a `method`, a local `path` beginning with a single slash and 
 | Field | Behavior |
 | --- | --- |
 | `headers`, `body` | Send request headers and a JSON payload. |
+| `session` | Select a named cookie jar. Unnamed cases use `default`. Saved values remain shared between cases. |
+| `form` | Send string fields as a URL-encoded POST body. Choose one of `form`, `body` and `multipart`. |
+| `expectCookies` | Match a value in the selected jar, or use true for presence and false for absence. |
 | `csrf` | With `true`, fetch a fresh token from `/auth/csrf` and send it as `X-CSRF-Token` with the current cookies. |
 | `expectHeaders` | Match response headers by case-insensitive name. A string expects an exact value. Boolean true requires presence and false requires absence. |
 | `json` | Compare the complete JSON value. Object key order is irrelevant. Array order matters. |
 | `jsonPath` | Match selected values, for example `{"errors.title.0":"title failed required"}`. |
+| `jsonTypes` | Check paths against `object`, `array`, `string`, `number`, `integer`, `boolean` or `null`. Integers count as numbers. Booleans do not. |
 | `jsonCount` | Check array lengths or object field counts, for example `{"$":2}`. |
 | `jsonMissing` | Require an array of paths to be absent. A field with a null value is still present. |
 | `text`, `base64` | Compare the complete response as UTF-8 text or as bytes decoded from a Base64 fixture. |
 | `contains`, `notContains` | Require or forbid a literal substring. An array checks every entry. |
+| `containsInOrder` | Require an ordered list of literal substrings. |
+| `head` | Match an HTML `title` or metadata by name or property, such as `meta.description` or `meta.og:title`. |
+| `database` | Check row counts or existence in the isolated SQLite database after this request. |
 | `location` | Match the first response's Location header exactly. |
 | `follow` | With `true`, follow up to five local redirects. Status, body and response headers then refer to the final response. |
 
 JSON paths use periods between keys and zero-based array positions. Use `$` for the whole document. For example, `0.title` names the first note in the array above. Use the complete `json` assertion to check a key containing a literal period. JSON assertions require an `application/json` response.
 
 Redirects stay on the original loopback connection address. Absolute URLs and network-path references are rejected. A 303 switches to GET except for HEAD. A 301 or 302 after POST also switches to GET. A 307 or 308 preserves the method and request body. Cookies set on each hop are available on the next request.
+
+## Check two sessions and a write
+
+Submit a note through the starter's form. A reader with a separate cookie jar should see the note in the shared feed. The database assertion catches duplicate writes even if the HTTP status is correct.
+
+```json
+[
+  {
+    "session": "writer", "method": "POST", "path": "/notes", "status": 303,
+    "form": {"title": "June at Porto Pim"}, "csrf": true,
+    "database": [{"table": "notes", "where": {"title": "June at Porto Pim"}, "count": 1}]
+  },
+  {
+    "session": "reader", "method": "GET", "path": "/api/notes", "status": 200,
+    "jsonTypes": {"$": "array", "0.id": "integer"},
+    "jsonPath": {"0.title": "June at Porto Pim"}
+  }
+]
+```
+
+Each database rule needs a table and either an exact `count` or a boolean `exists`. Use `where` to match all supplied column values, including null. The runner opens a read-only connection to the test database and binds the values. It accepts no SQL fragments or external connection strings.
 
 ## Save values and test files
 
@@ -77,7 +105,7 @@ After registering the synthetic account in the starter, submit a real multipart 
 
 `save` maps each variable name to a JSON dot path. Names start with a letter or underscore and may also contain digits. Values must be integers or nonempty strings other than `.` and `..`. Captures become available only when all assertions pass. In a later `path`, each `{{name}}` is URL-encoded as one value. A missing variable fails the case before sending it.
 
-Use either `body` or `multipart`. Multipart string values become text fields. A file object requires `filename` and exactly one of `text` or `base64`. Its optional `type` defaults to `application/octet-stream`. The filename is metadata. All fixture data is inline, so the runner never opens the supplied filename.
+Choose one of `body`, `form` and `multipart`. Set `"body": null` to send JSON null. Omit the field for an empty body. Multipart string values become text fields. A file object requires `filename` and exactly one of `text` or `base64`. Its optional `type` defaults to `application/octet-stream`. The filename is metadata. All fixture data is inline, so the runner never opens the supplied filename.
 
 Run `python3 packages/vela-web/test_checks.py -v` for the runner's positive and negative checks.
 
@@ -101,7 +129,7 @@ The [suite runner](../suite.py) compiles the app once. It starts a separate loop
 
 Coverage measures the fraction of declared method and path pairs matched by the [Vela router](../starter/router.vel). The denominator comes from the compiled `--routes` listing. For example, two different IDs count toward one `GET /notes/{id}` operation. A handler that returns 404 still counts. An unmatched path, a middleware rejection before dispatch, and the supervisor's `/up` endpoint contribute no hits. HEAD reaches the GET handler. Token requests and followed redirects contribute their own matches.
 
-In testing mode the router reports the final matched pattern in `X-Vela-Test-Route`. A custom router must call `router.inspectRoute(pattern)` on a successful match for its operation to count. Earlier scaffolds need the current router hook. The report includes per-file status and match counts, total and covered operations, percentage, and each declared method and path with its hit count. It omits concrete request paths, inputs and cookies. Supply a new output file. The report is written even when the floor fails. `--min-coverage` accepts a percentage from 0 to 100 and checks the unrounded fraction. Route coverage does not measure source lines or branches.
+In testing mode the router reports the final matched pattern in `X-Vela-Test-Route`. Custom handlers can call `router.routeMatched(method, pattern)` after a match. Pass the effective method after any form override. The older `router.inspectRoute(pattern)` uses the incoming HTTP method. Earlier scaffolds need the current router hook. The report includes per-file status and match counts, total and covered operations, percentage, and each declared method and path with its hit count. It omits concrete request paths, inputs and cookies. Supply a new output file. The report is written even when the floor fails. `--min-coverage` accepts a percentage from 0 to 100 and checks the unrounded fraction. Route coverage does not measure source lines or branches.
 
 ## Browser checks
 
@@ -124,20 +152,20 @@ Each file in `tests/browser/*.json` has its own server, database and browser. Ea
 
 ## Framework CI
 
-From the checkout root run `python3 -B packages/vela-web/ci.py -v`. This is the package test command. Use `--list` to inspect the suites without running them. Both Apple Silicon macOS and GNU/Linux ARM64 run portable CLI, native parser, process pool, concurrent HTTP, handler isolation and deployment plan checks. macOS also runs `framework_tests.py` with the application and adapter suites. Use `--portable-only` for the shared subset on a Mac. See [Linux prerequisites](../../../docs/linux.md) and [the transport build](../../vela-http/CONCURRENT.md#building-the-native-transport). The multiplexed HTTP/2 isolation test uses two streams on one loopback socket. It runs on both platforms with the Python standard library. The portable native tests require llhttp. The concurrent build needs the locked Cargo transport or a compatible configured Linux archive.
+From the checkout root run `python3 -B packages/vela-web/ci.py -v`. This is the package test command. Use `--list` to inspect the suites without running them. Both Apple Silicon macOS and GNU/Linux ARM64 run portable CLI, native parser, process pool, concurrent HTTP, handler isolation and deployment plan checks. Both also run `framework_tests.py` with the application and adapter suites when the full host is available. Linux checks for Clang and a modern `gnustep-config` on PATH. Use `--framework` to require the host or `--portable-only` to select the smaller subset. A strict integration run requires the full host unless the portable scope was selected explicitly. See [Linux prerequisites](../../../docs/linux.md) and [the transport build](../../vela-http/CONCURRENT.md#building-the-native-transport). The multiplexed HTTP/2 isolation test uses two streams on one loopback socket. It runs on both platforms with the Python standard library. The portable native tests require llhttp. The concurrent build needs the locked Cargo transport or a compatible configured Linux archive.
 
 The [CI entry point](../ci.py) groups skipped checks by prerequisite. Any failed test exits nonzero. Add `--require NAME` repeatedly to fail on selected skips, or `--require-integrations` to fail on any skip in the platform's selected suites.
 
 | Name | Runner setup |
 | --- | --- |
 | `deploy` | Native Linux ARM64, or the [Linux cross-build](../../../docs/linux.md) toolchain with `VELA_LINUX_SYSROOT` on a Mac |
-| `databases` | macOS [PostgreSQL and MariaDB fixtures](database.md#driver-checks). Requiring this sets `VELA_WEB_TEST_SERVERS=1`. |
-| `mysql` | macOS `VELA_TEST_MYSQL_HOME` for a private Oracle MySQL instance |
-| `redis` | macOS `VELA_TEST_REDIS_SERVER` for a TLS-enabled Redis executable |
-| `clients` | macOS [frontend fixtures](frontend.md#reproduce-the-browser-checks) with `VELA_TEST_CLIENTS` |
-| `browser` | macOS Node and Playwright on `NODE_PATH`. Requiring this sets `VELA_TEST_BROWSER=1`. |
-| `caddy` | macOS `VELA_TEST_CADDY` for a local TLS proxy |
-| `libsodium` | macOS Homebrew libsodium for encryption checks |
+| `databases` | [PostgreSQL and MariaDB fixtures](database.md#driver-checks). Requiring this sets `VELA_WEB_TEST_SERVERS=1`. |
+| `mysql` | `VELA_TEST_MYSQL_HOME` for a private Oracle MySQL instance |
+| `redis` | `VELA_TEST_REDIS_SERVER` for a TLS-enabled Redis executable |
+| `clients` | [Frontend fixtures](frontend.md#reproduce-the-browser-checks) with `VELA_TEST_CLIENTS` |
+| `browser` | Node and Playwright on `NODE_PATH`. Requiring this sets `VELA_TEST_BROWSER=1`. |
+| `caddy` | `VELA_TEST_CADDY` for a local TLS proxy |
+| `libsodium` | Homebrew libsodium or Debian `libsodium-dev` for encryption checks |
 
 For a Mac with a prepared GNU/Linux ARM64 sysroot and cached Cargo dependencies, use the following command. If the matching Rust target lives outside the default toolchain, point `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` at its Rust sysroot using `--sysroot=/path/to/rust`. This is separate from the C and system library sysroot.
 
@@ -164,7 +192,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 -B packages/vela-web/ci.py --require-integrations -v
+      - run: python3 -B packages/vela-web/ci.py --framework --require-integrations -v
         env:
           CARGO_NET_OFFLINE: "true"
 ```

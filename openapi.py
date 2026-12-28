@@ -4,6 +4,10 @@ import json
 import re
 import subprocess
 
+# The Vela matcher binds whole segments only. Leave malformed braces in the
+# shape so validation rejects them before a client can substitute their value.
+PARAMETER = re.compile(r"/\{([A-Za-z_][A-Za-z_0-9]*)\}(?=/|$)")
+
 
 def describe(app, program, *, portable=False):
     source = app / "config/openapi.json"
@@ -20,23 +24,38 @@ def describe(app, program, *, portable=False):
     result = subprocess.run([program, "--routes"], cwd=app, text=True, stdout=subprocess.PIPE, check=True)
     names, shapes = set(), {}
     system = [] if portable else ["GET\t/up"]
-    for line in [*system, *result.stdout.splitlines()]:
+    routes = [*system, *result.stdout.splitlines()]
+    listed = set(routes)
+    # The listener serves HEAD with the GET handler and suppresses its body.
+    # Publish it only when requested, preserving separate operation metadata.
+    for key in operations:
+        method, _, path = key.partition(" ")
+        if method == "HEAD" and f"GET\t{path}" in listed and f"HEAD\t{path}" not in listed:
+            routes.append(f"HEAD\t{path}")
+    for line in routes:
         method, _, path = line.partition("\t")
         if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD") or not path.startswith("/"):
             raise ValueError(f"Invalid route listing: {line}")
-        variables = re.findall(r"{([A-Za-z_][A-Za-z_0-9]*)}", path)
-        shape = re.sub(r"{[A-Za-z_][A-Za-z_0-9]*}", ":", path)
+        key = f"{method} {path}"
+        wildcard = re.search(r"/[{][*]([a-zA-Z_][a-zA-Z_0-9]*)[}]$", path)
+        if wildcard and not portable:
+            path = path[:wildcard.start()] + "/{" + wildcard[1] + "}"
+        variables = PARAMETER.findall(path)
+        shape = PARAMETER.sub("/:", path)
         if len(set(variables)) != len(variables) or re.search(r"[{}\s?#]", shape):
             raise ValueError(f"Invalid route path: {path}")
         if shapes.setdefault(shape, path) != path:
             raise ValueError(f"Ambiguous parameter names in {path}")
         group = doc["paths"].setdefault(path, {})
-        key = f"{method} {path}"
         if method.lower() in group:
             raise ValueError(f"Duplicate operation: {key}")
         operation = operations.pop(key, {})
         if not isinstance(operation, dict):
             raise ValueError(f"Invalid operation: {key}")
+        if "x-vela-wildcard" in operation:
+            raise ValueError(f"Reserved wildcard metadata for {key}")
+        if wildcard:
+            operation["x-vela-wildcard"] = wildcard[1]
         stem = re.sub(r"\W+", "_", path).strip("_") or "root"
         name = operation.setdefault("operationId", f"{method.lower()}_{stem}")
         if not isinstance(name, str) or not name or name in names:

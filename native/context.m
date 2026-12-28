@@ -1,3 +1,6 @@
+#ifdef __linux__
+#include "linux/slug.h"
+#endif
 #import "transport.h"
 #import "auth_store.h"
 #include <arpa/inet.h>
@@ -86,6 +89,7 @@ vx_result vx_ext_webPath(const char *pattern, const char *parameters) {
         [parts addObject:[value stringByAddingPercentEncodingWithAllowedCharacters:safe]];
     }
     NSString *path = [@"/" stringByAppendingString:[parts componentsJoinedByString:@"/"]];
+    if (path.length > VWTargetLimit) return vx_error("Route path exceeds the request target limit");
     return vx_ok(path.UTF8String, strlen(path.UTF8String));
 }
 
@@ -104,14 +108,14 @@ vx_result vx_ext_dateText(uint64_t timestamp, const char *zone, const char *patt
     return date.length ? vx_ok(date.UTF8String, strlen(date.UTF8String)) : vx_error("Invalid date format");
 }
 
-uint64_t vx_ext_lottery(uint64_t wins, uint64_t total) {
-    return total && total <= UINT32_MAX && wins <= total && arc4random_uniform((uint32_t)total) < wins;
-}
-
 const char *vx_ext_slug(const char *input) {
     NSMutableString *s = [@(input).lowercaseString mutableCopy];
+#ifdef __linux__
+    if (!VWTransliterate(s)) return VWText(@"");
+#else
     CFStringTransform((__bridge CFMutableStringRef)s, NULL, kCFStringTransformToLatin, false);
     CFStringTransform((__bridge CFMutableStringRef)s, NULL, kCFStringTransformStripCombiningMarks, false);
+#endif
     NSString *slug = [s.lowercaseString stringByReplacingOccurrencesOfString:@"[^a-z0-9]+" withString:@"-"
         options:NSRegularExpressionSearch range:NSMakeRange(0, s.lowercaseString.length)];
     return VWText([slug stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"-"]]);

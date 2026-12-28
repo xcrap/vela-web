@@ -56,7 +56,8 @@ static int connect_cache(Redis *client, const char *host, unsigned port, int tls
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) &&
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) &&
            !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
-           (!ca || !curl_easy_setopt(curl, CURLOPT_CAINFO, ca)) &&
+           (!ca || (!curl_easy_setopt(curl, CURLOPT_CAINFO, ca) &&
+                    !curl_easy_setopt(curl, CURLOPT_CAPATH, NULL))) &&
            !curl_easy_perform(curl) &&
            !curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &client->fd) && client->fd != CURL_SOCKET_BAD;
 }
@@ -175,20 +176,32 @@ vx_result VWRedisCall(size_t count, const char **args) {
 }
 
 vx_result vx_ext_redisCommand(const char *op, const char *key, const char *value, uint64_t ttl) {
-    if (strcmp(op, "GET") && strcmp(op, "DEL") && strcmp(op, "SET"))
+    int read = !strcmp(op, "GET") || !strcmp(op, "GETDEL");
+    int add = !strcmp(op, "ADD");
+    int set = add || !strcmp(op, "SET");
+    if (vx_len(op) != strlen(op) || (!read && !set && strcmp(op, "DEL")))
         return vx_error("invalid cache operation");
-    if (vx_len(key) > 1024 || vx_len(value) > CACHE_BYTES ||
-        (!strcmp(op, "SET") && (!ttl || ttl > 31536000))) return vx_error("invalid cache size or TTL");
+    if (vx_len(key) > 1024 || vx_len(value) > CACHE_BYTES || vx_len(key) != strlen(key) ||
+        vx_len(value) != strlen(value) || (set && (!ttl || ttl > 31536000)))
+        return vx_error("invalid cache size or TTL");
     char seconds[24];
     snprintf(seconds, sizeof seconds, "%llu", (unsigned long long)ttl);
-    const char *args[] = {op, key, value, "EX", seconds};
-    int set = !strcmp(op, "SET");
-    vx_result result = VWRedisCall(set ? 5 : 2, args);
-    if (*result.error || !strcmp(op, "GET")) return result;
+    const char *args[] = {set ? "SET" : op, key, value, "EX", seconds, "NX"};
+    vx_result result = VWRedisCall(add ? 6 : set ? 5 : 2, args);
+    if (read) return result;
+    // SET NX returns a nil bulk reply when an unexpired value exists.
+    if (add && !strcmp(result.error, "cache miss")) {
+        vx_release(result.value);
+        vx_release(result.error);
+        return vx_ok("false", 5);
+    }
+    if (*result.error) return result;
     int success = set ? !strcmp(result.value, "OK")
                       : (!strcmp(result.value, "1") || !strcmp(result.value, "0"));
     vx_release(result.value);
-    return success ? vx_ok("", 0) : vx_error("Redis update failed");
+    vx_release(result.error);
+    if (!success) return vx_error("Redis update failed");
+    return add ? vx_ok("true", 4) : vx_ok("", 0);
 }
 
 // Match service/redis.py. An invalid driver never silently redirects writes

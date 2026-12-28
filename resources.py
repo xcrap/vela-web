@@ -80,14 +80,15 @@ def guard_routes(app, name, extra):
         raise ValueError("Resource conflicts with an existing operation ID")
     for path, methods in paths.items():
         parts = path.split("/")[1:]
-        if len(parts) not in (2, 3):
-            continue
         if any(value != expected and not value.startswith("{")
                for value, expected in zip(parts, ("api", name))):
             continue
-        wanted = {"get", "post"} if len(parts) == 2 else {"get", "put", "patch", "delete"}
-        if wanted.intersection(methods):
-            raise ValueError(f"Resource conflicts with existing route {path}")
+        # A terminal wildcard consumes at least one segment. Its marker is
+        # per operation, even when another method has the same OpenAPI path.
+        for size, wanted in ((2, {"get", "post"}), (3, {"get", "put", "patch", "delete"})):
+            for method in wanted.intersection(methods):
+                if len(parts) == size or (len(parts) < size and "x-vela-wildcard" in methods[method]):
+                    raise ValueError(f"Resource conflicts with existing route {path}")
 
 
 def create(app, name, migration, sql):

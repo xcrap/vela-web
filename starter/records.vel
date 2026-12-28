@@ -2,6 +2,7 @@ import auth
 import json
 import orm
 import routes
+import router
 import validate
 import web
 
@@ -55,4 +56,40 @@ fn resource(group: routes.Group, path: string, handler: fn(routes.Action) -> web
     next = routes.patch(next, item, handler)
     next = routes.put(next, item, handler)
     return routes.delete(next, item, handler)
+}
+
+// A nested collection can use a parent parameter and a distinct child key.
+// The handler owns scoping and authorization for each bound record.
+fn only(group: routes.Group, path: string, key: string, actions: string,
+    handler: scoped fn(routes.Action) -> web.Response) -> routes.Group {
+    if group.status != 0 { return group }
+    item = path
+    if key != "" {
+        if !router.validKey(key) { fail("Invalid resource key") }
+        item = path + "/{" + key + "}"
+    }
+    start = 0
+    seen = ""
+    next = group
+    while start <= actions.len {
+        end = start
+        while end < actions.len && actions[end] != '|' { end = end + 1 }
+        word = slice(actions, start, end)
+        name = word.value
+        if contains(seen, "|" + name + "|") { fail("Duplicate resource action " + name) }
+        seen = seen + "|" + name + "|"
+        if name == "index" && key != "" { next = routes.get(next, path, handler) }
+        else if name == "store" { next = routes.post(next, path, handler) }
+        else if name == "show" { next = routes.get(next, item, handler) }
+        else if name == "update" { next = routes.on(next, "PUT|PATCH", item, handler) }
+        else if name == "destroy" { next = routes.delete(next, item, handler) }
+        else { fail("Unknown or unavailable resource action " + name) }
+        start = end + 1
+    }
+    return next
+}
+
+fn singleton(group: routes.Group, path: string, actions: string,
+    handler: scoped fn(routes.Action) -> web.Response) -> routes.Group {
+    return only(group, path, "", actions, handler)
 }

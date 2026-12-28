@@ -1,5 +1,4 @@
 #import "transport.h"
-#import <CommonCrypto/CommonDigest.h>
 #import <curl/curl.h>
 
 enum { maxObject = 2 * 1024 * 1024 };
@@ -32,13 +31,7 @@ BOOL VWCloudConfig(NSDictionary *env) {
         (!token.length || VWMatch(token, @"[!-~]{1,8192}"));
 }
 
-static NSString *contentHash(NSData *data) {
-    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(data.bytes, (CC_LONG)data.length, hash);
-    NSMutableString *header = [NSMutableString stringWithString:@"x-amz-content-sha256: "];
-    for (size_t i = 0; i < sizeof(hash); i++) [header appendFormat:@"%02x", hash[i]];
-    return header;
-}
+NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body);
 
 static size_t readTag(char *bytes, size_t unit, size_t count, void *target) {
     if (!unit || count > 16384 / unit) return 0;
@@ -52,25 +45,19 @@ static size_t readTag(char *bytes, size_t unit, size_t count, void *target) {
     return size;
 }
 
-// libcurl owns signing. Only the configured origin is eligible for credentials.
+// Only the configured origin is eligible for credentials.
 // No redirect or proxy may route the request to another service.
 long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
                      NSString *query, NSMutableDictionary *response) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{ ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; });
-    CURL *curl = ready ? curl_easy_init() : NULL;
-    if (!curl) return 0;
-    NSString *url = [NSString stringWithFormat:@"%@/%@/%@", env[@"VELA_S3_ENDPOINT"], env[@"VELA_S3_BUCKET"], key];
+    NSString *path = [NSString stringWithFormat:@"/%@/%@", env[@"VELA_S3_BUCKET"], key];
+    NSString *url = [env[@"VELA_S3_ENDPOINT"] stringByAppendingString:path];
     if (query) url = [url stringByAppendingFormat:@"?%@", query];
-    NSString *provider = [NSString stringWithFormat:@"aws:amz:%@:s3", env[@"VELA_S3_REGION"]];
-    NSMutableArray *headers = [NSMutableArray arrayWithObjects:contentHash(body), @"Expect:", nil];
-    if (body) {
-        BOOL completion = [method isEqual:@"POST"] && [query hasPrefix:@"uploadId="];
-        [headers addObject:completion ? @"Content-Type: application/xml" : @"Content-Type: application/octet-stream"];
-    }
-    NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
-    if (token.length) [headers addObject:[@"x-amz-security-token: " stringByAppendingString:token]];
+    NSArray *headers = VWCloudHeaders(env, method, path, query, body);
+    CURL *curl = ready && headers ? curl_easy_init() : NULL;
+    if (!curl) return 0;
     struct curl_slist *list = NULL;
     long status = 0;
     for (NSString *header in headers) {
@@ -87,9 +74,6 @@ long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData 
         !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
         !curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L) &&
         !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, query ? 30000L : 4000L) &&
-        !curl_easy_setopt(curl, CURLOPT_AWS_SIGV4, provider.UTF8String) &&
-        !curl_easy_setopt(curl, CURLOPT_USERNAME, [env[@"VELA_S3_ACCESS_KEY"] UTF8String]) &&
-        !curl_easy_setopt(curl, CURLOPT_PASSWORD, [env[@"VELA_S3_SECRET_KEY"] UTF8String]) &&
         !curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list) &&
         (!response || (!curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, readTag) &&
                        !curl_easy_setopt(curl, CURLOPT_HEADERDATA, (__bridge void *)response))) &&

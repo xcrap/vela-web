@@ -1,0 +1,33 @@
+import json
+import support
+
+extern fn lotterySequence(sequence: string) -> Result
+
+fn draw(wins: u64, total: u64) -> bool {
+    return support.chance(wins, total)
+}
+
+fn alwaysWin() -> Result { return lotterySequence("win") }
+fn alwaysLose() -> Result { return lotterySequence("lose") }
+fn reset() -> Result { return lotterySequence("") }
+
+// Parse the whole fixture before changing the current request's draws.
+fn fix(outcomes: string) -> Result {
+    if outcomes.len > 4096 { return failure("Oversized lottery fixture") }
+    parsed = json.parse(outcomes)
+    if !parsed.ok { return failure("Invalid lottery fixture") }
+    start = json.skip(outcomes, 0)
+    if outcomes[start] != '[' { return failure("Expected a lottery array") }
+    i = json.skip(outcomes, start + 1)
+    sequence = ""
+    while i < outcomes.len && outcomes[i] != ']' {
+        if sequence.len >= 256 { return failure("Too many lottery draws") }
+        if outcomes[i] == 't' { sequence = sequence + "1" }
+        else if outcomes[i] == 'f' { sequence = sequence + "0" }
+        else { return failure("Expected lottery booleans") }
+        i = json.skip(outcomes, json.next(outcomes, i))
+        if i < outcomes.len && outcomes[i] == ',' { i = json.skip(outcomes, i + 1) }
+    }
+    if sequence == "" { return failure("Empty lottery fixture") }
+    return lotterySequence(sequence)
+}

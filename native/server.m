@@ -1,4 +1,5 @@
 #import "trace.h"
+#import "cors.h"
 #import "inspect.h"
 #import "orm.h"
 #import "transport.h"
@@ -6,7 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-extern int VelaMain(void) __asm__("_main");
+#include "entry.h"
 extern void VAFlashBegin(void);
 extern const char *vx_arg(uint64_t index);
 
@@ -52,7 +53,7 @@ BOOL VWMatch(NSString *text, NSString *pattern) {
 
 void VWSetHeader(NSString *name, NSString *value) {
     NSString *key = name.lowercaseString;
-    if (!VWMatch(key, @"[a-z0-9-]+") || !VWMatch(value, @"[ -~]+") ||
+    if ([key hasPrefix:@"access-control-"] || !VWMatch(key, @"[a-z0-9-]+") || !VWMatch(value, @"[ -~]+") ||
         [@[@"connection", @"transfer-encoding", @"upgrade", @"content-length", @"content-type",
            @"x-request-id", @"cache-control", @"strict-transport-security", @"content-security-policy", @"x-content-type-options", @"location"] containsObject:key]) return;
     if ([key isEqual:@"set-cookie"]) {
@@ -82,7 +83,7 @@ void vx_ext_setHeader(const char *name, const char *value) { VWSetHeader(@(name)
 void vx_ext_webRespond(uint64_t status, const char *kind, const char *allow, const char *body) {
     VWRequest *r = VWCurrent();
     if (!r) {
-        printf("%llu\n%s\n%s\n%s\n", status, kind, allow, body);
+        printf("%llu\n%s\n%s\n%s\n", (unsigned long long)status, kind, allow, body);
         return;
     }
     if (*allow) VWSetHeader(@"Allow", @(allow));
@@ -126,8 +127,8 @@ static void respond(VWRequest *r, NSInteger error) {
             mime = @"text/css; charset=utf-8";
         } else if ([r.format isEqual:@"html"]) {
             mime = @"text/html; charset=utf-8";
-        } else if ([r.format isEqual:@"redirect"] && r.status == 303 &&
-                   VWMatch(r.payload, @"/(?!/)[A-Za-z0-9_./-]*")) {
+        } else if ([r.format isEqual:@"redirect"] &&
+                   (r.status == 301 || r.status == 302 || r.status == 303) && VWLocalLocation(r.payload)) {
             r.outgoing[@"location"] = r.payload;
             body = nil;
         } else if ([r.format isEqual:@"file"] && r.binary) {
@@ -151,6 +152,7 @@ static void respond(VWRequest *r, NSInteger error) {
 }
 
 NSData *VWResponseHead(VWRequest *r, NSString *mime, NSInteger length) {
+    VWCORSHeaders(r);
     NSMutableString *head = [NSMutableString stringWithFormat:
         @"HTTP/1.1 %ld %@\r\nConnection: close\r\nContent-Type: %@\r\n"
          "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -176,14 +178,16 @@ void VWClient(int fd, int port, NSString *database) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
     VWRequest *r = [VWRequest new];
     r.fd = fd;
-    r.state[@"id"] = NSUUID.UUID.UUIDString.lowercaseString;
+    r.state[@"id"] = VWUUID();
     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     r.database = database;
     active = (__bridge void *)r;
     @try {
         int error = VWReadRequest(r, port);
         if (!error) VWTraceBegin(r);
-        if (!error && [r.method isEqual:@"GET"] && [r.path isEqual:@"/up"]) {
+        if (!error && r.state[@"preflight"]) {
+            r.status = 204;
+        } else if (!error && [r.method isEqual:@"GET"] && [r.path isEqual:@"/up"]) {
             r.status = 200;
             r.format = @"json";
             r.payload = @"{\"status\":\"ok\"}";
@@ -204,7 +208,7 @@ void VWClient(int fd, int port, NSString *database) {
             uint64_t elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / NSEC_PER_MSEC;
             fprintf(stderr, "{\"event\":\"request\",\"id\":\"%s\",\"method\":\"%s\","
                 "\"trace_id\":\"%s\",\"status\":%ld,\"duration_ms\":%llu}\n", [r.state[@"id"] UTF8String],
-                r.method.UTF8String ?: "-", [r.state[@"trace"] UTF8String] ?: "-", (long)r.status, elapsed);
+                r.method.UTF8String ?: "-", [r.state[@"trace"] UTF8String] ?: "-", (long)r.status, (unsigned long long)elapsed);
         }
         active = NULL;
         close(fd);

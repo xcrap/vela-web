@@ -1,11 +1,9 @@
 #import "broker.h"
 #import "inspect.h"
 #include <arpa/inet.h>
-#include <crt_externs.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <poll.h>
-#include <spawn.h>
+#include "web_spawn.h"
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -143,12 +141,15 @@ static BOOL launch(Worker *w) {
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGALRM);
-    int error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF) ||
+    int error = posix_spawnattr_setflags(&attrs, VWSpawnFlags | POSIX_SPAWN_SETSIGDEF) ||
         posix_spawnattr_setsigdefault(&attrs, &defaults) ||
         posix_spawn_file_actions_adddup2(&files, pair[1], control);
     for (int i = 0; i < 3 && !error; i++)
         error = posix_spawn_file_actions_addopen(&files, i, "/dev/null", O_RDWR, 0);
-    if (!error) error = posix_spawn(&pid, executable, &files, &attrs, args, *_NSGetEnviron());
+#ifdef __linux__
+    if (!error) error = posix_spawn_file_actions_addclosefrom_np(&files, control + 1);
+#endif
+    if (!error) error = posix_spawn(&pid, executable, &files, &attrs, args, VWEnvironment);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&files);
     if (error) goto failure;
@@ -177,7 +178,7 @@ BOOL VWStartPool(void) {
     if (!size || !timeout || !lifetime) return NO;
     char path[PATH_MAX];
     uint32_t capacity = sizeof path;
-    if (_NSGetExecutablePath(path, &capacity) || !realpath(path, executable)) return NO;
+    if (VWExecutablePath(path, capacity) || !realpath(path, executable)) return NO;
     lock = [NSObject new];
     available = dispatch_semaphore_create(size);
     for (int i = 0; i < size; i++) {

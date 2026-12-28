@@ -1,6 +1,6 @@
 #import "broker.h"
 #import "channels.h"
-#include <CommonCrypto/CommonHMAC.h>
+#import "auth_crypto.h"
 
 static NSString *appKey(void) {
     const char *key = getenv("VELA_PUSHER_KEY"), *secret = getenv("VELA_PUSHER_SECRET");
@@ -71,7 +71,7 @@ static NSData *denied(void) {
     if ((self = [super init])) {
         uint64_t nonce[2];
         arc4random_buf(nonce, sizeof(nonce));
-        _identifier = [NSString stringWithFormat:@"%llu.%llu", nonce[0], nonce[1]];
+        _identifier = [NSString stringWithFormat:@"%llu.%llu", (unsigned long long)nonce[0], (unsigned long long)nonce[1]];
         _subscriptions = [NSMutableDictionary dictionary];
         _snapshots = [NSMutableDictionary dictionary];
     }

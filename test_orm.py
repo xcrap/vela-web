@@ -1,12 +1,13 @@
 """Model tests with a private SQLite file and optional Unix-socket-only database servers."""
 
 from contextlib import contextmanager
-import getpass
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -19,12 +20,16 @@ from transport import local_server
 from test_orm_schema import verify_tools
 from test_orm_relations import verify_relations
 from test_orm_graph import verify_graph
+from test_orm_callbacks import verify_callbacks
+from test_orm_factory import verify_factories
+from test_orm_query import verify_queries
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SERVERS = os.environ.get("VELA_WEB_TEST_SERVERS") == "1"
-PG = Path(os.environ.get("VELA_TEST_PGBIN", "/opt/homebrew/opt/libpq/bin"))
-MARIA = Path("/opt/homebrew/opt/mariadb")
+LINUX = sys.platform == "linux"
+MARIA = Path("/usr" if LINUX else "/opt/homebrew/opt/mariadb")
+MARIADBD = MARIA / ("sbin" if LINUX else "bin") / "mariadbd"
 TITLE = "Café '\"; DROP TABLE notes; -- 🐋 " * 18
 
 FIXTURE = r'''import orm
@@ -80,6 +85,7 @@ fn queries(db: string) -> Result {
     reject(orm.sum(q, "points) FROM articles --"))
     reject(orm.all(orm.whereIn(q, "id", "[1,null]")))
     reject(orm.all(orm.whereIn(q, "id", "[1],[]")))
+    reject(orm.insert(db, "articles", "{\"id\":4},{}"))
     reject(orm.insertMany(db, "articles", "[{\"id\":4},{\"title\":\"missing\"}]"))
     if orm.exists(times)? != "false" { return failure("Unexpected existing articles") }
     orm.begin(db)?
@@ -220,6 +226,19 @@ fn main() {
 '''
 
 
+def postgres_bin():
+    if os.getenv("VELA_TEST_PGBIN"):
+        return Path(os.environ["VELA_TEST_PGBIN"]).resolve()
+    if LINUX:
+        # Debian keeps server programs out of PATH and permits several versions.
+        versions = [p for p in Path("/usr/lib/postgresql").glob("*/bin")
+                    if p.parent.name.isdigit() and (p / "postgres").is_file()]
+        if versions:
+            return max(versions, key=lambda p: int(p.parent.name))
+        raise ValueError("Set VELA_TEST_PGBIN to a PostgreSQL server bin directory")
+    return Path("/opt/homebrew/opt/libpq/bin")
+
+
 class Models(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -228,7 +247,8 @@ class Models(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="orm-", dir=scratch)
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
-        cls.env = {"PATH": os.environ["PATH"], "TMPDIR": tmp.name, "HOME": tmp.name, "LC_ALL": "C"}
+        cls.env = {"PATH": os.environ["PATH"], "TMPDIR": tmp.name, "HOME": tmp.name,
+                   "LC_ALL": "C.UTF-8" if LINUX else "C"}
         for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(FIXTURE)
@@ -253,6 +273,9 @@ class Models(unittest.TestCase):
 
         verify_relations(self, env)
         verify_graph(self, env)
+        verify_callbacks(self, env)
+        verify_factories(self, env)
+        verify_queries(self, env)
         verify_tools(self, database)
         if server:
             self.verify_notebook(database)
@@ -360,11 +383,12 @@ class Models(unittest.TestCase):
     @unittest.skipUnless(SERVERS, "set VELA_WEB_TEST_SERVERS=1 for disposable servers")
     def test_postgres(self):
         data = self.base / "pgdata"
-        subprocess.run([PG / "initdb", "-D", data, "-U", "orm", "--no-locale", "--encoding=UTF8",
+        pg = postgres_bin()
+        subprocess.run([pg / "initdb", "-D", data, "-U", "orm", "--no-locale", "--encoding=UTF8",
                         "--auth-local=trust", "--auth-host=reject", "--no-sync"],
                        env=self.env, cwd=self.base, stdout=subprocess.DEVNULL, check=True, timeout=30)
-        with self.server([PG / "postgres", "-D", data, "-k", self.base, "-c", "listen_addresses=", "-F"],
-                         [PG / "pg_isready", "-h", self.base, "-U", "orm", "-d", "postgres"]):
+        with self.server([pg / "postgres", "-D", data, "-k", self.base, "-c", "listen_addresses=", "-F"],
+                         [pg / "pg_isready", "-h", self.base, "-U", "orm", "-d", "postgres"]):
             self.verify_database(f"postgresql://orm@/postgres?host={quote(str(self.base), safe='')}")
 
     @unittest.skipUnless(os.environ.get("VELA_TEST_MYSQL_HOME"), "point VELA_TEST_MYSQL_HOME at Oracle MySQL")
@@ -389,14 +413,14 @@ class Models(unittest.TestCase):
     def test_mariadb(self):
         data = self.base / "mydata"
         socket = self.base / "db.sock"
-        user = getpass.getuser()
+        user = pwd.getpwuid(os.geteuid()).pw_name
         options = ["--no-defaults", f"--basedir={MARIA}", f"--datadir={data}"]
         subprocess.run([MARIA / "bin/mariadb-install-db", *options, "--skip-test-db",
                         "--auth-root-authentication-method=socket", f"--auth-root-socket-user={user}"],
                        env=self.env, cwd=self.base, stdout=subprocess.DEVNULL, check=True, timeout=30)
         client = [MARIA / "bin/mariadb", "--no-defaults", "--protocol=socket", f"--socket={socket}",
                   f"--user={user}", "-e"]
-        with self.server([MARIA / "bin/mariadbd", *options, "--skip-networking", f"--socket={socket}",
+        with self.server([MARIADBD, *options, "--skip-networking", f"--socket={socket}", f"--tmpdir={self.base}",
                           f"--pid-file={self.base}/db.pid", "--innodb-buffer-pool-size=16M"],
                          [*client, "SELECT 1"]):
             subprocess.run([*client, "CREATE DATABASE ormtest CHARACTER SET utf8mb4"],

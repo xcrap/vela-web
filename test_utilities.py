@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 SCRATCH = HERE.parents[1] / ".build"
 PROGRAM = r"""
 import support
+import lottery
 import dates
 import strings
 import web
@@ -27,12 +28,32 @@ import web
 fn main() {
     r = web.request()
     if r.method == "GET" {
+        if r.path == "/draw" || r.path == "/pinned" {
+            if r.path == "/pinned" { lottery.alwaysWin()? }
+            if lottery.draw(0, 1) { web.send(web.data(200, "true")) }
+            else { web.send(web.data(200, "false")) }
+            return
+        }
         if r.path == "/frozen" { dates.freezeAt(0)? }
         web.send(web.data(200, text(support.unixTime())))
         return
     }
     op = arg(1)
     input = arg(2)
+    if op == "lottery" {
+        lottery.alwaysLose()?
+        if lottery.draw(1, 1) || support.chance(1, 1) { fail("expected losses") }
+        lottery.alwaysWin()?
+        if lottery.draw(2, 1) || lottery.draw(0, 0) { fail("accepted invalid odds") }
+        if !lottery.draw(0, 1) || !support.chance(0, 1) { fail("expected wins") }
+        lottery.fix("[ true, false, true ]")?
+        if !lottery.draw(0, 1) || support.chance(1, 1) || !lottery.draw(0, 1) { fail("wrong sequence") }
+        if lottery.draw(0, 1) || !lottery.draw(1, 1) { fail("sequence did not end") }
+        lottery.alwaysWin()?
+        lottery.reset()?
+        if lottery.draw(0, 1) { fail("override still active") }
+    }
+    if op == "fix" { lottery.fix(input)? }
     if op == "clock" {
         dates.freezeAt(900)?
         dates.pause(1250)?
@@ -116,7 +137,7 @@ class Utilities(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
         cls.program = cls.root / "compiled"
-        for name in ("dates", "strings", "support", "web", "validate"):
+        for name in ("dates", "strings", "support", "web", "validate", "lottery"):
             shutil.copyfile(HERE / f"starter/{name}.vel", cls.root / f"{name}.vel")
         (cls.root / "main.vel").write_text(PROGRAM)
         compile_app(cls.root, cls.program)
@@ -129,6 +150,12 @@ class Utilities(unittest.TestCase):
         if error:
             self.assertIn(error, result.stderr)
         return result.stdout.removesuffix("\n")
+
+    def test_deterministic_draws(self):
+        self.invoke("lottery")
+        self.invoke("lottery", mode="production", error="VELA_ENV=testing")
+        for value in ("[]", "true", "[1]", "[false, null]", "[{}]", "[true," + "false," * 255 + "true]"):
+            self.invoke("fix", value, error="lottery")
 
     def test_calendar(self):
         self.assertEqual(self.invoke("iso", "1970-01-01"), "1970-01-01T00:00:00Z")
@@ -167,6 +194,8 @@ class Utilities(unittest.TestCase):
                     return json.loads(response.read())
                 finally:
                     client.close()
+            self.assertTrue(clock("/pinned"))
+            self.assertFalse(clock("/draw"))
             self.assertEqual(clock("/frozen"), 0)
             for _ in range(5):
                 self.assertGreater(clock("/live"), 1000)

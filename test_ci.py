@@ -40,8 +40,26 @@ class Policy(unittest.TestCase):
         self.assertIn("REQUIRED  1", self.invoke("--require", "redis", code=1))
         self.assertIn("REQUIRED  1", self.invoke("--require-integrations", code=1))
 
+    def test_scaffold_selection(self):
+        import cli
+        with patch.object(cli.sys, "platform", "linux"), patch.object(cli.sys, "argv", ["cli.py", "new", "notes"]):
+            with patch.object(ci.linux_build, "flags", side_effect=ValueError("not installed")):
+                self.assertTrue(cli.portable_mode())
+            with patch.object(ci.linux_build, "flags", return_value=["-fobjc-runtime=gcc"]):
+                self.assertTrue(cli.portable_mode())
+            with patch.object(ci.linux_build, "flags", return_value=["-fobjc-runtime=gnustep-2.0"]):
+                self.assertFalse(cli.portable_mode())
+            with patch.object(cli.sys, "argv", ["cli.py", "--framework", "new", "notes"]):
+                self.assertFalse(cli.portable_mode())
+
     def test_platforms(self):
-        linux = self.invoke("--list", platform="linux", machine="aarch64")
+        with patch.object(ci.linux_build, "flags", return_value=["-fobjc-runtime=gnustep-2.0"]):
+            full = self.invoke("--list", "--framework", platform="linux", machine="aarch64")
+            self.assertIn("framework_tests.py", full)
+        with patch.object(ci.linux_build, "flags", return_value=["-fobjc-runtime=gcc"]):
+            linux = self.invoke("--list", platform="linux", machine="aarch64")
+            for flag in ("--framework", "--require-integrations"):
+                self.assertIn("LINUX.md", self.invoke(flag, platform="linux", machine="aarch64", code=2))
         self.assertIn("concurrent/test_isolation.py", linux)
         self.assertNotIn("framework_tests.py", linux)
         self.assertNotIn("framework_tests.py", self.invoke("--portable-only", "--require", "deploy"))
