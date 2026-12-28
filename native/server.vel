@@ -3,6 +3,7 @@
 import main
 import web
 
+extern fn setupWorkerPages()
 extern fn startServer(port: string)
 extern fn nextRequest() -> u64
 extern fn method() -> string
@@ -12,6 +13,7 @@ extern fn reply(status: u64, format: string, allow: string, body: string)
 
 fn main() {
     database = arg(2)
+    setupWorkerPages()
     startServer(arg(1))
     while nextRequest() == 1 {
         request = web.Request(method(), path(), body(), database)

@@ -65,7 +65,8 @@ def build(app, program, *, concurrent=False):
         raise ValueError('Native mode needs the Homebrew llhttp package')
     subprocess.run(['clang', '-O3', '-mcpu=native', '-I', ROOT / 'packages/vela/src',
                     '-I', lib / 'include', '-L', lib / 'lib', assembly,
-                    *sorted(NATIVE.glob('*.c')), '-lllhttp', '-o', program], check=True)
+                    *sorted(NATIVE.glob('*.c')), ROOT / 'packages/vela-sqlite/src/worker.c',
+                    '-lllhttp', '-lsqlite3', '-o', program], check=True)
 
 
 @contextmanager

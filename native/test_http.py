@@ -1,4 +1,5 @@
 """Loopback-only transport tests for the persistent native worker."""
+from contextlib import closing
 from http.client import HTTPResponse
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import socket
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,7 @@ class NativeHttp(unittest.TestCase):
 
     def setUp(self):
         db = self.work / (self._testMethodName + ".sqlite3")
+        self.database = db
         migrations.migrate(self.app, db)
         active = worker.running(self.app, self.program, db)
         self.server = active.__enter__()
@@ -138,6 +141,19 @@ class NativeHttp(unittest.TestCase):
         _, data = self.request(200, "GET", "/large")
         self.assertEqual(data, expected)
         self.request(200)
+
+    def test_worker_reopens_replaced_database(self):
+        self.request(200, path="/api/notes")
+        for size in (65536, 4096):
+            replacement = self.work / "next.sqlite3"
+            title = f"Updated on {size}-byte pages"
+            with closing(sqlite3.connect(replacement)) as db, db:
+                db.execute(f"PRAGMA page_size={size}")
+                db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT)")
+                db.execute("INSERT INTO notes VALUES(1, ?)", (title,))
+            replacement.replace(self.database)
+            _, body = self.request(200, path="/api/notes")
+            self.assertEqual(json.loads(body), [{"id": 1, "title": title}])
 
     def test_framing(self):
         for method in ("POST", "PUT", "PATCH"):

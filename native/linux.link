@@ -5,4 +5,6 @@ input body.c
 input json.c
 input request.c
 input response.c
+input ../../vela-sqlite/src/worker.c
 library llhttp
+library sqlite3

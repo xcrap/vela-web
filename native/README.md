@@ -39,6 +39,8 @@ Ctrl-C, SIGTERM and SIGHUP shut down the CLI and its children. The supervisor al
 
 [server.vel](server.vel) imports the application as `main` and calls `main.dispatch(request)`. Provide `fn dispatch(request: web.Request) -> web.Response` in the app’s `main.vel`. Keep `fn main()` for ordinary CLI mode and route listing. The worker bypasses that entry point.
 
+Before starting the listener, each worker offers SQLite [72 KiB of process-local page storage](../../vela-sqlite/src/worker.c). SQLite can reuse the allocation across connections. Each query still opens the database, reads the current data and closes the statement and connection. The 16 slots hold typical 4 KiB pages plus metadata. SQLite allocates larger or excess pages on its heap and keeps its default allocator if the configuration is unavailable.
+
 [server.c](server.c) holds one accepted connection and two owned Vela strings for its decoded path and body. The handler receives its own references. The worker drops the originals and closes the socket after replying. A disconnected peer cannot terminate the worker through SIGPIPE.
 
 The [reader](request.c) and [writer](response.c) attempt nonblocking I/O first and poll only when the socket would block. The writer submits headers and body in one `sendmsg` and resumes any partial write within the original deadline. HEAD responses submit only the headers.

@@ -20,6 +20,8 @@ SELECT id, title FROM notes ORDER BY id DESC LIMIT 20
 - [Vela](../example/main.vel) runs the full notebook router, controller, model and generic SQLite row encoder, built with [worker.build](../worker.py). Its [SQLite adapter](../../vela-sqlite/README.md) uses a private, synchronous `SQLITE_OPEN_NOMUTEX` connection per request and builds the returned Vela string directly. The shared transport validates each JSON response in all three implementations.
 - [Blood](blood/main.blood) and [Rust](notes.rs) are optimized callbacks dedicated to this endpoint. Each checks the method and path, drives SQLite and serializes the known two-column schema. A [C bridge](callback.c) holds the request references, copies each title to a 120-byte stack slot and converts the finished JSON once to the transport's owned string format. The Vela runtime [library entry](runtime.vel) supplies the shared transport helpers.
 
+The Vela worker offers SQLite [16 reusable memory slots](../../vela-sqlite/src/worker.c) at startup for a total of 72 KiB per process. Blood and Rust use SQLite's default page allocator. Each language still opens and closes one connection per request and prepares and executes the same SQL every time. The page storage keeps no live statements or query results between requests.
+
 The comparison measures this route on a common server. It includes the cost of Vela's general-purpose MVC and query APIs. It does not evaluate rival web frameworks, TLS or HTTP keep-alive.
 
 ## Concurrent comparison
