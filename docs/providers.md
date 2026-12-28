@@ -109,6 +109,22 @@ index=https://packages.example.org/web/index.json
 
 The [download client](../provider_remote.py) uses verified HTTPS. For a private CA, add `--ca-file PATH` to each network command. The URL must have a plain path with no credentials, query, fragment or percent escapes. Redirects and compressed responses are rejected. The client checks the index digest before selecting versions and each object digest before reading its files. The app changes only after every selected package passes validation. A provider can execute code when the application runs. Review your app diff before compiling or running migrations.
 
+### Private catalogs and offline installs
+
+For an authenticated catalog, set a read-only token in the CLI environment through your secret manager. Pass the environment variable name with `--token-env`. Use an HTTPS URL you trust. The client sends the bearer token to that host for the requested index and its sibling objects. It refuses redirects. The token stays out of command arguments, provider locks and cache filenames. Keep it out of the web server environment.
+
+```sh
+cache=.build/team-packages
+./vela web package:add APP "$index" --provider rates --sha256 "$INDEX_SHA256" \
+  --cache "$cache" --token-env TEAM_PACKAGES_TOKEN
+./vela web package:search "$index" --sha256 "$INDEX_SHA256" --cache "$cache" --offline
+./vela web package:restore APP "$index" --cache "$cache" --offline
+```
+
+`--cache DIR` stores verified index and package JSON in a [local directory](../provider_cache.py) outside the app. Each file is named by its SHA-256 digest and checked on every read. A cache holds **source code**. Use a private directory per trust boundary. Anyone with read access can use the cached bytes, including after a token expires. Clear the directory when withdrawing access.
+
+With `--offline`, commands make no network requests and require `--cache`. Omit `--token-env` and `--ca-file`. Search caches just the index. Add, discover and update also cache the bundles they fetch. To prepare another machine, copy the populated directory through a trusted channel. A missing object fails offline. A corrupt file fails even online. Inspect it, remove that cache entry and repeat the pinned online command. The [registry walkthrough](registry.md) exercises offline recovery.
+
 ## Update and restore HTTPS packages
 
 Keep the exact URL recorded in `providers.json` and supply the reviewed digest of the new index in `NEXT_SHA256`.

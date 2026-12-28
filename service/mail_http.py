@@ -1,28 +1,97 @@
-"""Resend and Postmark request shapes and reply checks. delivery.py owns transport and retries."""
+"""Outbox message checks, Resend and Postmark request shapes and reply checks. delivery.py owns transport and retries."""
 
+import base64
 import json
+import re
 
 ENDPOINTS = {"resend": "https://api.resend.com/emails", "postmark": "https://api.postmarkapp.com/email"}
 CREDENTIALS = {"resend": "VELA_RESEND_KEY", "postmark": "VELA_POSTMARK_TOKEN"}
 REPLY_LIMIT = 65536
+MAILBOX = r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+"
+MEDIA = r"[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*"
+# starter/mail.vel writes this channel. Ordinary 'mail' rows stay plain text, so
+# text inside an application body can never become recipients or attachments.
+VERSIONED = "mail.v1"
+FIELDS = {"v", "to", "cc", "bcc", "reply_to", "text", "html", "attachments"}
+RECIPIENTS, REPLIES, FILES, FILE_BYTES = 50, 5, 10, 524288
 
 
-def request(provider, row, sender, key, stream):
-    """Return headers and a JSON body for one plain-text message."""
+def message(row):
+    """Validate one outbox row as a message. Raise ValueError for anything that must never be sent."""
+    subject = row["subject"]
+    if not isinstance(subject, str) or not 0 < len(subject) <= 998 or re.search(r"[\x00-\x1f\x7f]", subject):
+        raise ValueError("subject")
+    if row["channel"] != VERSIONED:
+        if not isinstance(row["body"], str):
+            raise ValueError("body")
+        mail = {"to": [row["recipient"]], "cc": [], "bcc": [], "reply_to": [], "text": row["body"], "html": "",
+                "attachments": []}
+    else:
+        if not isinstance(row["body"], str) or len(row["body"].encode()) > 1048576 or len(subject.encode()) > 998:
+            raise ValueError("envelope size")
+        mail = json.loads(row["body"])
+        if not (isinstance(mail, dict) and mail.keys() == FIELDS and type(mail["v"]) is int and mail["v"] == 1
+                and all(isinstance(mail[key], str) for key in ("text", "html")) and (mail["text"] or mail["html"])):
+            raise ValueError("envelope")
+    lists = [mail[key] for key in ("to", "cc", "bcc", "reply_to")]
+    if not all(isinstance(items, list) and all(isinstance(address, str) and len(address) <= 254
+                                               and re.fullmatch(MAILBOX, address) for address in items)
+               for items in lists):
+        raise ValueError("address")
+    people = [address.lower() for address in mail["to"] + mail["cc"] + mail["bcc"]]
+    if not mail["to"] or len(people) > RECIPIENTS or len(set(people)) < len(people) or len(mail["reply_to"]) > REPLIES:
+        raise ValueError("recipients")
+    if mail["to"][0] != row["recipient"]:
+        raise ValueError("primary recipient")
+    if not isinstance(mail["attachments"], list) or len(mail["attachments"]) > FILES:
+        raise ValueError("attachments")
+    files = []
+    for item in mail["attachments"]:
+        if not (isinstance(item, dict) and item.keys() == {"filename", "type", "content"}
+                and all(isinstance(value, str) for value in item.values())):
+            raise ValueError("attachment")
+        name, kind = item["filename"], item["type"]
+        if (not 0 < len(name.encode()) <= 255 or re.search(r'[\x00-\x1f\x7f"\\/]', name) or len(kind) > 127
+                or not re.fullmatch(MEDIA, kind) or kind.split("/")[0].lower() in ("multipart", "message")):
+            raise ValueError("attachment")
+        data = base64.b64decode(item["content"], validate=True)
+        if not data:
+            raise ValueError("attachment")
+        files.append((name, kind, data))
+    if sum(len(data) for _, _, data in files) > FILE_BYTES:
+        raise ValueError("attachments")
+    return {**mail, "subject": subject, "attachments": files}
+
+
+def request(provider, row, mail, sender, key, stream):
+    """Return headers and a JSON body. Bcc travels only in the provider's own field, never as a header."""
     headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "vela-web"}
     tag = str(row["id"])
+    files = [(name, kind, base64.b64encode(data).decode()) for name, kind, data in mail["attachments"]]
     if provider == "resend":
         # Resend replays its first reply when a retry reuses the outbox envelope.
         headers["Authorization"] = "Bearer " + key
         headers["Idempotency-Key"] = row["envelope"]
-        message = {"from": sender, "to": [row["recipient"]], "subject": row["subject"], "text": row["body"],
+        text = "text"
+        message = {"from": sender, "to": mail["to"], "subject": mail["subject"],
                    "tags": [{"name": "vela_outbox", "value": tag}]}
+        optional = {"html": mail["html"], "cc": mail["cc"], "bcc": mail["bcc"], "reply_to": mail["reply_to"],
+                    "attachments": [{"filename": name, "content": data, "content_type": kind}
+                                    for name, kind, data in files]}
     else:
         # Postmark has no idempotency key. Ambiguous replies stay uncertain until reconciled.
         headers["X-Postmark-Server-Token"] = key
-        message = {"From": sender, "To": row["recipient"], "Subject": row["subject"], "TextBody": row["body"],
+        text = "TextBody"
+        message = {"From": sender, "To": ", ".join(mail["to"]), "Subject": mail["subject"],
                    "MessageStream": stream, "TrackOpens": False, "TrackLinks": "None",
                    "Metadata": {"vela_outbox": tag}}
+        optional = {"HtmlBody": mail["html"], "Cc": ", ".join(mail["cc"]), "Bcc": ", ".join(mail["bcc"]),
+                    "ReplyTo": ", ".join(mail["reply_to"]),
+                    "Attachments": [{"Name": name, "Content": data, "ContentType": kind} for name, kind, data in files]}
+    # A message without HTML always carries its text, so a plain row keeps its original request.
+    if mail["text"] or not mail["html"]:
+        message[text] = mail["text"]
+    message.update((name, value) for name, value in optional.items() if value)
     return headers, json.dumps(message).encode()
 
 

@@ -1,4 +1,4 @@
-#import "transport.h"
+#import "cloud.h"
 #import "auth_crypto.h"
 #include <time.h>
 
@@ -29,22 +29,27 @@ static NSData *mac(NSData *key, NSString *message) {
 // Sign the exact path and query sent on the wire. The path is restricted
 // to unreserved segments and cloud_parts builds sorted, encoded pairs.
 // libcurl's SigV4 query escaping differs across supported system versions.
-NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body) {
+static NSArray *sign(NSDictionary *env, NSString *endpoint, NSString *method, NSString *path,
+                     NSString *query, NSData *body, BOOL sqs) {
     time_t now = time(NULL);
     struct tm utc;
     char date[17];
     if (!gmtime_r(&now, &utc) || strftime(date, sizeof(date), "%Y%m%dT%H%M%SZ", &utc) != 16) return nil;
     NSString *timestamp = @(date), *day = [timestamp substringToIndex:8];
-    NSString *region = env[@"VELA_S3_REGION"];
-    NSString *host = [env[@"VELA_S3_ENDPOINT"] componentsSeparatedByString:@"://"].lastObject;
+    NSString *service = sqs ? @"sqs" : @"s3";
+    NSString *region = env[sqs ? @"VELA_SQS_REGION" : @"VELA_S3_REGION"];
+    NSString *host = [endpoint componentsSeparatedByString:@"://"].lastObject;
     NSString *payload = sha256(body);
     NSMutableDictionary *headers = [@{@"host":host, @"x-amz-date":timestamp,
                                       @"x-amz-content-sha256":payload} mutableCopy];
-    if (body) {
+    if (sqs) {
+        headers[@"content-type"] = @"application/x-amz-json-1.0";
+        headers[@"x-amz-target"] = @"AmazonSQS.SendMessage";
+    } else if (body) {
         BOOL completion = [method isEqual:@"POST"] && [query hasPrefix:@"uploadId="];
         headers[@"content-type"] = completion ? @"application/xml" : @"application/octet-stream";
     }
-    NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
+    NSString *token = env[sqs ? @"VELA_SQS_SESSION_TOKEN" : @"VELA_S3_SESSION_TOKEN"];
     if (token.length) headers[@"x-amz-security-token"] = token;
 
     NSArray *names = [headers.allKeys sortedArrayUsingSelector:@selector(compare:)];
@@ -56,15 +61,84 @@ NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSS
         [fields addObject:[NSString stringWithFormat:@"%@: %@", name, headers[name]]];
     }
     [canonical appendFormat:@"\n%@\n%@", signedNames, payload];
-    NSString *scope = [NSString stringWithFormat:@"%@/%@/s3/aws4_request", day, region];
+    NSString *scope = [NSString stringWithFormat:@"%@/%@/%@/aws4_request", day, region, service];
     NSString *message = [NSString stringWithFormat:@"AWS4-HMAC-SHA256\n%@\n%@\n%@",
                          timestamp, scope, sha256(VWUTF8(canonical))];
-    NSData *key = VWUTF8([@"AWS4" stringByAppendingString:env[@"VELA_S3_SECRET_KEY"]]);
-    for (NSString *part in @[day, region, @"s3", @"aws4_request"]) key = mac(key, part);
+    NSData *key = VWUTF8([@"AWS4" stringByAppendingString:env[sqs ? @"VELA_SQS_SECRET_KEY" : @"VELA_S3_SECRET_KEY"]]);
+    for (NSString *part in @[day, region, service, @"aws4_request"]) key = mac(key, part);
     NSString *signature = hex(mac(key, message).bytes);
     [fields addObject:[NSString stringWithFormat:
         @"Authorization: AWS4-HMAC-SHA256 Credential=%@/%@, SignedHeaders=%@, Signature=%@",
-        env[@"VELA_S3_ACCESS_KEY"], scope, signedNames, signature]];
+        env[sqs ? @"VELA_SQS_ACCESS_KEY" : @"VELA_S3_ACCESS_KEY"], scope, signedNames, signature]];
     [fields addObject:@"Expect:"];
     return fields;
+}
+
+NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body) {
+    return sign(env, env[@"VELA_S3_ENDPOINT"], method, path, query, body, NO);
+}
+
+NSArray *VWSQSHeaders(NSDictionary *env, NSString *origin, NSData *body) {
+    return sign(env, origin, @"POST", @"/", @"", body, YES);
+}
+
+// S3 presigned URLs use a different credential scope from SQS. Sign every
+// query parameter except the final signature and use an unsigned payload.
+static NSString *escaped(NSString *value) {
+    NSCharacterSet *safe = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"];
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:safe];
+}
+
+static NSString *temporary(NSDictionary *env, NSString *method, NSString *key, uint64_t seconds,
+                           NSString *filename, NSString *media) {
+    time_t now = time(NULL);
+    struct tm utc;
+    char date[17];
+    if (!gmtime_r(&now, &utc) || strftime(date, sizeof(date), "%Y%m%dT%H%M%SZ", &utc) != 16) return nil;
+    NSString *timestamp = @(date), *day = [timestamp substringToIndex:8];
+    NSString *region = env[@"VELA_S3_REGION"], *origin = env[@"VELA_S3_ENDPOINT"];
+    NSString *host = [origin componentsSeparatedByString:@"://"].lastObject;
+    NSString *path = [NSString stringWithFormat:@"/%@/%@", env[@"VELA_S3_BUCKET"], key];
+    NSString *scope = [NSString stringWithFormat:@"%@/%@/s3/aws4_request", day, region];
+    NSString *credential = [NSString stringWithFormat:@"%@/%@", env[@"VELA_S3_ACCESS_KEY"], scope];
+    NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
+    BOOL typed = [method isEqual:@"PUT"] && media.length;
+    NSString *names = typed ? @"content-type;host" : @"host";
+    NSString *type = typed ? [NSString stringWithFormat:@"content-type:%@\n", media] : @"";
+    NSMutableString *query = [NSMutableString stringWithFormat:
+        @"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=%@&X-Amz-Date=%@&X-Amz-Expires=%llu",
+        escaped(credential), timestamp, (unsigned long long)seconds];
+    if (token.length) [query appendFormat:@"&X-Amz-Security-Token=%@", escaped(token)];
+    [query appendFormat:@"&X-Amz-SignedHeaders=%@", escaped(names)];
+    if (filename.length) {
+        NSString *disposition = [NSString stringWithFormat:@"attachment; filename=\"%@\"", filename];
+        [query appendFormat:@"&response-content-disposition=%@&response-content-type=%@",
+               escaped(disposition), escaped(media)];
+    }
+    NSString *canonical = [NSString stringWithFormat:@"%@\n%@\n%@\n%@host:%@\n\n%@\nUNSIGNED-PAYLOAD",
+                           method, path, query, type, host, names];
+    NSString *message = [NSString stringWithFormat:@"AWS4-HMAC-SHA256\n%@\n%@\n%@",
+                         timestamp, scope, sha256(VWUTF8(canonical))];
+    NSData *signer = VWUTF8([@"AWS4" stringByAppendingString:env[@"VELA_S3_SECRET_KEY"]]);
+    for (NSString *part in @[day, region, @"s3", @"aws4_request"]) signer = mac(signer, part);
+    return [NSString stringWithFormat:@"%@%@?%@&X-Amz-Signature=%@", origin, path, query, hex(mac(signer, message).bytes)];
+}
+
+vx_result vx_ext_cloudTemporary(const char *method, const char *key, uint64_t seconds,
+                                const char *filename, const char *media) {
+    @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        if (vx_len(method) != strlen(method) || vx_len(key) != strlen(key) ||
+            vx_len(filename) != strlen(filename) || vx_len(media) != strlen(media) ||
+            (strcmp(method, "GET") && strcmp(method, "PUT")) || !VWCloudKey(@(key)) ||
+            !seconds || seconds > 604800) return vx_error("Invalid object, method or expiration");
+        if (*filename && (strcmp(method, "GET") || !*media ||
+            !VWMatch(@(filename), @"[A-Za-z0-9_-][A-Za-z0-9_. -]{0,199}"))) return vx_error("Invalid filename");
+        if (*media && !VWMatch(@(media), @"[A-Za-z0-9!#$&^_.+-]{1,127}/[A-Za-z0-9!#$&^_.+-]{1,127}"))
+            return vx_error("Invalid media type");
+        NSString *url = temporary(env, @(method), @(key), seconds, @(filename), @(media));
+        return url ? vx_ok(url.UTF8String, url.length) : vx_error("Could not sign temporary URL");
+    }
 }

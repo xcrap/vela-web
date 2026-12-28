@@ -1,0 +1,74 @@
+import net
+
+// Each isolated response handler owns a single-threaded reactor. A step
+// invokes one completion, then immediately takes ownership of that reply.
+extern fn webBeginAwait() -> Result
+extern fn webKeepReply(key: u64, value: string, error: string)
+extern fn webTakeReply(key: u64) -> Result
+
+struct Pair {
+    left: string
+    right: string
+}
+
+fn completed(mut q: Reactor, key: u64, reply: Result) {
+    webKeepReply(key, reply.value, reply.error)
+}
+
+fn deadline(milliseconds: u64) -> Result<u64> {
+    if milliseconds == 0 || milliseconds > 30000 { return failure("Invalid await deadline") }
+    webBeginAwait()?
+    return success(net.now() + milliseconds)
+}
+
+fn await(run: fn(string) -> Result, input: string, milliseconds: u64) -> Result {
+    end = deadline(milliseconds)?
+    q = net.reactor()
+    net.submit(mut q, 0, input, end, run, completed)?
+    return webTakeReply(net.step(mut q, end)?)
+}
+
+// A failed result, crash or expired deadline drops the reactor and reaps
+// outstanding workers. A successful pair always follows argument order.
+fn both(left: fn(string) -> Result, a: string, right: fn(string) -> Result, b: string, milliseconds: u64) -> Result<Pair> {
+    end = deadline(milliseconds)?
+    q = net.reactor()
+    net.submit(mut q, 0, a, end, left, completed)?
+    net.submit(mut q, 1, b, end, right, completed)?
+    first = net.step(mut q, end)?
+    one = webTakeReply(first)?
+    two = webTakeReply(net.step(mut q, end)?)?
+    if first == 0 { return success(Pair(one, two)) }
+    return success(Pair(two, one))
+}
+
+// Return the first success. If both jobs fail, return the last error.
+fn race(left: fn(string) -> Result, a: string, right: fn(string) -> Result, b: string, milliseconds: u64) -> Result {
+    end = deadline(milliseconds)?
+    q = net.reactor()
+    net.submit(mut q, 0, a, end, left, completed)?
+    net.submit(mut q, 1, b, end, right, completed)?
+    first = webTakeReply(net.step(mut q, end)?)
+    if first.ok { return first }
+    return webTakeReply(net.step(mut q, end)?)
+}
+
+// Bound work before the first fork. Append results only after every job
+// succeeds, without exposing partial output to the calling controller.
+fn map(run: fn(string) -> Result, inputs: stringVector, mut output: stringVector, parallel: u64, milliseconds: u64) -> Result<u64> {
+    if parallel == 0 || parallel > 16 || inputs.len > 64 { return failure("Invalid task batch") }
+    end = deadline(milliseconds)?
+    q = net.reactor()
+    net.limit(mut q, parallel)?
+    replies = stringVector()
+    for i in 0..inputs.len {
+        net.submit(mut q, i, inputs[i], end, run, completed)?
+        push(mut replies, "")
+    }
+    while net.pending(q) > 0 {
+        key = net.step(mut q, end)?
+        replies[key] = webTakeReply(key)?
+    }
+    for reply in replies { push(mut output, reply) }
+    return success(replies.len)
+}

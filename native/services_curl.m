@@ -2,7 +2,7 @@
 #import "services_curl.h"
 #import <curl/curl.h>
 
-enum { maxBody = 4 * 1024 * 1024, maxHeaders = 64 * 1024 };
+enum { maxHeaders = 64 * 1024 };
 
 // The worker running curl owns this transfer. Only the event reader crosses
 // threads. Never borrow a Vela string or the initiating request's state.
@@ -14,11 +14,11 @@ enum { maxBody = 4 * 1024 * 1024, maxHeaders = 64 * 1024 };
 @property(nonatomic) const char *problem;
 @property(nonatomic) long status;
 @property(nonatomic) BOOL validStream;
+@property(nonatomic) int mode;
 @end
 @implementation VWCurlTransfer
 @end
 
-static const char *oversize = "HTTP response exceeds 4 MiB";
 static const char *badStream = "expected a successful event stream";
 
 static size_t readField(char *bytes, size_t unit, size_t count, void *target) {
@@ -65,8 +65,8 @@ static size_t readField(char *bytes, size_t unit, size_t count, void *target) {
 
 static size_t readBody(char *bytes, size_t unit, size_t count, void *target) {
     VWCurlTransfer *client = (__bridge VWCurlTransfer *)target;
-    if (!unit || count > (maxBody - client.received) / unit) {
-        client.problem = oversize;
+    if (!unit || count > (VWBodyLimit(client.mode) - client.received) / unit) {
+        client.problem = VWOversize(client.mode);
         return 0;
     }
     size_t n = unit * count;
@@ -132,7 +132,7 @@ static const char *transfer(VWCurlTransfer *client, NSURLRequest *request, NSStr
     SET(TIMEOUT_MS, (long)(timeout * 1000));
     SET(HTTPHEADER, list);
     SET(ACCEPT_ENCODING, "");
-    SET(MAXFILESIZE_LARGE, (curl_off_t)maxBody);
+    SET(MAXFILESIZE_LARGE, (curl_off_t)VWBodyLimit(client.mode));
     SET(HEADERFUNCTION, readField);
     SET(HEADERDATA, (__bridge void *)client);
     SET(WRITEFUNCTION, readBody);
@@ -154,7 +154,7 @@ done:
     curl_easy_cleanup(curl);
     curl_slist_free_all(list);
     if (client.problem) return client.problem;
-    if (outcome == CURLE_FILESIZE_EXCEEDED) return oversize;
+    if (outcome == CURLE_FILESIZE_EXCEEDED) return VWOversize(client.mode);
     if (outcome == CURLE_OPERATION_TIMEDOUT) return "HTTP timeout";
     if (outcome == CURLE_SSL_CACERT_BADFILE) return "invalid HTTP CA file";
     if (outcome != CURLE_OK || !client.status) return "HTTP request failed";
@@ -162,7 +162,7 @@ done:
     return NULL;
 }
 
-vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL stream) {
+vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, int mode) {
     if (ca.length) {
         NSString *pem = [NSString stringWithContentsOfFile:ca encoding:NSASCIIStringEncoding error:NULL];
         if ([pem componentsSeparatedByString:@"-----BEGIN CERTIFICATE-----"].count != 2 ||
@@ -170,7 +170,8 @@ vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL
             return vx_error("invalid HTTP CA file");
     }
     VWCurlTransfer *client = [VWCurlTransfer new];
-    if (stream) {
+    client.mode = mode;
+    if (mode & VWModeStream) {
         client.reader = [VWEventReader new];
         client.reader.deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
         vx_result handle = [client.reader open];
@@ -186,7 +187,9 @@ vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL
     }
     const char *problem = transfer(client, request, ca, timeout);
     if (problem) return vx_error(problem);
-    NSString *body = [[NSString alloc] initWithData:client.data encoding:NSUTF8StringEncoding];
+    // Binary bodies, such as synthesized audio, cross into Vela as base64.
+    NSString *body = mode & VWModeBinary ? [client.data base64EncodedStringWithOptions:0]
+        : [[NSString alloc] initWithData:client.data encoding:NSUTF8StringEncoding];
     if (!body) return vx_error("HTTP response is not UTF-8");
     NSDictionary *result = @{@"body":body, @"headers":client.headers, @"status":@(client.status)};
     NSData *json = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];

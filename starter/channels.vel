@@ -4,17 +4,24 @@ import web
 
 extern fn channelsEnabled(key: string) -> u64
 extern fn channelsSign(socket: string, name: string, member: string) -> Result
+extern fn channelsSignFor(key: string, socket: string, name: string, member: string) -> Result
+extern fn channelsTopic(key: string, name: string, event: string, exceptSocket: string) -> Result
 
 fn connect(key: string) -> web.Response {
     if key == "" || channelsEnabled(key) == 0 { return web.error(404, "Not found") }
     if web.query("protocol") != "7" { return web.error(400, "Expected protocol 7") }
-    return web.Response(101, "channels", "", "connected")
+    return web.Response(101, "channels", "", key)
 }
 
 // The application explicitly chooses which users may subscribe to each room.
 // A presence member ID always comes from the authenticated account.
 fn authorize(request: web.Request) -> web.Response {
-    if channelsEnabled("") == 0 { return web.error(404, "Not found") }
+    return authorizeFor(request, "")
+}
+
+// Pass an application key selected by server-side policy.
+fn authorizeFor(request: web.Request, key: string) -> web.Response {
+    if channelsEnabled(key) == 0 { return web.error(404, "Not found") }
     if !auth.authenticated(request) { return web.error(403, "Sign in required") }
     room = json.getString(request.body, "channel_name")
     socket = json.getString(request.body, "socket_id")
@@ -26,14 +33,44 @@ fn authorize(request: web.Request) -> web.Response {
     if !user.ok { return web.error(403, "Sign in required") }
     id = json.get(user.value, "id")
     if !id.ok { return web.error(403, "Unknown member") }
-    reply = channelsSign(socket.value, room.value, id.value)
+    reply = channelsSignFor(key, socket.value, room.value, id.value)
     if !reply.ok { return web.error(422, "Invalid subscription") }
     return web.data(200, reply.value)
 }
 
 fn send(room: string, event: string, data: string) -> Result {
-    if channelsEnabled("") == 0 { return failure("Channels unavailable") }
+    return sendTo("", room, event, data, "")
+}
+
+fn toOthers(room: string, event: string, data: string) -> Result {
+    return sendTo("", room, event, data, web.header("X-Socket-ID"))
+}
+
+fn sendTo(key: string, room: string, event: string, data: string, exceptSocket: string) -> Result {
+    if data.len > 10240 { return failure("Channels data exceeds 10 KiB") }
+    topic = channelsTopic(key, room, event, exceptSocket)?
     json.parse(data)?
-    return web.publish("pusher:" + room, "{\"event\":" + json.quote(event) +
+    return web.publish(topic, "{\"event\":" + json.quote(event) +
         ",\"channel\":" + json.quote(room) + ",\"data\":" + json.quote(data) + "}")
+}
+
+extern fn channelsUser(key: string, socket: string, member: string) -> Result
+
+// User sign-in and private channel authorization are separate grants.
+fn identify(request: web.Request, key: string) -> web.Response {
+    if channelsEnabled(key) == 0 { return web.error(404, "Not found") }
+    if !auth.authenticated(request) { return web.error(403, "Sign in required") }
+    socket = json.getString(request.body, "socket_id")
+    if !socket.ok { return web.error(422, "Invalid socket") }
+    user = auth.user()
+    if !user.ok { return web.error(403, "Sign in required") }
+    id = json.get(user.value, "id")
+    if !id.ok { return web.error(403, "Unknown member") }
+    reply = channelsUser(key, socket.value, id.value)
+    if !reply.ok { return web.error(422, "Invalid socket") }
+    return web.data(200, reply.value)
+}
+
+fn sendUser(key: string, member: string, event: string, data: string) -> Result {
+    return sendTo(key, "#server-to-user-" + member, event, data, "")
 }

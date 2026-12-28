@@ -123,7 +123,7 @@ fn failover(chain: string, input: string) -> Result {
 
 // Validate the entire ordered list and its controls before sending input to
 // any provider. Return the responder alongside the answer for auditing.
-fn failoverUsing(chain: string, input: string, options: string) -> Result {
+fn targets(chain: string, options: string) -> Result {
     if chain.len > 4096 { return failure("AI provider list too large") }
     schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\"}," +
         "\"model\":{\"type\":\"string\"}},\"required\":[\"provider\",\"model\"],\"additionalProperties\":false}}"
@@ -141,11 +141,19 @@ fn failoverUsing(chain: string, input: string, options: string) -> Result {
             push(mut targets, row.value)
         }
     }
-    for i in 0..targets.len {
-        provider = json.getString(targets[i], "provider")?
-        model = json.getString(targets[i], "model")?
+    if targets.len == 0 { return failure("expected one to four AI providers") }
+    return success(chain)
+}
+
+fn failoverUsing(chain: string, input: string, options: string) -> Result {
+    plan = targets(chain, options)?
+    for i in 0..4 {
+        row = json.at(plan, i)?
+        provider = json.getString(row, "provider")?
+        model = json.getString(row, "model")?
         reply = aiProviders.request(provider, model, input, false, options)?
-        if i + 1 == targets.len || !aiProviders.temporary(provider, httpClient.status(reply)) {
+        more = json.at(plan, i + 1)
+        if !more.ok || !aiProviders.temporary(provider, httpClient.status(reply)) {
             answer = aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)?
             return success("{\"provider\":" + json.quote(provider) + ",\"model\":" + json.quote(model) +
                 ",\"text\":" + json.quote(answer) + "}")

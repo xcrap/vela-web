@@ -54,9 +54,31 @@ The [Inertia module](../starter/inertia.vel) exposes these [protocol](https://la
 
 ## Translation catalogs
 
-[`i18n.translate(locale, key)`](../starter/i18n.vel) looks up an exact top-level key. It drops one locale segment at a time, then tries English. For `zh-Hant-HK` it checks `lang/zh-Hant-HK.json`, `lang/zh-Hant.json`, `lang/zh.json` and `lang/en.json`. Locale names accept up to 64 ASCII letters, digits, hyphens and underscores. Each segment must be nonempty. Use case-sensitive filenames and keep the same separators as the request. To choose another fallback language call `i18n.translateWithFallback(locale, "board.title", "pt-PT")?`.
+[`i18n.translate(locale, key)`](../starter/i18n.vel) looks up an exact top-level key. It drops one locale segment at a time, then tries English. For `pt-BR` it checks `lang/pt-BR.json`, `lang/pt.json` and `lang/en.json`. For `zh-Hant-HK` it checks `zh-Hant-HK`, `zh-Hant`, `zh` and `en`. Locale names accept up to 64 ASCII letters, digits, hyphens and underscores. Each segment must be nonempty. Use case-sensitive filenames and keep the same separators as the request. To choose another default language call `i18n.translateWithFallback(locale, "board.title", "pt-PT")?`. The default also tries its own parents. An empty string is a valid translation.
 
-Escape plain translations in their output context. For trusted HTML catalog entries, `i18n.message(locale, "greeting", data)?` escapes interpolated fields. A catalog can also supply separate messages for each count.
+If a catalog is missing or unreadable, the search continues. A readable catalog must contain one JSON object and fit in 1 MiB. Otherwise the error names the file.
+
+### Choosing a locale
+
+Map client input to a catalog name before translating. `i18n.select(locale, supported, fallback)?` takes a JSON array of supported names and walks the same parents. With `["en","pt"]`, a request for `pt-BR` selects `pt` and `fr-CA` selects the fallback. Matching ignores ASCII case and treats `-` and `_` alike. The result uses the spelling in the list. An invalid request name also selects the fallback. A parent never matches a more specific entry, so `pt` does not select `pt-BR`.
+
+```vel
+locale = i18n.negotiate(web.header("Accept-Language"), "[\"en\",\"pt\",\"pt-BR\"]", "en")?
+```
+
+`negotiate` performs the same lookup for each language range. The range with the highest weight and a supported match wins. Ties keep header order. Ranges with `q=0`, a malformed weight or `*` are skipped. Only the first 32 ranges are read, and a header longer than 4 KiB selects the fallback. The supported list must hold valid locale strings and stay within 4 KiB.
+
+### Named substitutions
+
+`i18n.format(locale, key, data)?` replaces `{{name}}` or `{{user.name}}` with a string, number or boolean from a JSON object and returns plain text. Use it for JSON props, headers, mail subjects and other outputs that apply their own escaping. `i18n.formatHtml(locale, key, data)?` escapes each value once for HTML text or quoted attributes. Catalog text is trusted and copied unchanged in both modes, so keep markup out of entries meant for plain text. Values are never parsed again. A name containing `{{title}}` stays literal. `i18n.formatWithFallback(locale, key, data, "pt", html)?` also chooses the default language. `i18n.substitute(source, data, html)?` formats a string that is already loaded.
+
+Write `\{` or `\}` for a literal brace and `\\` for a backslash. Other backslashes stay as written. JSON doubles each backslash, so `"Type \\{{name}} to insert {{name}}"` renders `Type {{name}} to insert Ana`. A missing field, `null`, an object, an array, a name with spaces or an unclosed field returns an error. Named substitution accepts fields only. It rejects sections, partials, loop fields and `{{{raw}}}` output.
+
+`i18n.message(locale, "greeting", data)?`, `plural`, `pluralMessage` and `pluralWithFallback` keep the full [template language](#html-templates) for trusted HTML catalog entries and escape interpolated fields. Escape a plain `translate` result in its output context.
+
+### Plurals
+
+A catalog can supply separate messages for each count.
 
 ```json
 {
@@ -66,11 +88,51 @@ Escape plain translations in their output context. For trusted HTML catalog entr
 }
 ```
 
-Use `i18n.pluralMessage(locale, "mail", count, data)?` with a JSON object containing `user.name`. The renderer supplies `count` and rejects a conflicting field. Choose a fallback language with `i18n.pluralWithFallback(locale, "mail", count, data, "pt")?`. For a message that needs only the number, use `i18n.plural("pt", "notes", 2)?`.
+Use `i18n.pluralMessage(locale, "mail", count, data)?` with a JSON object containing `user.name`. The renderer supplies `count` and rejects a conflicting field. Choose a fallback language with `i18n.pluralWithFallback(locale, "mail", count, data, "pt")?`. For a message that needs only the number, use `i18n.plural("pt", "notes", 2)?`. `i18n.pluralText(locale, "mail", count, data)?` returns plain text using named substitution.
 
-Each catalog tries an exact count, the locale's category, then `other` before moving to its parent. Regional requests keep their count rule when reading a parent. The fallback language uses its own rule. The starter includes English and European Portuguese examples. Integer rules also cover selected categories in `pt_BR`, `pt-BR`, `fr`, `pl`, `ru`, `uk`, `ar`, `cs`, `sk`, `ja`, `ko` and `zh`. Arabic supports `zero`, `one`, `two`, `few`, `many` and `other`. Fractional counts require separate rules.
+Each catalog tries an exact count, the locale's category, then `other` before moving to its parent. Regional requests keep their count rule when reading a parent. The fallback language uses its own rule. A missing category falls back to `other`, so a catalog only needs the forms that differ. The starter includes English and European Portuguese examples.
 
-Run `python3 -B -m unittest test_template test_views` in `packages/vela-web` to check the compiled renderer and catalogs.
+### Ranges
+
+```json
+{
+  "notes.range.one": "{{from}}–{{to}} note",
+  "notes.range.other": "{{from}}–{{to}} notes"
+}
+```
+
+`i18n.pluralRange(locale, "notes", 2, 5)?` renders `2–5 notes`. Use `pluralRangeMessage(locale, key, low, high, data)?` for HTML, `pluralRangeText` for plain text and `pluralRangeWithFallback(locale, key, low, high, data, "pt", html)?` to choose the default language. Range entries use named substitution. Each catalog tries `key.range.<category>`, then `key.range.other`, before its parent. The renderer supplies `from` and `to` and rejects conflicting fields. Equal bounds are allowed. A range whose start exceeds its end returns an error.
+
+`i18n.rangeCategory(locale, low, high)` follows the [CLDR range rules](https://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html). Matching categories keep their form. For different categories, a range uses the upper bound’s category with the following exceptions.
+
+* In `bg`, `ca`, `en`, `es`, `et`, `eu`, `fi`, `nb`, `no`, `sv` and `ur`, a range ending in `one` uses `other`, as in `0–1 notes`.
+* In Arabic, a range ending in `one` or `two` uses `zero` after a zero start and `other` otherwise.
+* In Hebrew, a range ending in `one` or `two` uses `other`.
+
+### Plural rules
+
+`i18n.category(locale, count)` follows the CLDR rules for whole numbers. Use lowercase language codes. Fractional counts require separate rules.
+
+| Languages | Categories |
+| --- | --- |
+| `id`, `ja`, `km`, `ko`, `lo`, `ms`, `my`, `th`, `vi`, `yue`, `zh` | `other` |
+| `am`, `bn`, `fa`, `fr`, `gu`, `hi`, `hy`, `kn`, `zu`, `pt-BR`, `pt_BR` | `one` for 0 and 1 |
+| `ca`, `es`, `fr`, `it`, `pt` | `many` for nonzero multiples of 1,000,000 |
+| `be`, `ru`, `uk`, `pl` | `one`, `few`, `many`. 21 is `one` except in Polish |
+| `bs`, `hr`, `sh`, `sr` | `one`, `few`, `other` |
+| `cs`, `sk` | `one`, `few` for 2–4, `other` |
+| `is`, `mk` | `one` for 1, 21 and 31 but not 11, `other` |
+| `lt` | `one`, `few`, `other` |
+| `lv` | `zero`, `one`, `other` |
+| `ro` | `one`, `few` for 0 and endings 1–19, `other` |
+| `sl` | `one`, `two`, `few`, `other` |
+| `he` | `one`, `two`, `other` |
+| `ga` | `one`, `two`, `few`, `many`, `other` |
+| `ar`, `cy` | `zero`, `one`, `two`, `few`, `many`, `other` |
+
+Other languages use `one` for 1 and `other` for every other count. Plain `pt` follows European Portuguese, where 0 is `other`.
+
+Run `python3 -B -m unittest test_template test_views test_locales` in `packages/vela-web` to check the compiled renderer and catalogs. [Locale tests](../test_locales.py) compare each category with CLDR's published integer samples.
 
 ## Reproduce the browser checks
 

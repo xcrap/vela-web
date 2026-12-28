@@ -1,4 +1,5 @@
 #import "broker.h"
+#import "pusher.h"
 #import "services_redis.h"
 
 // Each supervisor reads the stream independently. Its cursor starts at the
@@ -33,7 +34,7 @@ static NSString *encode(id value) {
 
 static uint64_t distribute(NSString *channel, NSString *message) {
     if (!prefix) return VWPublish(channel, message);
-    if (!VWMatch(channel, @"[A-Za-z0-9._:-]{1,160}") || VWUTF8(message).length > 65535) return UINT64_MAX;
+    if (!VWMatch(channel, @"[A-Za-z0-9._:=@,;#-]{1,288}") || VWUTF8(message).length > 65535) return UINT64_MAX;
     NSString *key = command(@[@"XADD", stream(), @"MAXLEN", @"~", @"1024", @"*",
                               @"node", node, @"channel", channel, @"message", message]);
     if (!key) return UINT64_MAX;
@@ -118,7 +119,42 @@ static NSArray *members(NSString *room, NSArray *here) {
     return [users isKindOfClass:NSArray.class] ? users : nil;
 }
 
+// Inventory is a separate, expiring snapshot of each listener's connections.
+// Fetch it only for signed channel queries. Do not retain client payloads.
+static NSString *inventory(void) { return [prefix stringByAppendingString:@":subscriptions"]; }
+
+static void updateInventory(void) {
+    static BOOL announced;
+    if (!prefix) return;
+    NSArray *rows = stopped ? @[] : VWLocalSubscriptions();
+    if (!rows.count && !announced) return;
+    NSString *script = @"local k=KEYS[1] local t=tonumber(redis.call('TIME')[1]) "
+        "local entries=redis.call('HGETALL',k) "
+        "for i=1,#entries,2 do if tonumber(entries[i+1]:match('^(%d+)'))<=t "
+        "then redis.call('HDEL',k,entries[i]) end end "
+        "if ARGV[2]=='[]' then redis.call('HDEL',k,ARGV[1]) else "
+        "redis.call('HSET',k,ARGV[1],(t+10)..':'..ARGV[2]) redis.call('EXPIRE',k,15) end return 'ok'";
+    if (command(@[@"EVAL", script, @"1", inventory(), node, rows.count ? encode(rows) : @"[]"]))
+        announced = rows.count > 0;
+}
+
+NSArray *VWSubscriptions(void) {
+    NSMutableArray *rows = [VWLocalSubscriptions() mutableCopy];
+    if (!prefix) return rows;
+    NSString *script = @"local t=tonumber(redis.call('TIME')[1]) local rows={} local total=0 "
+        "local entries=redis.call('HGETALL',KEYS[1]) "
+        "for i=1,#entries,2 do local expiry,data=entries[i+1]:match('^(%d+):(.*)$') "
+        "if entries[i]~=ARGV[1] and tonumber(expiry)>t then "
+        "total=total+#data if total>1000000 then return redis.error_reply('Inventory too large') end "
+        "table.insert(rows,data:sub(2,-2)) end end return '['..table.concat(rows,',')..']'";
+    id remote = decode(command(@[@"EVAL", script, @"1", inventory(), node]));
+    if (![remote isKindOfClass:NSArray.class]) return nil;
+    [rows addObjectsFromArray:remote];
+    return rows;
+}
+
 static void refresh(BOOL changed) {
+    updateInventory();
     NSDictionary *local = stopped ? @{} : VWLocalMembers();
     NSMutableSet *rooms = [NSMutableSet setWithArray:local.allKeys];
     [rooms addObjectsFromArray:snapshot.allKeys];
@@ -138,6 +174,10 @@ void VWPresenceChanged(void) {
 }
 
 BOOL VWStartBroker(void) {
+    if (!VWPusherConfigured()) {
+        fputs("Invalid Channels application settings\n", stderr);
+        return NO;
+    }
     serial = dispatch_queue_create("vela.web.presence", DISPATCH_QUEUE_SERIAL);
     snapshot = [NSMutableDictionary dictionary];
     deliveries = dispatch_semaphore_create(32);

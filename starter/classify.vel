@@ -1,0 +1,72 @@
+import ai
+import aiProviders
+import httpClient
+import json
+
+// Validate the full plan before sharing any input. A malformed model answer
+// is a terminal error. Only provider-reported temporary statuses fail over.
+fn ask(targets: string, input: string, schema: string) -> Result {
+    plan = ai.targets(targets, "")?
+    ai.aiValidate(schema)?
+    for i in 0..4 {
+        target = json.at(plan, i)
+        if target.ok {
+            provider = json.getString(target.value, "provider")?
+            model = json.getString(target.value, "model")?
+            aiProviders.payload(provider, model, input, false, "", schema)?
+        }
+    }
+    for i in 0..4 {
+        row = json.at(plan, i)
+        if row.ok {
+            provider = json.getString(row.value, "provider")?
+            model = json.getString(row.value, "model")?
+            data = aiProviders.payload(provider, model, input, false, "", schema)?
+            reply = aiProviders.send(provider, aiProviders.route(provider, model, false), data, false)?
+            more = json.at(plan, i + 1)
+            if !more.ok || !aiProviders.temporary(provider, httpClient.status(reply)) {
+                content = aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)?
+                return ai.aiCheck(schema, json.parse(content)?)
+            }
+        }
+    }
+    return failure("missing classification provider")
+}
+
+fn single(targets: string, input: string, field: string) -> Result {
+    schema = "{\"type\":\"object\",\"properties\":{\"answer\":" + field +
+        "},\"required\":[\"answer\"],\"additionalProperties\":false}"
+    return ask(targets, input, schema)
+}
+
+fn decide(targets: string, question: string) -> Result<bool> {
+    reply = single(targets, question, "{\"type\":\"boolean\"}")?
+    return success(json.raw(reply, "answer")? == "true")
+}
+
+fn choose(targets: string, question: string, labels: stringVector) -> Result {
+    if labels.len < 2 || labels.len > 64 { return failure("expected 2 to 64 labels") }
+    choices = stringVector()
+    for i in 0..labels.len {
+        label = labels[i]
+        if label == "" || label.len > 128 { return failure("invalid label") }
+        for j in 0..i {
+            if labels[i] == labels[j] { return failure("duplicate label") }
+        }
+        push(mut choices, json.quote(labels[i]))
+    }
+    reply = single(targets, question, "{\"type\":\"string\",\"enum\":[" + joinText(choices, ",") + "]}")?
+    return json.getString(reply, "answer")
+}
+
+fn rate(targets: string, question: string, low: u64, high: u64) -> Result<u64> {
+    if high <= low || high > 100 { return failure("expected a scale inside 0 to 100") }
+    choices = stringVector()
+    for i in low..high + 1 { push(mut choices, text(i)) }
+    reply = single(targets, question, "{\"type\":\"integer\",\"enum\":[" + joinText(choices, ",") + "]}")?
+    answer = json.raw(reply, "answer")?
+    for i in low..high + 1 {
+        if text(i) == answer { return success(i) }
+    }
+    return failure("invalid integer rating")
+}

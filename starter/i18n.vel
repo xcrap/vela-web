@@ -1,4 +1,5 @@
 import json
+import fields
 import template
 
 // A regional catalog overrides its language one message at a time.
@@ -34,34 +35,79 @@ fn parent(locale: string) -> Result {
     return success("")
 }
 
-fn lookup(locale: string, key: string) -> Result {
-    if !validLocale(locale) { return failure("Invalid locale") }
-    return json.getString(readFile("lang/" + locale + ".json")?, key)
+fn among(base: string, names: string) -> bool {
+    return base != "" && !contains(base, "|") && contains(names, "|" + base + "|")
 }
 
-// Drop one part at a time, keeping the requested region's count rule for
-// its parents. A separate fallback language starts with its own rule.
-fn search(locale: string, key: string, count: u64, counted: bool) -> Result {
+// A missing catalog moves the search on. A malformed one is an error, so a
+// broken file never silently shows another language.
+fn catalog(locale: string) -> Result {
+    if !validLocale(locale) { return failure("Invalid locale") }
+    path = "lang/" + locale + ".json"
+    source = readFile(path)
+    if !source.ok { return success("") }
+    contents = source.value
+    if contents.len > 1048576 { return failure("Catalog exceeds 1 MiB: " + path) }
+    parsed = json.parse(source.value)
+    if !parsed.ok { return failure("Invalid catalog " + path) }
+    start = json.skip(source.value, 0)
+    if start >= contents.len || contents[start] != '{' { return failure("Expected an object in " + path) }
+    return success(source.value)
+}
+
+// An exact count, then the category, then other. A plain key has no form.
+fn pick(source: string, key: string, exact: string, form: string) -> Result {
+    if form == "" { return json.getString(source, key) }
+    if exact != "" {
+        found = json.getString(source, key + "." + exact)
+        if found.ok { return found }
+    }
+    chosen = json.getString(source, key + "." + form)
+    if chosen.ok || form == "other" { return chosen }
+    return json.getString(source, key + ".other")
+}
+
+// One catalog, without parents or a fallback language.
+fn catalogEntry(locale: string, key: string, exact: string, form: string) -> Result {
+    source = catalog(locale)?
+    if source == "" { return failure("Missing catalog for " + locale) }
+    return pick(source, key, exact, form)
+}
+
+fn lookup(locale: string, key: string) -> Result {
+    return catalogEntry(locale, key, "", "")
+}
+
+fn lookupCount(locale: string, key: string, count: u64, form: string) -> Result {
+    return catalogEntry(locale, key, text(count), form)
+}
+
+// Drop one part at a time, keeping the requested region's rule for its
+// parents. A separate fallback language then starts with its own rule.
+fn choose(locale: string, fallback: string, key: string, exact: string, form: string, other: string, missing: string) -> Result {
+    if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
     current = locale
-    form = category(locale, count)
+    rule = form
+    next = fallback
+    if locale == fallback { next = "" }
     while current != "" {
-        if counted {
-            entry = lookupCount(current, key, count, form)
-            if entry.ok { return entry }
-        } else {
-            message = lookup(current, key)
-            if message.ok { return message }
+        source = catalog(current)?
+        if source != "" {
+            found = pick(source, key, exact, rule)
+            if found.ok { return found }
         }
         current = parent(current)?
+        if current == "" {
+            current = next
+            rule = other
+            next = ""
+        }
     }
-    return failure("Missing translation for " + key)
+    return failure(missing)
 }
 
 fn translateWithFallback(locale: string, key: string, fallback: string) -> Result {
-    if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
-    entry = search(locale, key, 0, false)
-    if entry.ok || locale == fallback { return entry }
-    return search(fallback, key, 0, false)
+    return choose(locale, fallback, key, "", "", "", "Missing translation for " + key)
 }
 
 fn translate(locale: string, key: string) -> Result {
@@ -73,16 +119,219 @@ fn message(locale: string, key: string, data: string) -> Result {
     return template.render(translate(locale, key)?, data)
 }
 
+// Locale choice. ASCII case and either separator compare equal, so pt-br and
+// pt_BR both name pt-BR. The supported list decides the spelling.
+fn sameLocale(a: string, b: string) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        x = a[i]
+        y = b[i]
+        if x >= 'A' && x <= 'Z' { x = x + 32 }
+        if y >= 'A' && y <= 'Z' { y = y + 32 }
+        if x == '_' { x = '-' }
+        if y == '_' { y = '-' }
+        if x != y { return false }
+    }
+    return true
+}
+
+fn supportedList(supported: string, fallback: string) -> Result {
+    if !validLocale(fallback) { return failure("Invalid locale") }
+    if supported.len > 4096 { return failure("Supported locales exceed 4 KiB") }
+    json.parse(supported)?
+    i = json.skip(supported, 0)
+    if i >= supported.len || supported[i] != '[' { return failure("Expected an array of supported locales") }
+    i = json.skip(supported, i + 1)
+    while i < supported.len && supported[i] != ']' {
+        item = json.stringAt(supported, i)
+        if !item.ok || !validLocale(item.value) { return failure("Invalid supported locale") }
+        i = json.skip(supported, json.next(supported, i))
+        if i < supported.len && supported[i] == ',' { i = json.skip(supported, i + 1) }
+    }
+    return success(supported)
+}
+
+// The supported spelling of locale or its nearest parent, or "" for none.
+fn closest(supported: string, locale: string) -> Result {
+    if !validLocale(locale) { return success("") }
+    current = locale
+    while current != "" {
+        i = json.skip(supported, json.skip(supported, 0) + 1)
+        while i < supported.len && supported[i] != ']' {
+            item = json.stringAt(supported, i)?
+            if sameLocale(item, current) { return success(item) }
+            i = json.skip(supported, json.next(supported, i))
+            if i < supported.len && supported[i] == ',' { i = json.skip(supported, i + 1) }
+        }
+        current = parent(current)?
+    }
+    return success("")
+}
+
+// pt-BR tries pt-BR, then pt, then the fallback. A request that is not a
+// valid locale name also receives the fallback.
+fn select(locale: string, supported: string, fallback: string) -> Result {
+    supportedList(supported, fallback)?
+    found = closest(supported, locale)?
+    if found == "" { return success(fallback) }
+    return success(found)
+}
+
+fn trimmed(source: string, start: u64, end: u64) -> Result {
+    a = start
+    b = end
+    while a < b && (source[a] == ' ' || source[a] == 9) { a = a + 1 }
+    while b > a && (source[b - 1] == ' ' || source[b - 1] == 9) { b = b - 1 }
+    return slice(source, a, b)
+}
+
+// A q parameter in thousandths. Anything else returns 1001 and is skipped.
+fn quality(param: string) -> u64 {
+    n = param.len
+    if n < 3 || n > 7 || (param[0] != 'q' && param[0] != 'Q') || param[1] != '=' { return 1001 }
+    whole = param[2]
+    if whole != '0' && whole != '1' { return 1001 }
+    q = (whole - '0') * 1000
+    if n == 3 { return q }
+    if param[3] != '.' { return 1001 }
+    scale = 100
+    for i in 4..n {
+        c = param[i]
+        if c < '0' || c > '9' || (whole == '1' && c != '0') { return 1001 }
+        q = q + (c - '0') * scale
+        scale = scale / 10
+    }
+    return q
+}
+
+// Accept-Language: the heaviest range with a supported match wins, and ties
+// keep header order. Malformed or zero-weight ranges are skipped. Only the
+// first 32 ranges of a header up to 4 KiB are read.
+fn negotiate(header: string, supported: string, fallback: string) -> Result {
+    supportedList(supported, fallback)?
+    if header.len > 4096 { return success(fallback) }
+    best = fallback
+    weight = 0
+    start = 0
+    ranges = 0
+    while start < header.len && ranges < 32 {
+        stop = start
+        while stop < header.len && header[stop] != ',' { stop = stop + 1 }
+        cut = start
+        while cut < stop && header[cut] != ';' { cut = cut + 1 }
+        q = 1000
+        if cut < stop { q = quality(trimmed(header, cut + 1, stop)?) }
+        if q > weight && q <= 1000 {
+            found = closest(supported, trimmed(header, start, cut)?)?
+            if found != "" {
+                best = found
+                weight = q
+            }
+        }
+        start = stop + 1
+        ranges = ranges + 1
+    }
+    return success(best)
+}
+
+// Named substitution. A field is a dotted path of letters, digits, - and _.
+fn fieldPath(name: string) -> bool {
+    if name.len == 0 || name.len > 256 || name[0] == '.' || name[name.len - 1] == '.' { return false }
+    previous = 0
+    for c in name {
+        plain = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+        if (!plain && c != '.') || (c == '.' && previous == '.') { return false }
+        previous = c
+    }
+    return true
+}
+
+fn scalar(data: string, name: string) -> Result {
+    if !fieldPath(name) { return failure("Invalid translation field " + name) }
+    raw = fields.read(data, name, true)
+    if !raw.ok { return failure("Missing translation field " + name) }
+    value = raw.value
+    if value.len > 0 && value[0] == '"' { return jsonUnquote(value) }
+    if value.len == 0 || value[0] == '{' || value[0] == '[' || value == "null" {
+        return failure("Expected text, a number or a boolean for " + name)
+    }
+    return success(value)
+}
+
+fn fieldObject(data: string) -> Result {
+    if data.len > 1048576 { return failure("Translation fields exceed 1 MiB") }
+    json.parse(data)?
+    start = json.skip(data, 0)
+    if start >= data.len || data[start] != '{' { return failure("Expected an object for translation fields") }
+    return success(data)
+}
+
+// Generated numbers come first so the displayed values match the chosen form.
+fn withFields(data: string, generated: string) -> Result {
+    fieldObject(data)?
+    content = json.skip(data, json.skip(data, 0) + 1)
+    joined = "{" + generated
+    if data[content] != '}' { joined = joined + "," }
+    return success(joined + slice(data, content, data.len)?)
+}
+
+// Catalog text is trusted and copied as written. Each {{name}} reads a string,
+// number or boolean, escaped once when html is set and never parsed again.
+// \{, \} and \\ write a literal brace or backslash. Sections are rejected.
+fn substitute(source: string, data: string, html: bool) -> Result {
+    fieldObject(data)?
+    built = ""
+    mark = 0
+    i = 0
+    while i + 1 < source.len {
+        c = source[i]
+        next = source[i + 1]
+        if c == '\\' && (next == '{' || next == '}' || next == '\\') {
+            built = built + slice(source, mark, i)?
+            mark = i + 1
+            i = i + 2
+        } else if c == '{' && next == '{' {
+            stop = i + 2
+            while stop + 1 < source.len && !(source[stop] == '}' && source[stop + 1] == '}') { stop = stop + 1 }
+            if stop + 1 >= source.len { return failure("Unclosed translation field") }
+            value = scalar(data, slice(source, i + 2, stop)?)?
+            if html { value = escapeHtml(value) }
+            built = built + slice(source, mark, i)? + value
+            i = stop + 2
+            mark = i
+        } else {
+            i = i + 1
+        }
+    }
+    return success(built + slice(source, mark, source.len)?)
+}
+
+fn formatWithFallback(locale: string, key: string, data: string, fallback: string, html: bool) -> Result {
+    return substitute(translateWithFallback(locale, key, fallback)?, data, html)
+}
+
+// Plain text for JSON props, headers and mail. Escape it where it is used.
+fn format(locale: string, key: string, data: string) -> Result {
+    return formatWithFallback(locale, key, data, "en", false)
+}
+
+fn formatHtml(locale: string, key: string, data: string) -> Result {
+    return formatWithFallback(locale, key, data, "en", true)
+}
+
 fn brazilian(locale: string) -> bool {
     if locale.len < 5 || (locale.len > 5 && locale[5] != '-' && locale[5] != '_') { return false }
     region = slice(locale, 0, 5)
     return region.value == "pt-BR" || region.value == "pt_BR"
 }
 
+// CLDR categories for whole numbers. Fractions need separate rules.
 fn category(locale: string, count: u64) -> string {
     base = language(locale)
-    if base == "ja" || base == "ko" || base == "zh" { return "other" }
+    units = count % 10
     pair = count % 100
+    teen = pair >= 11 && pair <= 19
+    if among(base, "|id|ja|km|ko|lo|ms|my|th|vi|yue|zh|") { return "other" }
     if base == "ar" {
         if count == 0 { return "zero" }
         if count == 1 { return "one" }
@@ -91,42 +340,100 @@ fn category(locale: string, count: u64) -> string {
         if pair >= 11 { return "many" }
         return "other"
     }
-    if base == "pl" || base == "ru" || base == "uk" {
-        units = count % 10
+    if among(base, "|be|pl|ru|uk|") {
         if count == 1 || (base != "pl" && units == 1 && pair != 11) { return "one" }
         if units >= 2 && units <= 4 && (pair < 12 || pair > 14) { return "few" }
         return "many"
     }
+    if among(base, "|bs|hr|sh|sr|") {
+        if units == 1 && pair != 11 { return "one" }
+        if units >= 2 && units <= 4 && (pair < 12 || pair > 14) { return "few" }
+        return "other"
+    }
+    if among(base, "|is|mk|") {
+        if units == 1 && pair != 11 { return "one" }
+        return "other"
+    }
+    if base == "lt" {
+        if teen || units == 0 { return "other" }
+        if units == 1 { return "one" }
+        return "few"
+    }
+    if base == "lv" {
+        if teen || units == 0 { return "zero" }
+        if units == 1 { return "one" }
+        return "other"
+    }
+    if base == "ro" || base == "mo" {
+        if count == 1 { return "one" }
+        if count == 0 || (pair >= 1 && pair <= 19) { return "few" }
+        return "other"
+    }
+    if base == "sl" {
+        if pair == 1 { return "one" }
+        if pair == 2 { return "two" }
+        if pair == 3 || pair == 4 { return "few" }
+        return "other"
+    }
+    if base == "he" || base == "iw" {
+        if count == 1 { return "one" }
+        if count == 2 { return "two" }
+        return "other"
+    }
+    if base == "ga" {
+        if count == 1 { return "one" }
+        if count == 2 { return "two" }
+        if count >= 3 && count <= 6 { return "few" }
+        if count >= 7 && count <= 10 { return "many" }
+        return "other"
+    }
+    if base == "cy" {
+        if count == 0 { return "zero" }
+        if count == 1 { return "one" }
+        if count == 2 { return "two" }
+        if count == 3 { return "few" }
+        if count == 6 { return "many" }
+        return "other"
+    }
     if (base == "cs" || base == "sk") && count >= 2 && count <= 4 { return "few" }
-    if count == 1 || (count == 0 && (base == "fr" || brazilian(locale))) { return "one" }
+    if count == 1 || (count == 0 && (among(base, "|am|bn|fa|fr|gu|hi|hy|kn|zu|") || brazilian(locale))) { return "one" }
+    if count != 0 && count % 1000000 == 0 && among(base, "|ca|es|fr|it|pt|") { return "many" }
     return "other"
 }
 
-fn lookupCount(locale: string, key: string, count: u64, form: string) -> Result {
-    if !validLocale(locale) { return failure("Invalid locale") }
-    catalog = readFile("lang/" + locale + ".json")?
-    exact = json.getString(catalog, key + "." + text(count))
-    if exact.ok { return exact }
-    categoryEntry = json.getString(catalog, key + "." + form)
-    if categoryEntry.ok || form == "other" { return categoryEntry }
-    return json.getString(catalog, key + ".other")
+// A range takes its upper bound's category. Following CLDR, an English-style
+// 0-1 range uses other, and an Arabic or Hebrew range ending in one or two
+// uses zero after an Arabic zero and other otherwise.
+fn rangeCategory(locale: string, low: u64, high: u64) -> string {
+    start = category(locale, low)
+    end = category(locale, high)
+    if start == end { return end }
+    base = language(locale)
+    single = end == "one" || end == "two"
+    if base == "ar" && single {
+        if start == "zero" { return "zero" }
+        return "other"
+    }
+    if (base == "he" || base == "iw") && single { return "other" }
+    if end == "one" && among(base, "|bg|ca|en|es|et|eu|fi|nb|no|sv|ur|") { return "other" }
+    return end
+}
+
+fn pluralEntry(locale: string, key: string, count: u64, fallback: string) -> Result {
+    return choose(locale, fallback, key, text(count), category(locale, count), category(fallback, count), "Missing plural form")
+}
+
+// Reserve count so the displayed number always matches the chosen form.
+fn counted(data: string, count: u64) -> Result {
+    joined = withFields(data, "\"count\":" + text(count))?
+    supplied = json.raw(data, "count")
+    if supplied.ok { return failure("Reserved plural field count") }
+    return success(joined)
 }
 
 fn pluralWithFallback(locale: string, key: string, count: u64, data: string, fallback: string) -> Result {
-    if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
-    choice = search(locale, key, count, true)
-    if !choice.ok && locale != fallback { choice = search(fallback, key, count, true) }
-    if !choice.ok { return failure("Missing plural form") }
-    // Reserve count so the displayed number always matches the chosen form.
-    json.parse(data)?
-    start = json.skip(data, 0)
-    if data[start] != '{' { return failure("Expected an object for plural fields") }
-    existing = json.raw(data, "count")
-    if existing.ok { return failure("Reserved plural field count") }
-    content = json.skip(data, start + 1)
-    fields = "{\"count\":" + text(count)
-    if data[content] != '}' { fields = fields + "," }
-    return template.render(choice.value, fields + slice(data, content, data.len)?)
+    choice = pluralEntry(locale, key, count, fallback)?
+    return template.render(choice, counted(data, count)?)
 }
 
 fn pluralMessage(locale: string, key: string, count: u64, data: string) -> Result {
@@ -135,4 +442,33 @@ fn pluralMessage(locale: string, key: string, count: u64, data: string) -> Resul
 
 fn plural(locale: string, key: string, count: u64) -> Result {
     return pluralMessage(locale, key, count, "{}")
+}
+
+fn pluralText(locale: string, key: string, count: u64, data: string) -> Result {
+    return substitute(pluralEntry(locale, key, count, "en")?, counted(data, count)?, false)
+}
+
+// Ranges read key.range.<category>, then key.range.other, with the reserved
+// fields from and to. Equal bounds are allowed. Reversed bounds are an error.
+fn pluralRangeWithFallback(locale: string, key: string, low: u64, high: u64, data: string, fallback: string, html: bool) -> Result {
+    if low > high { return failure("Range starts after it ends") }
+    choice = choose(locale, fallback, key + ".range", "", rangeCategory(locale, low, high),
+        rangeCategory(fallback, low, high), "Missing range form for " + key)?
+    joined = withFields(data, "\"from\":" + text(low) + ",\"to\":" + text(high))?
+    left = json.raw(data, "from")
+    right = json.raw(data, "to")
+    if left.ok || right.ok { return failure("Reserved range field from or to") }
+    return substitute(choice, joined, html)
+}
+
+fn pluralRangeMessage(locale: string, key: string, low: u64, high: u64, data: string) -> Result {
+    return pluralRangeWithFallback(locale, key, low, high, data, "en", true)
+}
+
+fn pluralRangeText(locale: string, key: string, low: u64, high: u64, data: string) -> Result {
+    return pluralRangeWithFallback(locale, key, low, high, data, "en", false)
+}
+
+fn pluralRange(locale: string, key: string, low: u64, high: u64) -> Result {
+    return pluralRangeMessage(locale, key, low, high, "{}")
 }

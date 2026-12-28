@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 
+from source_decisions import rewrite
 from build import HERE, ROOT, include_dir
 
 
@@ -17,6 +18,7 @@ TOOLS = HERE / "coverage"
 
 def arguments(suite, percentage):
     suite.add_argument("--source-coverage", type=Path, metavar="OUT", help="write line and branch coverage as JSON")
+    suite.add_argument("--all-branches", action="store_true", help="include for outcomes, short circuits and ? propagation")
     suite.add_argument("--lcov", type=Path, metavar="OUT", help="write app-relative LCOV data")
     suite.add_argument("--source-file", action="append", metavar="FILE", help="measure one app-relative .vel file (repeatable)")
     suite.add_argument("--min-lines", type=percentage, metavar="PERCENT")
@@ -42,7 +44,8 @@ def parser(work, src):
 def application(compiler, app):
     data = subprocess.check_output([compiler, "map", app / "main.vel", "--json"])
     files = {}
-    for module in json.loads(data)["modules"]:
+    graph = json.loads(data)
+    for module in graph["modules"]:
         if module["file"].startswith("@std/"):
             continue
         path = Path(module["file"]).resolve()
@@ -56,36 +59,18 @@ def application(compiler, app):
         if (app / relative).resolve() != path:
             raise ValueError(f"Unable to reconstruct imported module: {relative}")
         files[str(relative)] = path
-    return files
-
-
-def rewrite(path, name, offsets, probes):
-    source = path.read_bytes()
-    pieces = [b"import vwcov\n"]
-    start, line = 0, 1
-    changes = {}
-    for pos, kind, end in sorted(offsets):
-        line += source.count(b"\n", start, pos)
-        start = pos
-        column = len(source[source.rfind(b"\n", 0, pos) + 1:pos].decode()) + 1
-        index = len(probes)
-        probes.append((name, line, column, None))
-        if kind == "stmt":
-            changes[pos] = f"vwcov.webTestHit({index})\n"
-        else:
-            changes[pos + len(kind)] = f" vwcov.enter({index}) && vwcov.branch({index + 1}, "
-            changes[end] = ") "
-            probes.extend((name, line, column, taken) for taken in (True, False))
-    start = 0
-    for pos, content in sorted(changes.items()):
-        pieces.extend((source[start:pos], content.encode()))
-        start = pos
-    pieces.append(source[start:])
-    return b"".join(pieces)
+    returns = {}
+    for symbol in graph["symbols"]:
+        if "returns" in symbol:
+            name = symbol["name"]
+            returns[name] = symbol["returns"]
+            for param in symbol["parameters"]:
+                returns[name + ":" + param["name"]] = param["type"].split(" -> ")[-1]
+    return files, returns
 
 
 def prepare(args, app, scratch):
-    if not (args.source_coverage or args.lcov or args.source_file or args.min_lines is not None or args.min_branches is not None):
+    if not (args.all_branches or args.source_coverage or args.lcov or args.source_file or args.min_lines is not None or args.min_branches is not None):
         return None
     destinations = {args.coverage.resolve()} if args.coverage else set()
     for path in (args.source_coverage, args.lcov):
@@ -94,7 +79,7 @@ def prepare(args, app, scratch):
                 raise ValueError("Source coverage requires a separate, new output file")
             destinations.add(path.resolve())
     compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
-    files = application(compiler, app.resolve())
+    files, returns = application(compiler, app.resolve())
     selected = sorted(set(args.source_file or files))
     for name in selected:
         if name not in files:
@@ -105,8 +90,8 @@ def prepare(args, app, scratch):
     output = subprocess.check_output([reader, *(files[name] for name in selected)], text=True)
     offsets = defaultdict(list)
     for row in output.splitlines():
-        file, pos, kind, end = row.split()
-        offsets[selected[int(file)]].append((int(pos), kind, int(end)))
+        file, pos, kind, other, arg = row.split()
+        offsets[selected[int(file)]].append((int(pos), kind, int(other), arg))
     tree = work / "app"
     tree.mkdir()
     shutil.copyfile(TOOLS / "vwcov.vel", tree / "vwcov.vel")
@@ -115,7 +100,7 @@ def prepare(args, app, scratch):
         target = tree / name
         target.parent.mkdir(exist_ok=True, parents=True)
         if offsets[name]:
-            target.write_bytes(rewrite(path, name, offsets[name], probes))
+            target.write_bytes(rewrite(path, name, offsets[name], probes, args.all_branches, returns))
         else:
             shutil.copyfile(path, target)
     if not probes:
@@ -145,14 +130,17 @@ def report(args, instrumentation, failures):
     with counters.open("rb") as stream:
         counts.fromfile(stream, len(probes))
     files = {}
-    for (name, line, column, taken), count in zip(probes, counts):
+    for (name, line, column, taken, kind), count in zip(probes, counts):
         item = files.setdefault(name, {"lines": {}, "branches": []})
         if taken is None:
             # Several statements can share a line. Count the most frequently
             # reached statement, without summing nested statements twice.
             item["lines"][line] = max(item["lines"].get(line, 0), count)
         else:
-            item["branches"].append({"line": line, "column": column, "taken": taken, "hits": count})
+            edge = {"line": line, "column": column, "taken": taken, "hits": count}
+            if args.all_branches:
+                edge["kind"] = kind
+            item["branches"].append(edge)
     totals = {"lines": [value > 0 for file in files.values() for value in file["lines"].values()],
               "branches": [edge["hits"] > 0 for file in files.values() for edge in file["branches"]]}
     result = {"files": files}

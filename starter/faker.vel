@@ -9,6 +9,12 @@ fn sample(seed: u64, index: u64) -> u64 {
     return n ^ (n >> 31)
 }
 
+// An independent draw for one part of a row. Each helper uses its own parts,
+// so fields generated for the same seed and index do not move together.
+fn draw(seed: u64, index: u64, part: u64) -> u64 {
+    return sample(sample(seed, index), part)
+}
+
 fn number(seed: u64, index: u64, low: u64, high: u64) -> Result<u64> {
     if low > high { return failure("Expected an ordered number range") }
     value = sample(seed, index)
@@ -17,7 +23,7 @@ fn number(seed: u64, index: u64, low: u64, high: u64) -> Result<u64> {
     return success(low + value % span)
 }
 
-fn pick(seed: u64, index: u64, choices: string) -> Result {
+fn countChoices(choices: string) -> Result<u64> {
     if choices.len > 65536 { return failure("Choice list exceeds 64 KiB") }
     json.parse(choices)?
     start = json.skip(choices, 0)
@@ -31,20 +37,144 @@ fn pick(seed: u64, index: u64, choices: string) -> Result {
         if choices[pos] == ',' { pos = json.skip(choices, pos + 1) }
     }
     if count == 0 { return failure("Expected at least one choice") }
+    return success(count)
+}
+
+fn pick(seed: u64, index: u64, choices: string) -> Result {
+    count = countChoices(choices)?
     return json.at(choices, sample(seed, index) % count)
 }
 
+// True for about percent of the indexes. Zero never and 100 always passes.
+fn chance(seed: u64, index: u64, percent: u64) -> Result<bool> {
+    if percent > 100 { return failure("Expected a percentage from 0 to 100") }
+    return success(draw(seed, index, 1) % 100 < percent)
+}
+
+fn weight(raw: string) -> Result<u64> {
+    if raw.len == 0 || raw.len > 7 { return failure("Expected integer weights from 0 to 1000000") }
+    value = 0
+    for c in raw {
+        if c < '0' || c > '9' { return failure("Expected integer weights from 0 to 1000000") }
+        value = value * 10 + c - '0'
+    }
+    if value > 1000000 { return failure("Expected integer weights from 0 to 1000000") }
+    return success(value)
+}
+
+// Choose a key of {"choice": weight}. A zero weight is never chosen.
+fn weighted(seed: u64, index: u64, weights: string) -> Result {
+    if weights.len > 65536 { return failure("Weight table exceeds 64 KiB") }
+    json.parse(weights)?
+    start = json.skip(weights, 0)
+    if weights[start] != '{' { return failure("Expected an object of integer weights") }
+    target = 0
+    for phase in 0..2 {
+        total = 0
+        members = 0
+        pos = json.skip(weights, start + 1)
+        while weights[pos] != '}' {
+            members = members + 1
+            if members > 1024 { return failure("Expected at most 1024 weighted choices") }
+            value = json.skip(weights, json.skip(weights, json.next(weights, pos)) + 1)
+            end = json.next(weights, value)
+            total = total + weight(slice(weights, value, end)?)?
+            if phase == 1 && target < total { return json.stringAt(weights, pos) }
+            pos = json.skip(weights, end)
+            if weights[pos] == ',' { pos = json.skip(weights, pos + 1) }
+        }
+        if total == 0 { return failure("Expected a positive total weight") }
+        target = draw(seed, index, 2) % total
+    }
+    return failure("Expected a positive total weight")
+}
+
+// A bijection on 0..size for a power-of-two size, where zero means 2^64.
+// Odd multiplication, addition and a right xorshift are each invertible.
+fn permute(seed: u64, value: u64, size: u64, bits: u64) -> u64 {
+    x = value
+    for step in 0..3 {
+        x = x * (sample(seed, 256 + step) * 2 + 1) + sample(seed, 512 + step)
+        if size != 0 { x = x % size }
+        x = x ^ (x >> (bits / 2 + 1))
+    }
+    return x
+}
+
+// Distinct indexes below the range size give distinct values. Values outside
+// the range continue along the permutation's cycle until one falls inside.
+fn unique(seed: u64, index: u64, low: u64, high: u64) -> Result<u64> {
+    if low > high { return failure("Expected an ordered number range") }
+    span = high - low + 1
+    if span == 0 { return success(sample(seed, index)) }
+    if index >= span { return failure("Unique values exhausted for this range") }
+    size = 2
+    bits = 1
+    while size != 0 && size < span {
+        size = size * 2
+        bits = bits + 1
+    }
+    value = permute(seed, index, size, bits)
+    while value >= span { value = permute(seed, value, size, bits) }
+    return success(low + value)
+}
+
+// Draw count distinct choices, in drawn order, as a JSON array of strings.
+fn choose(seed: u64, index: u64, choices: string, count: u64) -> Result {
+    total = countChoices(choices)?
+    if count == 0 || count > total { return failure("Expected 1 to " + text(total) + " distinct choices") }
+    order = draw(seed, index, 3)
+    output = "["
+    for i in 0..count {
+        if i != 0 { output = output + "," }
+        output = output + json.quote(json.at(choices, unique(order, i, 0, total - 1)?)?)
+    }
+    return success(output + "]")
+}
+
+// Decimal digits with leading zeros, up to the 20 digits of a u64.
+fn padded(value: u64, width: u64) -> string {
+    digits = text(value)
+    while digits.len < width && digits.len < 20 { digits = "0" + digits }
+    return digits
+}
+
+fn givenNames() -> string { return "[\"Ana\",\"João\",\"Sofia\",\"Luís\",\"Diana\",\"Miguel\",\"Inês\",\"Rui\"]" }
+fn familyNames() -> string { return "[\"Silva\",\"Santos\",\"Matos\",\"Sousa\",\"Costa\",\"Reis\",\"Lima\",\"Paz\"]" }
+
+// ASCII spellings in the same order as the display names above.
+fn givenHandles() -> string { return "[\"ana\",\"joao\",\"sofia\",\"luis\",\"diana\",\"miguel\",\"ines\",\"rui\"]" }
+fn familyHandles() -> string { return "[\"silva\",\"santos\",\"matos\",\"sousa\",\"costa\",\"reis\",\"lima\",\"paz\"]" }
+
+fn firstName(seed: u64, index: u64) -> Result { return pick(seed, index, givenNames()) }
+fn lastName(seed: u64, index: u64) -> Result { return pick(seed + 1, index, familyNames()) }
+
 fn name(seed: u64, index: u64) -> Result {
-    given = pick(seed, index, "[\"Ana\",\"João\",\"Sofia\",\"Luís\",\"Diana\",\"Miguel\",\"Inês\",\"Rui\"]")?
-    family = pick(seed + 1, index, "[\"Silva\",\"Santos\",\"Matos\",\"Sousa\",\"Costa\",\"Reis\",\"Lima\",\"Paz\"]")?
-    return success(given + " " + family)
+    return success(firstName(seed, index)? + " " + lastName(seed, index)?)
+}
+
+// Matches the person's name and ends with the index, so it never repeats
+// within one index range.
+fn username(seed: u64, index: u64) -> Result {
+    return success(pick(seed, index, givenHandles())? + "." + pick(seed + 1, index, familyHandles())? + text(index))
 }
 
 fn email(seed: u64, index: u64) -> string {
     return "user-" + text(seed) + "-" + text(index) + "@example.test"
 }
 
+fn namedEmail(seed: u64, index: u64) -> Result {
+    return success(username(seed, index)? + "@example.test")
+}
+
 fn person(seed: u64, index: u64) -> Result {
     return success("{\"name\":" + json.quote(name(seed, index)?) +
         ",\"email\":" + json.quote(email(seed, index)) + "}")
+}
+
+fn profile(seed: u64, index: u64) -> Result {
+    return success("{\"first_name\":" + json.quote(firstName(seed, index)?) +
+        ",\"last_name\":" + json.quote(lastName(seed, index)?) +
+        ",\"username\":" + json.quote(username(seed, index)?) +
+        ",\"email\":" + json.quote(namedEmail(seed, index)?) + "}")
 }

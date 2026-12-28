@@ -1,3 +1,4 @@
+import json
 import web
 
 // Object keys come from the application after it authorizes the caller.
@@ -59,4 +60,65 @@ fn complete(key: string, upload: string, receipts: string) -> Result {
 
 fn abortUpload(key: string, upload: string) -> Result {
     return cloudMultipart("abort", key, upload, "")
+}
+
+// Copy a signed GET to the same owner-scoped disk as storage.save. Use a
+// trusted database location from the request or job, never a form field.
+extern fn cloudDownloadTo(database: string, owner: string, key: string, maxBytes: u64) -> Result
+extern fn cloudStreamFile(owner: string, file: string) -> Result
+
+fn downloadTo(database: string, owner: string, key: string, maxBytes: u64) -> Result {
+    if maxBytes == 0 { return failure("Expected a positive object size limit") }
+    return cloudDownloadTo(database, owner, key, maxBytes)
+}
+
+fn streamFile(owner: string, file: string) -> web.Response {
+    sent = cloudStreamFile(owner, file)
+    if !sent.ok { return web.error(404, "File not found") }
+    return web.Response(200, "stream", "", "")
+}
+
+extern fn cloudHead(key: string) -> Result
+extern fn cloudTemporary(method: string, key: string, seconds: u64, filename: string, media: string) -> Result
+
+// Request all three attributes in one HEAD when displaying a file record.
+fn metadata(key: string) -> Result {
+    return cloudHead(key)
+}
+
+fn size(key: string) -> Result {
+    return json.get(metadata(key)?, "size")
+}
+
+fn lastModified(key: string) -> Result {
+    return json.get(metadata(key)?, "last_modified")
+}
+
+fn mimeType(key: string) -> Result {
+    return json.getString(metadata(key)?, "content_type")
+}
+
+fn temporaryUrl(key: string, seconds: u64) -> Result {
+    return cloudTemporary("GET", key, seconds, "", "")
+}
+
+fn temporaryDownloadUrl(key: string, filename: string, media: string, seconds: u64) -> Result {
+    if filename == "" || media == "" { return failure("Expected a filename and media type") }
+    return cloudTemporary("GET", key, seconds, filename, media)
+}
+
+fn temporaryUploadUrl(key: string, seconds: u64) -> Result {
+    return temporaryUploadUrlWithHeaders(key, "", seconds)
+}
+
+fn temporaryUploadUrlWithType(key: string, media: string, seconds: u64) -> Result {
+    if media == "" { return failure("Expected a media type") }
+    return temporaryUploadUrlWithHeaders(key, media, seconds)
+}
+
+fn temporaryUploadUrlWithHeaders(key: string, media: string, seconds: u64) -> Result {
+    url = cloudTemporary("PUT", key, seconds, "", media)?
+    headers = "{}"
+    if media != "" { headers = "{\"Content-Type\":" + json.quote(media) + "}" }
+    return success("{\"url\":" + json.quote(url) + ",\"headers\":" + headers + "}")
 }

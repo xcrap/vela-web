@@ -137,13 +137,14 @@ Use the full framework suite to measure Vela code across HTTP workers and isolat
 
 ```sh
 ./vela web suite "$app" --jobs 2 --source-file main.vel --source-file controller.vel \
-  --source-coverage .build/source.json --lcov .build/web.info
+  --all-branches --source-coverage .build/source.json --lcov .build/web.info
 ```
 
 Use a new file for each output. To enforce a floor in CI, add `--min-lines 70` or `--min-branches 60`. The runner writes the reports even if a floor fails. Thresholds use the exact fractions. A positive branch threshold fails if the selected files contain no measured decisions. Use `--coverage` and `--min-coverage` independently for the route inventory.
 
 * A line counts when a statement starting on it executes. Blank lines, comments, declarations and continuation lines have no probes. If several statements share a line, the report gives the largest statement count on that line.
-* Each `if`, `else if` and `while` condition has a true and a false outcome. The report includes the column so two decisions on the same line remain distinct. A failed `?` in a condition reaches its line without completing either outcome. Loop iteration in `for`, short-circuit operands and error propagation have no separate branch counters.
+* Each `if`, `else if` and `while` condition has a true and a false outcome. The report includes the column so two decisions on the same line remain distinct. A failed `?` in a condition reaches its line without completing either outcome. Omit `--all-branches` for just these conditions.
+* With `--all-branches`, `for` counts each iteration and each normal exit. For `&&` and `||` the runner counts the left operand’s true and false outcomes, preserving short-circuit evaluation. A `?` counts success and propagated failure separately. The JSON `kind` identifies each decision. Use the same mode for every run you compare because the branch denominator changes.
 * The JSON report groups line counts and branch hits by filename. The LCOV report uses paths relative to the app directory. The inventory command never contributes hits.
 
 The suite reads the checked module graph, uses the matching Vela parser to locate statements and builds a temporary instrumented copy. Test processes update shared counters as they run. The counters include work completed before an unexpected exit. Source coverage requires Rust and the matching compiler sources in the checkout. The normal build and release commands leave probes out of the executable. See the [regression tests](../test_source_coverage.py) and [package walkthrough](registry.md).

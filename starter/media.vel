@@ -1,0 +1,207 @@
+import json
+
+// OpenAI image generation, speech synthesis and transcription. Requests use the
+// openai profile (VELA_AI_BASE, VELA_AI_KEY and optional VELA_AI_CA) and fixed
+// routes. Binary data crosses this module as standard padded base64.
+extern fn mediaImage(payload: string) -> Result
+extern fn mediaSpeech(payload: string) -> Result
+extern fn mediaTranscribe(model: string, format: string, audio: string, language: string, prompt: string,
+    temperature: string) -> Result
+
+// Empty text keeps the provider default for that field.
+struct ImageOptions {
+    size: string
+    quality: string
+    format: string
+    background: string
+}
+
+struct Image {
+    base64: string
+    mime: string
+    revisedPrompt: string
+}
+
+struct SpeechOptions {
+    voice: string
+    format: string
+    speed: string
+    instructions: string
+}
+
+struct Audio {
+    base64: string
+    mime: string
+}
+
+struct TranscriptOptions {
+    language: string
+    prompt: string
+    temperature: string
+}
+
+fn imageOptions() -> ImageOptions { return ImageOptions("", "", "", "") }
+fn speechOptions(voice: string) -> SpeechOptions { return SpeechOptions(voice, "mp3", "", "") }
+fn transcriptOptions() -> TranscriptOptions { return TranscriptOptions("", "", "") }
+
+// Model IDs such as gpt-image-1, tts-1-hd, whisper-1 or a fine-tuned ft: name.
+fn validModel(model: string) -> bool {
+    if model == "" || model.len > 128 { return false }
+    for c in model {
+        alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !alnum && c != '-' && c != '.' && c != '_' && c != ':' { return false }
+    }
+    return true
+}
+
+// Lowercase voice names such as alloy, coral or marin.
+fn validVoice(voice: string) -> bool {
+    if voice == "" || voice.len > 64 { return false }
+    for c in voice {
+        known = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !known { return false }
+    }
+    return true
+}
+
+// UTF-8 characters, counting each lead byte once.
+fn characters(input: string) -> u64 {
+    count = 0
+    for c in input {
+        if c < 128 || c >= 192 { count = count + 1 }
+    }
+    return count
+}
+
+// One digit and up to two decimals, such as 1, 0.5 or 0.25, in hundredths.
+// Any other spelling returns 1000, above every accepted range.
+fn hundredths(raw: string) -> u64 {
+    if (raw.len != 1 && raw.len != 3 && raw.len != 4) || (raw.len > 1 && raw[1] != '.') { return 1000 }
+    value = 0
+    for i in 0..4 {
+        if i != 1 {
+            digit = 0
+            if i < raw.len {
+                if raw[i] < '0' || raw[i] > '9' { return 1000 }
+                digit = raw[i] - '0'
+            }
+            value = value * 10 + digit
+        }
+    }
+    return value
+}
+
+// Empty text omits the field. Otherwise the value must be one of the names.
+fn choice(field: string, label: string, value: string, names: string) -> Result {
+    if value == "" { return success("") }
+    if contains(value, ",") || !contains("," + names + ",", "," + value + ",") {
+        return failure("unsupported " + label)
+    }
+    return success(",\"" + field + "\":" + json.quote(value))
+}
+
+fn dalle(model: string) -> bool {
+    prefix = "dall-e-"
+    if model.len <= prefix.len { return false }
+    for i in 0..prefix.len {
+        if model[i] != prefix[i] { return false }
+    }
+    return true
+}
+
+fn image(model: string, prompt: string) -> Result<Image> {
+    return imageWith(model, prompt, imageOptions())
+}
+
+// One image per call. DALL-E models are asked for b64_json and gpt-image
+// models always return base64, so the reply never needs another download.
+fn imageWith(model: string, prompt: string, options: ImageOptions) -> Result<Image> {
+    if !validModel(model) { return failure("invalid image model") }
+    if prompt == "" || prompt.len > 32000 { return failure("expected an image prompt of 1 to 32000 bytes") }
+    if options.background == "transparent" && options.format == "jpeg" {
+        return failure("transparent images need png or webp")
+    }
+    if dalle(model) && (options.format != "" || options.background != "") {
+        return failure("DALL-E models accept only size and quality")
+    }
+    data = "{\"model\":" + json.quote(model) + ",\"prompt\":" + json.quote(prompt) + ",\"n\":1"
+    data = data + choice("size", "image size", options.size,
+        "auto,256x256,512x512,1024x1024,1536x1024,1024x1536,1792x1024,1024x1792")?
+    data = data + choice("quality", "image quality", options.quality, "auto,low,medium,high,standard,hd")?
+    data = data + choice("output_format", "image format", options.format, "png,jpeg,webp")?
+    data = data + choice("background", "image background", options.background, "auto,opaque,transparent")?
+    if dalle(model) { data = data + ",\"response_format\":\"b64_json\"" }
+    reply = mediaImage(data + "}")?
+    mime = json.getString(reply, "mime")?
+    if options.format != "" && mime != "image/" + options.format {
+        return failure("image does not match the requested format")
+    }
+    return success(Image(json.getString(reply, "base64")?, mime, json.getString(reply, "revisedPrompt")?))
+}
+
+// pcm is raw 24 kHz, 16-bit signed little-endian mono samples.
+fn audioType(format: string) -> string {
+    if format == "mp3" { return "audio/mpeg" }
+    if format == "opus" { return "audio/ogg" }
+    if format == "aac" { return "audio/aac" }
+    if format == "flac" { return "audio/flac" }
+    if format == "wav" { return "audio/wav" }
+    if format == "pcm" { return "audio/pcm" }
+    return ""
+}
+
+fn speech(model: string, input: string, voice: string) -> Result<Audio> {
+    return speechWith(model, input, speechOptions(voice))
+}
+
+// Returns the encoded audio file in the requested format, mp3 by default.
+fn speechWith(model: string, input: string, options: SpeechOptions) -> Result<Audio> {
+    if !validModel(model) { return failure("invalid speech model") }
+    if input == "" || input.len > 16384 || characters(input) > 4096 {
+        return failure("expected speech input of 1 to 4096 characters")
+    }
+    if !validVoice(options.voice) { return failure("invalid speech voice") }
+    format = options.format
+    if format == "" { format = "mp3" }
+    mime = audioType(format)
+    if mime == "" { return failure("unsupported speech format") }
+    data = "{\"model\":" + json.quote(model) + ",\"input\":" + json.quote(input) + ",\"voice\":" +
+        json.quote(options.voice) + ",\"response_format\":" + json.quote(format)
+    if options.speed != "" {
+        pace = hundredths(options.speed)
+        if pace < 25 || pace > 400 { return failure("expected speed from 0.25 to 4") }
+        data = data + ",\"speed\":" + options.speed
+    }
+    guidance = options.instructions
+    if guidance != "" {
+        if guidance.len > 16384 || characters(guidance) > 4096 {
+            return failure("speech instructions exceed 4096 characters")
+        }
+        data = data + ",\"instructions\":" + json.quote(guidance)
+    }
+    return success(Audio(mediaSpeech(data + "}")?, mime))
+}
+
+fn transcribe(model: string, format: string, audio: string) -> Result {
+    return transcribeWith(model, format, audio, transcriptOptions())
+}
+
+// Upload one flac, m4a, mp3, mp4, mpeg, mpga, ogg, wav or webm file of up to
+// 16 MiB and return its text. The provider receives the name audio.FORMAT.
+fn transcribeWith(model: string, format: string, audio: string, options: TranscriptOptions) -> Result {
+    if !validModel(model) { return failure("invalid transcription model") }
+    code = options.language
+    if code != "" && (code.len != 2 || code[0] < 'a' || code[0] > 'z' || code[1] < 'a' || code[1] > 'z') {
+        return failure("expected a two-letter ISO-639-1 language")
+    }
+    hint = options.prompt
+    if hint.len > 4096 { return failure("transcription prompt exceeds 4096 bytes") }
+    if options.temperature != "" && hundredths(options.temperature) > 100 {
+        return failure("expected temperature from 0 to 1")
+    }
+    // Both hosts use the same JSON decoder, including for escaped NUL.
+    reply = mediaTranscribe(model, format, audio, code, hint, options.temperature)?
+    transcript = json.getString(reply, "text")
+    if !transcript.ok { return failure("expected transcription text") }
+    return transcript
+}

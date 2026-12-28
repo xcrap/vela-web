@@ -1,6 +1,7 @@
 """Read one explicitly approved HTTPS registry without redirects or install hooks."""
 
 from http.client import HTTPException, HTTPSConnection
+import os
 import re
 import ssl
 import time
@@ -31,21 +32,43 @@ def provenance(value):
 
 
 class Registry:
-    def __init__(self, url, ca_file, digest=None):
+    def __init__(self, url, ca_file, digest=None, *, cache=None, offline=False, token_env=None):
         self.url = url
         self.parts = endpoint(url)
         self.digest = digest
-        self.context = ssl.create_default_context(cafile=ca_file)
+        if offline and (not cache or token_env is not None or ca_file):
+            raise ValueError("--offline requires --cache and cannot use --token-env or --ca-file")
+        self.cache, self.offline = cache, offline
+        self.headers = {"Accept": "application/json"}
+        if token_env is not None:
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", token_env):
+                raise ValueError("Expected an environment variable name for --token-env")
+            token = os.environ.get(token_env, "")
+            if not re.fullmatch(r"[!-~]{1,4096}", token):
+                raise ValueError("Missing or invalid private registry token")
+            self.headers["Authorization"] = "Bearer " + token
+        self.context = None if offline else ssl.create_default_context(cafile=ca_file)
         self.remaining = catalog.TOTAL_LIMIT + catalog.INDEX_LIMIT
         self.deadline = time.monotonic() + 120
 
     def fetch(self, path, digest, limit):
         limit = min(limit, self.remaining)
+        data = self.cache.read(digest, limit) if self.cache else None
+        if data is None:
+            if self.offline:
+                raise ValueError(f"Provider object not cached: {digest}")
+            data = self.download(path, digest, limit)
+            if self.cache:
+                self.cache.store(digest, data)
+        self.remaining -= len(data)
+        return catalog.parse(data)
+
+    def download(self, path, digest, limit):
         conn = HTTPSConnection(self.parts.hostname, self.parts.port, timeout=10, context=self.context)
         try:
             if time.monotonic() >= self.deadline:
                 raise ValueError("Provider download timed out")
-            conn.request("GET", path, headers={"Accept": "application/json"})
+            conn.request("GET", path, headers=self.headers)
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise ValueError(f"Provider download returned HTTP {response.status}")
@@ -69,8 +92,7 @@ class Registry:
             raise ValueError("Invalid provider HTTP response") from exc
         finally:
             conn.close()
-        self.remaining -= len(data)
-        return catalog.parse(data)
+        return data
 
     def packages(self):
         pin = catalog.checksum(self.digest)

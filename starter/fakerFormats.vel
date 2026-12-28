@@ -1,0 +1,121 @@
+import faker
+import fakerText
+
+// The low 4 * width bits as fixed-width lowercase hexadecimal.
+fn hexDigits(value: u64, width: u64) -> Result {
+    alphabet = "0123456789abcdef"
+    output = ""
+    rest = value
+    for i in 0..width {
+        output = slice(alphabet, rest % 16, rest % 16 + 1)? + output
+        rest = rest / 16
+    }
+    return success(output)
+}
+
+// Version 4 layout. All 64 bits of the indexed sample appear, so a UUID
+// never repeats for one seed. These values are predictable and never secret.
+fn uuid(seed: u64, index: u64) -> Result {
+    high = faker.sample(seed, index)
+    low = faker.draw(seed, index, 20)
+    return success(hexDigits(high / 4294967296, 8)? + "-" + hexDigits(high / 65536, 4)? + "-4" +
+        hexDigits(high / 16, 3)? + "-" + hexDigits(8 + low % 4, 1)? + hexDigits(high, 1)? +
+        hexDigits(low / 4, 2)? + "-" + hexDigits(low / 1024, 12)?)
+}
+
+fn hex(seed: u64, index: u64, count: u64) -> Result {
+    if count == 0 || count > 4096 { return failure("Expected 1 to 4096 hexadecimal digits") }
+    row = faker.draw(seed, index, 21)
+    blocks = (count + 15) / 16
+    parts = stringVector()
+    for block in 0..blocks { push(mut parts, hexDigits(faker.sample(row, block), 16)?) }
+    return slice(joinText(parts, ""), 0, count)
+}
+
+fn color(seed: u64, index: u64) -> Result {
+    return success("#" + hexDigits(faker.draw(seed, index, 22), 6)?)
+}
+
+// Documentation networks from RFC 5737 are never routed on the internet.
+fn ipv4(seed: u64, index: u64) -> string {
+    value = faker.draw(seed, index, 23)
+    host = text(1 + (value / 3) % 254)
+    if value % 3 == 0 { return "192.0.2." + host }
+    if value % 3 == 1 { return "198.51.100." + host }
+    return "203.0.113." + host
+}
+
+// The documentation prefix 2001:db8::/32 from RFC 3849.
+fn ipv6(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 24)
+    address = "2001:db8"
+    for i in 0..6 { address = address + ":" + hexDigits(faker.sample(row, i), 4)? }
+    return success(address)
+}
+
+// Reserved .example names. The index keeps each domain distinct.
+fn domain(seed: u64, index: u64) -> Result {
+    return success(fakerText.slug(faker.draw(seed, index, 25), index)? + ".example")
+}
+
+fn url(seed: u64, index: u64) -> Result {
+    return success("https://" + domain(seed, index)? + "/" + fakerText.slug(faker.draw(seed, index, 26), index)?)
+}
+
+// North American numbers 555-0100 through 555-0199 are reserved for fiction.
+fn phone(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 27)
+    area = faker.pick(row, 0, "[\"202\",\"303\",\"312\",\"415\",\"512\",\"617\",\"702\",\"808\"]")?
+    return success("+1-" + area + "-555-01" + faker.padded(faker.sample(row, 1) % 100, 2))
+}
+
+// A decimal from inclusive integer minor units, such as cents with two places.
+fn amount(seed: u64, index: u64, low: u64, high: u64, places: u64) -> Result {
+    if places > 9 { return failure("Expected at most 9 decimal places") }
+    value = faker.number(faker.draw(seed, index, 28), 0, low, high)?
+    if places == 0 { return success(text(value)) }
+    scale = 1
+    for i in 0..places { scale = scale * 10 }
+    return success(text(value / scale) + "." + faker.padded(value % scale, places))
+}
+
+// A sequential code such as INV-000042. The digits widen rather than wrap.
+fn serial(prefix: string, index: u64, width: u64) -> Result {
+    if prefix.len > 64 || width > 20 { return failure("Expected a prefix of at most 64 bytes and width up to 20") }
+    return success(prefix + faker.padded(index, width))
+}
+
+// A distinct but unordered code such as ORD-30417. Indexes from zero up to
+// 10^width - 1 are accepted. A larger index fails rather than repeating.
+fn code(seed: u64, index: u64, prefix: string, width: u64) -> Result {
+    if prefix.len > 64 || width == 0 || width > 18 {
+        return failure("Expected a prefix of at most 64 bytes and width from 1 to 18")
+    }
+    limit = 1
+    for i in 0..width { limit = limit * 10 }
+    return success(prefix + faker.padded(faker.unique(seed, index, 0, limit - 1)?, width))
+}
+
+// Replace # with a digit, ? with a lowercase letter and * with either.
+// Every other byte is copied, so UTF-8 text around the markers is preserved.
+fn pattern(seed: u64, index: u64, template: string) -> Result {
+    if template.len > 1024 { return failure("Pattern exceeds 1 KiB") }
+    row = faker.draw(seed, index, 29)
+    symbols = "0123456789abcdefghijklmnopqrstuvwxyz"
+    parts = stringVector()
+    start = 0
+    for i in 0..template.len {
+        c = template[i]
+        if c == '#' || c == '?' || c == '*' {
+            push(mut parts, slice(template, start, i)?)
+            value = faker.sample(row, i)
+            at = value % 36
+            if c == '#' { at = value % 10 }
+            if c == '?' { at = 10 + value % 26 }
+            push(mut parts, slice(symbols, at, at + 1)?)
+            start = i + 1
+        }
+    }
+    push(mut parts, slice(template, start, template.len)?)
+    return success(joinText(parts, ""))
+}

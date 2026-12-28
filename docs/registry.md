@@ -19,11 +19,11 @@ Look for `reading 1.0.0`. The pin is a SHA-256 digest of the published index. Fo
 ## Install and verify
 
 ```sh
-./vela web package:add "$app" "$index" --sha256 "$pin" --provider reading --version 1.0.0
+./vela web package:add "$app" "$index" --sha256 "$pin" --provider reading --version 1.0.0 --cache "$app-packages"
 ./vela web package:verify "$app"
 ```
 
-Check the changes in `reading.vel`, `providers.vel`, `providers.json` and `providers.lock`. The verification step runs offline. Keep the files together in version control.
+Check the changes in `reading.vel`, `providers.vel`, `providers.json` and `providers.lock`. The installer creates a sibling cache for this app. The verification step runs offline. Keep the files together in version control.
 
 ## Use the module
 
@@ -56,11 +56,11 @@ The [source report](testing.md#source-coverage) shows which statements and condi
 
 ## Restore a missing file
 
-If the installed module goes missing, recover the original bundle from its locked digest. This command leaves modified files alone and refuses a different source URL.
+If the installed module goes missing, recover the original bundle from the local cache using its locked digest. This command leaves modified files alone and refuses a different source URL.
 
 ```sh
-./vela web package:restore "$app" "$index" --provider reading
+./vela web package:restore "$app" "$index" --provider reading --cache "$app-packages" --offline
 ./vela web package:verify "$app"
 ```
 
-See [publishing an HTTPS catalog](providers.md#publish-an-https-catalog) for the upload order, trusted origins, private certificate authorities and version updates.
+If the object is missing from the cache, remove `--offline` to fetch it again. See [private catalogs and offline installs](providers.md#private-catalogs-and-offline-installs) for cache handling and [publishing an HTTPS catalog](providers.md#publish-an-https-catalog) for the upload order, trusted origins, private certificate authorities and version updates.

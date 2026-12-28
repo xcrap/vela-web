@@ -1,15 +1,184 @@
+import json
 import orm
 
-// Supply an application-owned index name. The origin and credentials never
-// cross the Vela call boundary. Mutations return asynchronous task receipts.
+// Supply an application-owned index name. Origins, index prefixes and
+// credentials never cross the Vela call boundary. VELA_SEARCH_PROVIDER selects
+// meilisearch (the default), algolia or typesense. Meilisearch and Algolia
+// writes return asynchronous task receipts. Typesense finishes before replying.
 extern fn ormSearch(operation: string, index: string, value: string, offset: u64, limit: u64) -> Result
+extern fn ormSearchHosted(service: string, operation: string, index: string, value: string,
+    offset: u64, limit: u64) -> Result
+extern fn ormSearchProvider() -> Result
+
+struct Entry {
+    key: string
+    body: string
+}
+
+struct Batch {
+    body: string
+    size: u64
+}
+
+fn provider() -> Result {
+    return ormSearchProvider()
+}
+
+fn nameByte(c: u64) -> bool {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+}
+
+// Index names and document IDs use 1-128 ASCII letters, digits, '-' or '_'.
+fn searchName(value: string) -> bool {
+    if value == "" || value.len > 128 { return false }
+    for c in value {
+        if !nameByte(c) { return false }
+    }
+    return true
+}
+
+// Unsigned decimal text without leading zeros. Sixteen digits stay exact in JSON.
+fn wholeText(value: string) -> bool {
+    if value == "" || value.len > 16 || (value[0] == '0' && value.len > 1) { return false }
+    for c in value {
+        if c < '0' || c > '9' { return false }
+    }
+    return true
+}
+
+fn documentsError() -> string {
+    return "Expected 1 to 100 documents with distinct valid IDs"
+}
+
+// Give a record the provider's text key and keep its original id. Algolia
+// stores objectID beside id. Typesense requires id itself to be text.
+fn prepare(kind: string, row: string) -> Result<Entry> {
+    if row[0] != '{' { return failure(documentsError()) }
+    id = ""
+    members = stringVector()
+    i = json.skip(row, 1)
+    while i < row.len && row[i] != '}' {
+        field = json.stringAt(row, i)?
+        start = json.skip(row, json.skip(row, json.next(row, i)) + 1)
+        end = json.next(row, start)
+        if end == 0 || (field == "id" && id != "") || (field == "objectID" && kind == "algolia") {
+            return failure(documentsError())
+        }
+        if field == "id" {
+            id = slice(row, start, end)?
+        } else {
+            push(mut members, slice(row, i, end)?)
+        }
+        i = json.skip(row, end)
+        if i < row.len && row[i] == ',' { i = json.skip(row, i + 1) }
+    }
+    key = id
+    if id != "" && id[0] == '"' {
+        key = json.getString(row, "id")?
+    } else if !wholeText(id) {
+        return failure(documentsError())
+    }
+    if !searchName(key) { return failure(documentsError()) }
+    rest = joinText(members, ",")
+    if rest != "" { rest = "," + rest }
+    if kind == "typesense" { return success(Entry(key, "{\"id\":" + json.quote(key) + rest + "}")) }
+    return success(Entry(key, "{\"objectID\":" + json.quote(key) + ",\"id\":" + id + rest + "}"))
+}
+
+// Accept one object or an array of 1-100 objects with distinct IDs. The host
+// checks the provider body again before it attaches a key.
+fn documentBatch(kind: string, operation: string, documents: string) -> Result<Batch> {
+    if documents.len > 524288 { return failure("Search body exceeds 512 KiB") }
+    json.parse(documents)?
+    rows = documents
+    if documents[json.skip(documents, 0)] == '{' { rows = "[" + documents + "]" }
+    start = json.skip(rows, 0)
+    if rows[start] != '[' { return failure(documentsError()) }
+    action = "updateObject"
+    if operation == "update" { action = "partialUpdateObject" }
+    seen = dict()
+    items = stringVector()
+    size = 0
+    i = json.skip(rows, start + 1)
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        if end == 0 || size == 100 { return failure(documentsError()) }
+        item = prepare(kind, slice(rows, i, end)?)?
+        before = seen.len
+        internKey(mut seen, item.key)
+        if seen.len == before { return failure(documentsError()) }
+        if kind == "algolia" {
+            push(mut items, "{\"action\":\"" + action + "\",\"body\":" + item.body + "}")
+        } else {
+            push(mut items, item.body)
+        }
+        size = size + 1
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    if size == 0 { return failure(documentsError()) }
+    body = "[" + joinText(items, ",") + "]"
+    if kind == "algolia" { body = "{\"requests\":" + body + "}" }
+    return success(Batch(body, size))
+}
+
+fn jsonObject(reply: string) -> Result {
+    parsed = json.parse(reply)
+    if !parsed.ok || reply[json.skip(reply, 0)] != '{' { return failure("Invalid search response") }
+    return success(reply)
+}
+
+// Algolia acknowledges a write with a numeric taskID. Report the application's
+// index name and omit object IDs, timestamps and provider messages.
+fn receipt(index: string, reply: string) -> Result {
+    uid = json.raw(jsonObject(reply)?, "taskID")
+    if !uid.ok || !wholeText(uid.value) { return failure("Invalid search task response") }
+    return success("{\"taskUid\":" + uid.value + ",\"indexUid\":" + json.quote(index) + ",\"status\":\"enqueued\"}")
+}
+
+fn finished(index: string) -> string {
+    return "{\"indexUid\":" + json.quote(index) + ",\"status\":\"succeeded\"}"
+}
+
+// Typesense answers each JSON line (split at byte 10) in order. Accepted lines
+// stay stored even when another line in the same import is rejected.
+fn imported(index: string, reply: string, size: u64) -> Result {
+    accepted = 0
+    rejected = 0
+    start = 0
+    for i in 0..reply.len + 1 {
+        if i == reply.len || reply[i] == 10 {
+            if i > start {
+                line = jsonObject(slice(reply, start, i)?)?
+                flag = json.raw(line, "success")
+                if flag.ok && flag.value == "true" { accepted = accepted + 1 } else { rejected = rejected + 1 }
+            }
+            start = i + 1
+        }
+    }
+    if accepted + rejected != size { return failure("Invalid search import response") }
+    if rejected > 0 {
+        return failure("Search service rejected " + text(rejected) + " of " + text(size) + " documents")
+    }
+    return success(finished(index))
+}
+
+fn submit(operation: string, index: string, documents: string) -> Result {
+    kind = ormSearchProvider()?
+    if kind == "meilisearch" { return ormSearch(operation, index, documents, 0, 0) }
+    if !searchName(index) { return failure("Invalid search index") }
+    prepared = documentBatch(kind, operation, documents)?
+    reply = ormSearchHosted(kind, operation, index, prepared.body, 0, 0)?
+    if kind == "algolia" { return receipt(index, reply) }
+    return imported(index, reply, prepared.size)
+}
 
 fn update(index: string, documents: string) -> Result {
-    return ormSearch("update", index, documents, 0, 0)
+    return submit("update", index, documents)
 }
 
 fn replace(index: string, documents: string) -> Result {
-    return ormSearch("replace", index, documents, 0, 0)
+    return submit("replace", index, documents)
 }
 
 // Replace one page of records with only the explicitly selected public fields.
@@ -19,17 +188,86 @@ fn indexPage(query: orm.Query, index: string, columns: string) -> Result {
 }
 
 fn delete(index: string, id: string) -> Result {
-    return ormSearch("delete", index, id, 0, 0)
+    kind = ormSearchProvider()?
+    if kind == "meilisearch" { return ormSearch("delete", index, id, 0, 0) }
+    if !searchName(index) { return failure("Invalid search index") }
+    if !searchName(id) { return failure("Invalid search document ID") }
+    reply = ormSearchHosted(kind, "delete", index, id, 0, 0)?
+    if kind == "algolia" { return receipt(index, reply) }
+    // Typesense returns the removed record. Confirm its ID and discard the rest.
+    removed = json.getString(jsonObject(reply)?, "id")
+    if !removed.ok || removed.value != id { return failure("Invalid search delete response") }
+    return success(finished(index))
 }
 
+// Return stored records only. Typesense nests each one under document.
+fn stored(kind: string, hits: string, limit: u64) -> Result {
+    if hits == "" || hits[0] != '[' { return failure("Invalid search hits") }
+    records = stringVector()
+    size = 0
+    i = json.skip(hits, 1)
+    while i < hits.len && hits[i] != ']' {
+        end = json.next(hits, i)
+        if end == 0 || size == limit { return failure("Invalid search hits") }
+        hit = slice(hits, i, end)?
+        if kind == "typesense" && hit[0] == '{' {
+            nested = json.raw(hit, "document")
+            hit = ""
+            if nested.ok { hit = nested.value }
+        }
+        if hit == "" || hit[0] != '{' { return failure("Invalid search hit") }
+        push(mut records, hit)
+        size = size + 1
+        i = json.skip(hits, end)
+        if i < hits.len && hits[i] == ',' { i = json.skip(hits, i + 1) }
+    }
+    return success("[" + joinText(records, ",") + "]")
+}
+
+// Meilisearch returns its reply. Algolia and Typesense return hits, offset,
+// limit and the provider's total, without highlights or scores.
 fn page(index: string, query: string, offset: u64, limit: u64) -> Result {
-    return ormSearch("search", index, query, offset, limit)
+    kind = ormSearchProvider()?
+    if kind == "meilisearch" { return ormSearch("search", index, query, offset, limit) }
+    if !searchName(index) { return failure("Invalid search index") }
+    if limit == 0 || limit > 100 || offset > 1000000 || query.len > 4096 {
+        return failure("Invalid search query, limit or offset")
+    }
+    reply = jsonObject(ormSearchHosted(kind, "search", index, query, offset, limit)?)?
+    total = "nbHits"
+    if kind == "typesense" {
+        // multi_search reports a failed search inside a successful HTTP reply.
+        reply = jsonObject(json.at(json.raw(reply, "results")?, 0)?)?
+        problem = json.raw(reply, "error")
+        if problem.ok { return failure("Search service rejected the query") }
+        total = "found"
+    }
+    found = json.raw(reply, total)
+    if !found.ok || !wholeText(found.value) { return failure("Invalid search response") }
+    hitList = json.raw(reply, "hits")
+    if !hitList.ok { return failure("Invalid search hits") }
+    hits = stored(kind, hitList.value, limit)?
+    return success("{\"hits\":" + hits + ",\"offset\":" + text(offset) + ",\"limit\":" + text(limit) +
+        ",\"total\":" + found.value + "}")
 }
 
 fn search(index: string, query: string, limit: u64) -> Result {
     return page(index, query, 0, limit)
 }
 
+// Algolia reports published or notPublished. Typesense has no write tasks.
 fn task(index: string, uid: string) -> Result {
-    return ormSearch("task", index, uid, 0, 0)
+    kind = ormSearchProvider()?
+    if kind == "meilisearch" { return ormSearch("task", index, uid, 0, 0) }
+    if kind != "algolia" { return failure("Typesense applies writes before replying and has no tasks") }
+    if !searchName(index) { return failure("Invalid search index") }
+    if !wholeText(uid) { return failure("Invalid search task ID") }
+    state = json.getString(jsonObject(ormSearchHosted(kind, "task", index, uid, 0, 0)?)?, "status")
+    status = "processing"
+    if state.ok && state.value == "published" {
+        status = "succeeded"
+    } else if !state.ok || state.value != "notPublished" {
+        return failure("Invalid search task response")
+    }
+    return success("{\"uid\":" + uid + ",\"indexUid\":" + json.quote(index) + ",\"status\":\"" + status + "\"}")
 }

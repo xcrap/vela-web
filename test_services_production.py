@@ -22,7 +22,7 @@ import services
 from test_services import fixture, Relay, HERE, SCRATCH
 
 
-def certificates(root):
+def certificates(root, *, cluster=False):
     # A test CA and server with loopback-only names. Nothing enters Keychain.
     config = root / "openssl.conf"
     config.write_text("""[req]
@@ -43,7 +43,10 @@ subjectAltName=IP:127.0.0.1,DNS:localhost
                        env={"HOME": str(root), "TMPDIR": str(root)})
     openssl("req", "-config", config, "-newkey", "rsa:2048", "-nodes", "-sha256", "-x509",
             "-days", "1", "-keyout", "ca.key", "-out", "ca.pem", "-extensions", "ca")
-    config.write_text(config.read_text().replace("fixture.test", "localhost"))
+    names = config.read_text().replace("fixture.test", "localhost")
+    if cluster:  # Every Redis node is also a client on the cluster bus.
+        names = names.replace("serverAuth", "serverAuth,clientAuth")
+    config.write_text(names)
     openssl("req", "-config", config, "-newkey", "rsa:2048", "-nodes", "-sha256",
             "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=localhost")
     openssl("x509", "-req", "-days", "1", "-sha256", "-in", "server.csr", "-CA", "ca.pem",

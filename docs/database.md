@@ -200,7 +200,7 @@ Success returns the number of submitted rows, including unchanged matches. An ob
 
 ### Meilisearch-compatible indexes
 
-[ormsearch.vel](../starter/ormsearch.vel) talks to an optional external search service. Configure the worker process with an existing index whose primary key is `id`. Supply [scoped API keys](https://www.meilisearch.com/docs/reference/api/authorization) from the environment. Keep the master key out of the web process.
+[ormsearch.vel](../starter/ormsearch.vel) talks to an optional external search service. Leave `VELA_SEARCH_PROVIDER` unset for Meilisearch or select `meilisearch`, [`algolia` or `typesense`](#algolia-and-typesense-indexes) explicitly. An empty or unknown value fails before a request. Configure the worker process with an existing index whose primary key is `id`. Supply [scoped API keys](https://www.meilisearch.com/docs/reference/api/authorization) from the environment. Keep the master key out of the web process.
 
 | Variable | Purpose |
 | --- | --- |
@@ -245,6 +245,43 @@ fn findEssays(words: string) -> Result {
 Write calls return an asynchronous receipt with `taskUid`, `indexUid` and `status`. A successful task lookup can report `failed` or `canceled`. Check for `succeeded` before assuming the change is searchable. The adapter omits upstream error messages and task details. Schedule index updates after database commit. Use a transactional outbox if changes must survive a process restart. SQL writes, rollbacks and model events do not automatically change the external index.
 
 Index names and document IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Documents require distinct IDs within each request. Text queries accept up to 4,096 UTF-8 bytes. The client caps outgoing bodies at 512 KiB and replies at 1 MiB. It verifies HTTPS, disables redirects and proxies, and allows 1.5 seconds to connect and 4 seconds total. Only `VELA_ENV=testing` permits plain HTTP to `127.0.0.1` with an explicit port.
+
+### Algolia and Typesense indexes
+
+With `VELA_SEARCH_PROVIDER=algolia` or `VELA_SEARCH_PROVIDER=typesense`, the same `ormsearch` calls reach [Algolia](https://www.algolia.com/doc/rest-api/search/) or [Typesense](https://typesense.org/docs/latest/api/). Each provider reads only its own variables, so Meilisearch credentials are never sent elsewhere. `<P>` stands for `ALGOLIA` or `TYPESENSE`.
+
+| Variable | Purpose |
+| --- | --- |
+| `VELA_ALGOLIA_APP_ID` | Application ID of 1–32 ASCII letters or digits. Required for Algolia. |
+| `VELA_ALGOLIA_ENDPOINT` | Optional HTTPS origin for every Algolia request. By default, writes use `https://<app>.algolia.net` and searches use `https://<app>-dsn.algolia.net`. |
+| `VELA_TYPESENSE_ENDPOINT` | HTTPS origin of the Typesense cluster with no path, for example `https://xyz.a1.typesense.net`. Required for Typesense. |
+| `VELA_<P>_WRITE_KEY` | Key for document writes, deletion and Algolia task checks. Every write requires it. |
+| `VELA_<P>_SEARCH_KEY` | Search-only key. Searches never fall back to the write key. When a process sets both keys, they must differ. |
+| `VELA_<P>_INDEX_PREFIX` | Optional prefix of 1–64 ASCII letters, digits, hyphens or underscores. It is added to every index name, so `books` becomes `staging_books`. The prefix and name together accept up to 128 bytes. |
+| `VELA_<P>_CA` | Optional absolute path to a PEM file of trusted CA certificates for a private HTTPS endpoint. Hostname checks stay enabled. |
+| `VELA_TYPESENSE_QUERY_BY` | Comma-separated fields that Typesense searches, for example `title,summary`. Required for searches. Accepts 1–16 names of letters, digits, `_`, `.` or `-`. Every searched collection needs these fields. |
+
+```sh
+export VELA_SEARCH_PROVIDER=typesense VELA_TYPESENSE_INDEX_PREFIX=production_
+export VELA_TYPESENSE_ENDPOINT=https://search.example.com VELA_TYPESENSE_QUERY_BY=title
+# Inject VELA_TYPESENSE_WRITE_KEY into the worker and VELA_TYPESENSE_SEARCH_KEY into the web process.
+```
+
+These providers always require verified HTTPS, including under `VELA_ENV=testing`. A missing, malformed or shared key, an invalid prefix or a relative CA path fails before any connection. The error names the variable but never its value. At the provider, limit each key to the prefixed index names and the operations it needs, such as Algolia's `addObject`, `deleteObject` and `search` ACLs or Typesense's `documents:import`, `documents:delete` and `documents:search` actions.
+
+| Operation | Algolia | Typesense |
+| --- | --- | --- |
+| `update(index, docs)` | A `partialUpdateObject` batch that merges fields and creates missing records | An `import` with `action=emplace` |
+| `replace(index, docs)`, `indexPage` | An `updateObject` batch that replaces whole records | An `import` with `action=upsert` |
+| `delete(index, id)` | Deletes one record and returns a task receipt | Deletes one document. A missing document fails with HTTP 404. |
+| `task(index, uid)` | Reads the task. `published` becomes `succeeded` and `notPublished` becomes `processing`. | Fails because imports finish before the reply |
+| `search`, `page` | Queries with `offset` and `length` and no highlighting | Sends one `multi_search` POST, which keeps query text out of URLs |
+
+Write documents as for Meilisearch. Integer IDs must be non-negative and have at most 16 digits. For Algolia, the adapter copies each ID into a text `objectID` beside the original `id`, and it rejects records that already contain `objectID`. Typesense requires text IDs, so an integer ID such as `7` is stored as `"7"`. The adapter sends no other action. Index clears, index deletion and batches for other indexes are refused before the key is attached.
+
+Algolia write receipts contain `taskUid`, `indexUid` and `status: "enqueued"`. Typesense receipts contain `indexUid` and `status: "succeeded"`, with no `taskUid`. In both cases, `indexUid` is the application's name without the prefix. A Typesense import can store some documents and reject others. The call then fails with the rejected count and omits the provider's messages. Fix the data and send the whole page again. Both import actions are idempotent.
+
+Searches return `{"hits":[...],"offset":n,"limit":n,"total":n}`. `total` comes from Algolia's `nbHits` or Typesense's `found`. Each hit is a stored record. Algolia records include `objectID`. Typesense hits are unwrapped from `document`, so highlights, scores and request parameters are dropped. Algolia stops at its `paginationLimitedTo` index setting, which defaults to 1,000 hits. The body, reply, timeout, redirect and proxy limits match the Meilisearch adapter.
 
 ### Numbered pagination
 
@@ -595,7 +632,7 @@ fn library(db: string, seed: u64) -> Result {
 
 ## Driver checks
 
-`python3 packages/vela-web/test_orm_blueprint.py -v` checks invalid schema definitions and a detached release with its own storage directory. `python3 packages/vela-web/test_orm_search.py -v` exercises the external search adapter against an isolated loopback fixture with synthetic keys and a temporary HTTPS certificate. It does not require a live search provider.
+`python3 packages/vela-web/test_orm_blueprint.py -v` checks invalid schema definitions and a detached release with its own storage directory. `python3 packages/vela-web/test_orm_search.py -v` exercises the external search adapter against an isolated loopback fixture with synthetic keys and a temporary HTTPS certificate. `python3 packages/vela-web/test_orm_search_hosted.py -v` checks the Algolia and Typesense adapters against a local TLS fixture, including untrusted certificates, hostname mismatches and key separation. Neither requires a live search provider.
 
 Run `python3 packages/vela-web/test_orm.py` for SQLite, including [query and relationship checks](../test_orm_query.py), [transaction and batch callbacks](../test_orm_callbacks.py), and the checks for missing or local URLs during server setup. Set `VELA_WEB_TEST_SERVERS=1` to include disposable PostgreSQL and MariaDB clusters. Run as an unprivileged user. The tests use new private data directories under `.build` and Unix sockets with TCP disabled. They ignore your application database URL.
 

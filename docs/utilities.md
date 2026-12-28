@@ -1,6 +1,6 @@
-# Dates, lotteries and strings
+# Dates, lotteries, strings and fixtures
 
-The scaffold includes [dates.vel](../starter/dates.vel) and [strings.vel](../starter/strings.vel). Import either module from a Vela Web handler, job or command. Operations that parse, allocate variable output or reject invalid arguments return a `Result`. Propagate failures with `?` or inspect `.ok` before using `.value`.
+The scaffold includes [dates.vel](../starter/dates.vel), [strings.vel](../starter/strings.vel) and the [synthetic fixture](#synthetic-fixtures) modules. Import any of them from a Vela Web handler, job or command. Operations that parse, allocate variable output or reject invalid arguments return a `Result`. Propagate failures with `?` or inspect `.ok` before using `.value`.
 
 ## Dates
 
@@ -78,6 +78,92 @@ fn label(input: string) -> Result {
 
 For example, `strings.mask("A👨‍👩‍👧éB", "*", 1, 2)?` returns `A**B`. Masking and padding require one composed character of up to 64 UTF-16 units. Transform inputs are limited to 65,536 UTF-8 bytes each. Padding widths are limited to 65,536. Expanding operations check output size before joining repeated values. This module uses the platform's Unicode segmentation and case mappings.
 
+## Synthetic fixtures
+
+[faker.vel](../starter/faker.vel) and its companion modules derive test data from a `seed` and a row `index`. A pair always gives the same value, regardless of call order or process, so a split batch matches the whole. Each helper draws from its own part of the row, so fields in one row vary independently. The values are predictable. Use them only for fixtures, never for passwords, tokens or keys.
+
+```vela
+import json
+import faker
+import fakerFormats
+import fakerPlaces
+import fakerTime
+
+fn customer(seed: u64, index: u64) -> Result {
+    return success("{\"id\":" + json.quote(fakerFormats.uuid(seed, index)?) +
+        ",\"email\":" + json.quote(faker.namedEmail(seed, index)?) +
+        ",\"company\":" + json.quote(fakerPlaces.company(seed, index)?) +
+        ",\"plan\":" + json.quote(faker.weighted(seed, index, "{\"free\":7,\"team\":2,\"enterprise\":1}")?) +
+        ",\"joined\":" + json.quote(fakerTime.between(seed, index, "2024-01-01", "2024-12-31T23:59:59Z")?) + "}")
+}
+```
+
+| Module | Helpers, each taking `seed` and `index` first unless shown |
+| --- | --- |
+| `faker` | `number`, `unique`, `pick`, `choose`, `weighted`, `chance`, `firstName`, `lastName`, `name`, `username`, `email`, `namedEmail`, `person`, `profile`, `sample`, `draw(seed, index, part)`, `padded(value, width)` |
+| `fakerText` | `word`, `words(…, count)`, `sentence(…, words)`, `paragraph(…, sentences)`, `title(…, words)`, `slug` |
+| `fakerFormats` | `uuid`, `hex(…, digits)`, `color`, `ipv4`, `ipv6`, `domain`, `url`, `phone`, `amount(…, low, high, places)`, `serial(prefix, index, width)`, `code(…, prefix, width)`, `pattern(…, template)` |
+| `fakerTime` | `instant`, `dateTime`, `date`, `between`, `timeOfDay`, `after`, plus `utc(text)`, `iso(seconds)` and `day(seconds)` |
+| `fakerPlaces` | `street`, `city`, `region`, `postcode`, `country`, `address`, `company`, `department`, `jobTitle` |
+
+Each companion module imports `faker`, and `fakerFormats` also imports `fakerText`. Copy those files together if you assemble an application without the scaffold. Helpers that cannot fail return plain values: `sample`, `draw`, `email`, `padded`, `ipv4` and `postcode`. `chance` returns `Result<bool>`, while `number`, `unique`, `instant`, `after` and `utc` return `Result<u64>`. All other helpers return text or JSON in a `Result`.
+
+### Choices and unique values
+
+- `number(seed, index, low, high)` includes both bounds. `chance(seed, index, percent)` accepts 0 to 100.
+- `pick(seed, index, choices)` selects from a nonempty JSON array of strings up to 64 KiB. `choose(seed, index, choices, count)` selects `count` distinct array positions and returns a JSON array of their strings in drawn order. Repeated inputs can produce repeated strings.
+- `weighted(seed, index, weights)` takes an object such as `{"active":8,"suspended":1}`. It accepts up to 1,024 integer weights from 0 to 1,000,000 with a positive total. A zero weight is never chosen.
+- `unique(seed, index, low, high)` gives distinct values for indexes from 0 through `high - low`. A keyed permutation gives the order, so consecutive values look unrelated. A larger index fails instead of repeating a value. The full `u64` range returns `sample`.
+- `email` is unique for each seed and index. `username`, `namedEmail`, `slug`, `domain`, `url` and `serial` include the index, so they never repeat within one index range. `uuid` never repeats for one seed. `code(seed, index, "ORD-", 5)` draws distinct codes from `unique` over 10<sup>5</sup> values. Names, words, places and other picks may repeat.
+- `draw(seed, index, part)` supplies an independent value for a custom field. Parts below 64 belong to the built-in helpers, so use 64 or higher.
+
+### Formats and safety
+
+Generated contact details use reserved or fictional ranges. Email addresses end in `@example.test`, domains end in `.example`, IPv4 addresses come from the RFC 5737 documentation networks, and IPv6 addresses come from `2001:db8::/32`. Phone numbers follow the form `+1-202-555-0142`, using the fictional 555-0100 to 555-0199 block. `uuid` uses the version 4 layout. Places and companies are invented combinations, although a real one may share the same name by chance. The pieces of `address` match `street`, `city`, `region`, `postcode` and `country` for the same seed and index.
+
+`amount(seed, index, 199, 9999, 2)` returns a decimal between `1.99` and `99.99` from inclusive minor units. It supports up to nine places. `serial("INV-", 42, 6)` returns `INV-000042`. Digits widen past the width rather than wrapping. `pattern(seed, index, "??-####")` replaces `#` with a digit, `?` with a lowercase letter and `*` with either one. It copies all other bytes from templates of up to 1 KiB. `words` and `title` accept 1 to 64 and 1 to 16 words. `paragraph` accepts 1 to 16 sentences of 6 to 12 words, and `hex` produces 1 to 4,096 digits.
+
+### Dates and times
+
+These helpers use UTC Unix seconds from 1970 through `9999-12-31T23:59:59Z`, the same range as `dates`. They never read the clock, so the [test clock](#test-clocks-and-pauses) does not affect them.
+
+- `instant(seed, index, first, last)` returns seconds within the inclusive range. `dateTime` formats it as `2024-02-29T15:40:09Z`.
+- `date(seed, index, first, last)` returns `YYYY-MM-DD`. Every calendar day the range touches is equally likely.
+- `between(seed, index, first, last)` accepts `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` bounds. A date alone means midnight.
+- `timeOfDay(seed, index, first, last)` takes seconds after midnight, from 0 to 86,399, and returns `HH:MM:SS`.
+- `after(seed, index, start, span)` returns an instant from `start` through `start + span`. For example, use it to make `updated_at` follow `created_at`.
+- `utc(text)` parses the same two formats strictly. `iso(seconds)` formats a UTC timestamp ending in `Z`. `day(seconds)` returns the UTC date.
+
+### Foreign keys in factories
+
+[ormfactory.vel](../starter/ormfactory.vel) assigns related rows without implicit database IDs. `forParents(factory, key, parents, count)` gives the next `count` template positions the first parent, then the second, and so on. It starts again after the last parent. `forParentsWith(factory, key, parents, count, choose)` lets a checked callback choose a parent's zero-based position. The callback receives the absolute row index and the parent count.
+
+Parents can be model rows with an `id`, such as the result of `orm.all`. They can also be a plain array of integer or text keys, such as the result of `orm.pluck`. Each key follows the [`forParent`](database.md#seeded-states-and-related-rows) rules. The list can be up to 1 MiB. Each assignment is merged into the current sequence states, replacing an earlier value for that key, and the result holds exactly `count` states. Apply it after `startingAt`, `sequence` and `sequenceWith`. Later `state` overrides still take precedence. Order the parent query so assignments repeat.
+
+```vela
+import json
+import faker
+import fakerText
+import orm
+import ormfactory
+
+fn comments(db: string, seed: u64) -> Result {
+    base = ormfactory.define("comments", "{\"id\":\"{index}\"}")
+    texts = ormfactory.sequenceWith(base, 30, fn[seed](index) {
+        return success("{\"body\":" + json.quote(fakerText.sentence(seed, index, 8)?) + "}")
+    })?
+    posts = orm.pluck(orm.orderBy(orm.table(db, "posts"), "id", false), "id")?
+    linked = ormfactory.forParentsWith(texts, "post_id", posts, 30, fn[seed](index, total) {
+        return faker.number(seed, index, 0, total - 1)
+    })?
+    return ormfactory.create(db, linked, 30)
+}
+```
+
+The callback draws from the absolute index, so a batch that starts at row 16 assigns the same posts as rows 16 to 30 of the full batch. Apply `forParentsWith` again with another key and seed to add a second foreign key.
+
 ## Verification
 
 Run `python3 -B packages/vela-web/test_utilities.py` from the repository root. Tests compile a temporary application, use an isolated loopback server and exercise calendar, clock, lottery, Unicode and bounds behavior.
+
+`python3 -B packages/vela-web/test_faker.py` compiles a synthetic program and compares each generator with an independent Python reference. It also checks repeat runs, split batches, unique ranges and rejected inputs. It then writes a temporary SQLite graph and verifies its foreign keys with `PRAGMA foreign_key_check`.

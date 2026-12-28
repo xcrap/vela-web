@@ -1,0 +1,149 @@
+import ai
+import aiProviders
+import httpClient
+import json
+import services
+
+extern fn embeddingWords(values: string, mut output: u64[]) -> u64
+extern fn embeddingKey(context: string) -> string
+extern fn embeddingScore(bits: u64) -> string
+
+fn read(values: string, mut output: u64[]) -> Result<u64> {
+    if values.len > 131072 { return failure("embedding too large") }
+    size = embeddingWords(json.parse(values)?, mut output)
+    if size == 0 { return failure("expected a nonzero finite vector of 1 to 4096 numbers") }
+    return success(size)
+}
+
+// Include the tenant and the model so changing either cannot reuse the
+// previous answer. Only a digest of the input appears in the cache key.
+fn cached(database: string, tenant: string, provider: string, model: string, input: string, ttl: u64) -> Result {
+    if tenant == "" || tenant.len > 128 || model.len > 128 || input.len > 131072 {
+        return failure("invalid embedding context")
+    }
+    key = "embedding:" + embeddingKey("[" + json.quote(tenant) + "," + json.quote(provider) +
+        "," + json.quote(model) + "," + json.quote(input) + "]")
+    return services.remember(database, key, ttl, fn[provider, model, input]() {
+        result = ai.embedWith(provider, model, input)?
+        buffer = array(4096)
+        read(result, mut buffer)?
+        return success(result)
+    })
+}
+
+fn cosine(a: u64[], b: u64[], size: u64) -> f64 {
+    dot = 0.0
+    left = 0.0
+    right = 0.0
+    for i in 0..size {
+        x = fromBits(a[i])
+        y = fromBits(b[i])
+        dot = dot + x * y
+        left = left + x * x
+        right = right + y * y
+    }
+    score = dot / sqrt(left * right)
+    if score > 1.0 { return 1.0 }
+    if score < -1.0 { return -1.0 }
+    return score
+}
+
+// Rank an already-authorized candidate set. Ties keep their input order.
+// Matching is exact cosine similarity, with no external index dependency.
+fn nearest(query: string, keys: stringVector, vectors: stringVector, limit: u64) -> Result {
+    if limit == 0 || limit > 100 || vectors.len != keys.len || vectors.len > 4096 {
+        return failure("invalid embedding candidates or limit")
+    }
+    queryWords = array(4096)
+    size = read(query, mut queryWords)?
+    candidate = array(4096)
+    indices = array(limit)
+    scores = array(limit)
+    count = 0
+    for i in 0..keys.len {
+        key = keys[i]
+        if key == "" || key.len > 512 { return failure("invalid embedding key") }
+        if read(vectors[i], mut candidate)? != size { return failure("embedding dimension mismatch") }
+        score = cosine(queryWords, candidate, size)
+        pos = count
+        while pos > 0 && score > fromBits(scores[pos - 1]) {
+            if pos < limit {
+                indices[pos] = indices[pos - 1]
+                scores[pos] = scores[pos - 1]
+            }
+            pos = pos - 1
+        }
+        if pos < limit {
+            indices[pos] = i
+            scores[pos] = floatBits(score)
+            if count < limit { count = count + 1 }
+        }
+    }
+    rows = stringVector()
+    for i in 0..count {
+        push(mut rows, "{\"key\":" + json.quote(keys[indices[i]]) + ",\"score\":" + embeddingScore(scores[i]) + "}")
+    }
+    return success("[" + joinText(rows, ",") + "]")
+}
+
+// One request per batch. A provider can return rows out of input order.
+// Validate the whole reply before exposing any item to the caller.
+fn batch(provider: string, model: string, inputs: stringVector, mut output: stringVector) -> Result<u64> {
+    gemini = provider == "gemini"
+    if (!gemini && provider != "openai") || !aiProviders.valid(provider, model) {
+        return failure("invalid embedding provider or model")
+    }
+    if inputs.len == 0 || inputs.len > 32 { return failure("expected 1 to 32 embedding inputs") }
+    rows = stringVector()
+    vectors = stringVector()
+    total = 0
+    for input in inputs {
+        if input == "" || input.len > 131072 { return failure("invalid embedding input") }
+        total = total + input.len
+        if total > 131072 { return failure("embedding batch too large") }
+        item = json.quote(input)
+        if gemini {
+            item = "{\"model\":" + json.quote("models/" + model) +
+                ",\"content\":{\"parts\":[{\"text\":" + item + "}]}}"
+        }
+        push(mut rows, item)
+        push(mut vectors, "")
+    }
+    contents = joinText(rows, ",")
+    payload = "{\"model\":" + json.quote(model) + ",\"input\":[" + contents + "]}"
+    route = "/embeddings"
+    field = "data"
+    if gemini {
+        route = "/models/" + model + ":batchEmbedContents"
+        payload = "{\"requests\":[" + contents + "]}"
+        field = "embeddings"
+    }
+    response = aiProviders.send(provider, route, payload, false)?
+    data = json.raw(httpClient.requireSuccess(response)?, field)?
+    extra = json.at(data, inputs.len)
+    if extra.ok { return failure("unexpected embedding count") }
+    scratch = array(4096)
+    dimension = 0
+    for i in 0..inputs.len {
+        row = json.at(data, i)?
+        slot = i
+        values = ""
+        if gemini {
+            values = json.raw(row, "values")?
+        } else {
+            index = json.raw(row, "index")?
+            slot = inputs.len
+            for j in 0..inputs.len {
+                if index == text(j) { slot = j }
+            }
+            values = json.raw(row, "embedding")?
+        }
+        if slot >= inputs.len || vectors[slot] != "" { return failure("invalid embedding index") }
+        size = read(values, mut scratch)?
+        if i > 0 && size != dimension { return failure("embedding dimension mismatch") }
+        dimension = size
+        vectors[slot] = values
+    }
+    for value in vectors { push(mut output, value) }
+    return success(vectors.len)
+}

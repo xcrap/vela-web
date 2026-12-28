@@ -3,7 +3,8 @@
 
 enum { maxBody = 512 * 1024, maxReply = 1024 * 1024 };
 
-static BOOL validOrigin(NSString *origin, BOOL testing) {
+// The helpers named VWSearch* are shared with orm_search_hosted.m.
+BOOL VWSearchOrigin(NSString *origin, BOOL testing) {
     BOOL loopback = testing && VWMatch(origin, @"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}");
     if (!loopback && !VWMatch(origin, @"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9][0-9]{0,4})?"))
         return NO;
@@ -20,7 +21,8 @@ static size_t appendChunk(char *ptr, size_t unit, size_t count, void *target) {
 
 // A fresh handle per request prevents authentication or cookies from crossing
 // origins. Never include request headers or provider error bodies in failures.
-static long transfer(NSString *url, NSString *key, NSString *ca, NSString *method, NSData *body, NSMutableData *data) {
+long VWSearchTransfer(NSString *url, NSArray<NSString *> *fields, NSString *ca, NSString *method, NSData *body,
+                      NSMutableData *data) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{ ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; });
@@ -28,8 +30,7 @@ static long transfer(NSString *url, NSString *key, NSString *ca, NSString *metho
     if (!curl) return 0;
     long status = 0;
     struct curl_slist *headers = NULL;
-    NSString *token = [@"Authorization: Bearer " stringByAppendingString:key];
-    for (NSString *header in @[token, @"Content-Type: application/json", @"Accept: application/json", @"Expect:"]) {
+    for (NSString *header in [fields arrayByAddingObject:@"Expect:"]) {
         struct curl_slist *next = curl_slist_append(headers, header.UTF8String);
         if (!next) goto done;
         headers = next;
@@ -64,12 +65,12 @@ static BOOL taskId(NSString *text) {
     return VWMatch(text, @"(?:0|[1-9][0-9]{0,9})") && text.longLongValue <= UINT32_MAX;
 }
 
-static BOOL integer(id value) {
+BOOL VWSearchInteger(id value) {
     return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
            !CFNumberIsFloatType((__bridge CFNumberRef)value);
 }
 
-static BOOL validKey(NSString *key) {
+BOOL VWSearchName(NSString *key) {
     return VWMatch(key, @"[A-Za-z0-9_-]{1,128}");
 }
 
@@ -81,8 +82,8 @@ static NSData *documents(NSString *value) {
     for (NSDictionary *row in rows) {
         if (![row isKindOfClass:NSDictionary.class]) return nil;
         id raw = row[@"id"];
-        NSString *key = integer(raw) ? [raw stringValue] : [raw isKindOfClass:NSString.class] ? raw : nil;
-        if (!validKey(key) || [keys containsObject:key]) return nil;
+        NSString *key = VWSearchInteger(raw) ? [raw stringValue] : [raw isKindOfClass:NSString.class] ? raw : nil;
+        if (!VWSearchName(key) || [keys containsObject:key]) return nil;
         [keys addObject:key];
     }
     return [NSJSONSerialization dataWithJSONObject:rows options:0 error:NULL];
@@ -95,7 +96,7 @@ static vx_result taskReply(NSDictionary *reply, NSString *index, NSString *reque
     NSNumber *uid = reply[field];
     NSString *status = reply[@"status"];
     id target = reply[@"indexUid"];
-    if (!integer(uid) || !taskId(uid.stringValue) || ![status isKindOfClass:NSString.class] ||
+    if (!VWSearchInteger(uid) || !taskId(uid.stringValue) || ![status isKindOfClass:NSString.class] ||
         (requested && (![requested isEqual:uid.stringValue] || ![target isEqual:index])) ||
         (!requested && target && target != NSNull.null && ![target isEqual:index]) ||
         ![@[@"enqueued", @"processing", @"succeeded", @"failed", @"canceled"] containsObject:status])
@@ -107,14 +108,17 @@ static vx_result taskReply(NSDictionary *reply, NSString *index, NSString *reque
 
 static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_t offset, uint64_t limit) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
+    // Another selected provider never receives or unlocks Meilisearch credentials.
+    NSString *provider = env[@"VELA_SEARCH_PROVIDER"];
+    if (provider && ![provider isEqual:@"meilisearch"]) return vx_error("Invalid VELA_SEARCH_PROVIDER");
     NSString *origin = env[@"VELA_MEILI_ENDPOINT"];
     NSString *ca = env[@"VELA_MEILI_CA"];
     BOOL search = [op isEqual:@"search"], task = [op isEqual:@"task"];
     NSString *key = search && env[@"VELA_MEILI_SEARCH_KEY"] ? env[@"VELA_MEILI_SEARCH_KEY"] : env[@"VELA_MEILI_API_KEY"];
-    if (!validOrigin(origin, [env[@"VELA_ENV"] isEqual:@"testing"]) ||
+    if (!VWSearchOrigin(origin, [env[@"VELA_ENV"] isEqual:@"testing"]) ||
         (ca.length && !ca.isAbsolutePath) || !VWMatch(key, @"[!-~]{1,4096}"))
         return vx_error("Invalid VELA_MEILI configuration");
-    if (!validKey(index)) return vx_error("Invalid search index");
+    if (!VWSearchName(index)) return vx_error("Invalid search index");
     NSString *base = [NSString stringWithFormat:@"%@/indexes/%@", origin, index];
     NSString *url, *method;
     NSData *body = nil;
@@ -130,7 +134,7 @@ static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_
         url = [NSString stringWithFormat:@"%@/tasks/%@", origin, value];
         method = @"GET";
     } else if ([op isEqual:@"delete"]) {
-        if (!validKey(value)) return vx_error("Invalid search document ID");
+        if (!VWSearchName(value)) return vx_error("Invalid search document ID");
         url = [NSString stringWithFormat:@"%@/documents/%@", base, value];
         method = @"DELETE";
     } else if ([op isEqual:@"update"] || [op isEqual:@"replace"]) {
@@ -141,7 +145,9 @@ static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_
     } else return vx_error("Invalid search operation");
     if (body.length > maxBody) return vx_error("Search body exceeds 512 KiB");
     NSMutableData *data = [NSMutableData data];
-    long code = transfer(url, key, ca, method, body, data);
+    NSArray *headers = @[[@"Authorization: Bearer " stringByAppendingString:key], @"Content-Type: application/json",
+                         @"Accept: application/json"];
+    long code = VWSearchTransfer(url, headers, ca, method, body, data);
     if (!code) return vx_error("Search transport failed or response exceeded 1 MiB");
     if (code != (search || task ? 200 : 202))
         return vx_error([NSString stringWithFormat:@"Search service returned HTTP %ld", code].UTF8String);

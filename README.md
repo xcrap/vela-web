@@ -2,7 +2,7 @@
 
 Vela Web runs full MVC applications on Apple Silicon and [GNU/Linux ARM64](LINUX.md). Routes, middleware, models, validation, templates and jobs live in `.vel` files. The [starter notebook](starter/) has a shared notes feed, a JSON API, account registration and private binary uploads. The native HTTP listener dispatches each handler to a supervised worker. The supervisor replaces a failed worker and returns a generic error if headers have not been sent. A failing stream closes early.
 
-See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable guides](https://xcrap.github.io/vela/web/docs/). For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The reference deployment runs behind a trusted HTTPS proxy on one host. The full framework, portable and concurrent starters have integration tests on both platforms. The framework is still under development.
+See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable guides](https://xcrap.github.io/vela/docs/web/). For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The reference deployment runs behind a trusted HTTPS proxy on one host. The full framework, portable and concurrent starters have integration tests on both platforms. The framework is still under development.
 
 ## Choose the application
 
@@ -49,20 +49,20 @@ The checked-in [framework starter](starter/) runs in place too. From `packages/v
 | [Web CLI](docs/commands.md) | Common source, testing and deployment commands |
 | [Running a release](docs/deployment.md) | Build, migration, TLS proxy, supervision, health, error isolation and recovery |
 | [Resources and tools](docs/tooling.md) | Checked route handlers, generated controllers, local inspector, API reference and clients, framework upgrades |
-| [Providers and services](docs/providers.md) | Typed service injection, service lifetimes, pinned HTTPS catalogs, locked file hashes and update plans |
-| [Install a remote package](docs/registry.md) | Add the reading time module from the public catalog, verify its lock and test a route |
+| [Providers and services](docs/providers.md) | Typed service injection, service lifetimes, private HTTPS catalogs, pinned digests, offline installs and update plans |
+| [Install a remote package](docs/registry.md) | Add the reading time module from the public catalog, test a route and restore the module offline |
 | [Teams](docs/teams.md) | Owner, admin and member roles, invitations, invoices, jobs and private uploads |
 | [SQLite recovery](docs/snapshots.md) | Consistent snapshots, integrity checks and restoration to a fresh path |
-| [Application development](docs/development.md) | Package discovery, typed callbacks, OpenAPI, request scope, commands and cancellable async HTTP handlers |
+| [Application development](docs/development.md) | Package discovery, typed callbacks, OpenAPI, request scope, commands, cancellable HTTP handlers and parallel Vela providers |
 | [Frontend starters](docs/frontend.md) | Inertia with React, Vue or Svelte, server rendering, deferred props and translation catalogs |
-| [Testing](docs/testing.md) | Parallel HTTP fixtures, named sessions, database checks, uploads, browser actions, route and source coverage, LCOV and CI |
-| [Dates and strings](docs/utilities.md) | Formatting, time zones, test clocks, deterministic lottery draws, Unicode and identifiers |
+| [Testing](docs/testing.md) | Parallel HTTP fixtures, named sessions, database checks, uploads, browser actions, route, line and branch coverage, LCOV and CI |
+| [Dates and strings](docs/utilities.md) | Formatting, time zones, test clocks, deterministic lottery draws, Unicode, identifiers and synthetic fixtures |
 | [Logging](docs/logging.md) | Application events, levels, request context and redaction |
 | [HTTP and views](docs/http.md) | Wildcards, nested resources, middleware, query parameters, cookies, validation rules, escaped templates, uploads, streamed responses and WebSockets |
 | [Accounts](docs/auth.md) | Browser sessions, CSRF, permissions, API tokens, throttling, authenticator apps, linked social accounts, recovery, signed URLs and encryption |
 | [Models and databases](docs/database.md) | Queries, relationship filters, atomic upserts, pagination and choosing SQLite, PostgreSQL, MySQL or MariaDB |
-| [Cloud files](docs/cloud.md) | Signed S3-compatible multipart uploads and bounded downloads |
-| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis, SMTP, Resend, Postmark, Slack, SMS, the HTTPS client, streamed AI responses and provider failover |
+| [Cloud files](docs/cloud.md) | S3-compatible multipart uploads, signed temporary URLs and streaming downloads |
+| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis Cluster, SQS, mail, Slack, SMS, HTTPS, model streams, vectors and media |
 
 A new project contains editable sibling modules. For example, put the following inside `dispatch` in [main.vel](starter/main.vel) before the final `routes.finish` call.
 

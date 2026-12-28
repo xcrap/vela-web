@@ -184,7 +184,7 @@ Use `storage.save(owner, field)`, `storage.storedFiles(owner)`, `storage.downloa
 
 When a client upgrades `GET /ws/notes`, `web.socket("notes")` subscribes it to a process-local channel. The starter publishes `{"event":"created"}` after a successful insert. `web.broadcast(channel, message)` returns the number of subscribers reached. Protect private channels before returning the socket response.
 
-The [WebSocket adapter](../native/socket.m) implements the [RFC 6455 handshake and text framing](https://www.rfc-editor.org/rfc/rfc6455.html). It supports masked text fragments, ping, pong and close. A client's text echoes only to that client. Only server handlers publish to a channel. Text input is limited to 16 KiB, with a 60-second socket receive timeout. All workers publish through their supervisor. Subscribers survive an application worker crash. The optional broker forwards events to other supervisors.
+The [WebSocket adapter](../native/socket.m) implements the [RFC 6455 handshake and text framing](https://www.rfc-editor.org/rfc/rfc6455.html). It supports masked text fragments, ping, pong and close. On a plain socket, text echoes only to its sender and only server handlers publish to the channel. Text input is limited to 16 KiB, with a 60-second socket receive timeout. All workers publish through their supervisor. Subscribers survive an application worker crash. The optional broker forwards events to other supervisors.
 
 `GET /ws/team` requires sign-in. `web.presence("team", memberId)` joins the account to a room. Membership changes emit `{"event":"presence","members":["1","2"]}`. Duplicate tabs count once. `web.publish(channel, text)` returns a `Result` with the local delivery count or a delivery error. `web.broadcast` returns zero on failure.
 
@@ -196,7 +196,45 @@ The starter accepts [Channels protocol 7](https://pusher.com/docs/channels/libra
 
 The public `notes` channel receives `note.created` after an insert. See [channels.vel](../starter/channels.vel) for `channels.send(room, event, json)`. Signed-in users can subscribe to `private-team` or `presence-team` via `POST /broadcasting/auth`. Pass the session's `X-CSRF-Token` or a bearer credential with the subscription request. Signatures cover the socket, channel and any presence identity. Authorization happens at subscription time. Closing a login session does not close existing sockets automatically.
 
-The server supports subscribe, unsubscribe, ping, pong, server events and membership deltas. It limits each socket to 16 subscriptions and 20 incoming application frames per second. It has no client-published events, encrypted-channel protocol, multi-app key registry, HTTP publishing API or fallback polling transport.
+Use `channels.toOthers("notes", "note.updated", data)` to exclude the tab that made an HTTP request. Echo sends its socket ID in `X-Socket-ID`. Without that header all subscribers receive the event. An invalid ID returns a failure. Only use this header to select recipients, never to prove identity.
+
+### Client events
+
+Client events are off by default. To let a subscribed client send a typing indicator, set `VELA_PUSHER_CLIENT_EVENTS=1` on the server. An Echo client can then call `channel.whisper("typing", {active: true})` on a private or presence channel. The server verifies the subscription and forwards the `client-typing` event to other sockets on that channel. For presence events it supplies the signed member ID. Treat the payload as untrusted. A public subscription cannot send a whisper.
+
+Each socket has up to 16 channel subscriptions and 20 incoming application frames per second. At most 10 of those frames can publish client events in any one-second window. Event data is limited to 10 KiB. Use a WebSocket transport with TLS in production. Encrypted-channel payloads and polling fallback are unsupported.
+
+### Separate applications
+
+Give the primary app a `VELA_PUSHER_APP_ID` to enable the [signed HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/). Configure additional keys in `VELA_PUSHER_APPS` as a JSON object. Each key maps to an object with a string `id`, a random `secret` of at least 32 bytes and an optional `client_events` boolean. IDs and keys each use 1–64 letters, digits, hyphens or underscores. The listener rejects duplicate keys, IDs or secrets and accepts up to 16 apps including the primary one. Keep secrets in server configuration and restart the listener after changing them.
+
+Subscriptions, presence, user identities and publishing are scoped to one app. Select the key using server-side authorization policy. For example, inside a route that has already checked access to the support app, use `channels.authorizeFor(request, "support")`. Publish with `channels.sendTo("support", "private-team", "ticket.closed", data, "")`. The final argument can hold a socket ID to exclude. An empty first argument selects the primary app.
+
+### Signed-in sockets
+
+Channel authorization grants access to a room. To grant a separate user identity, add this route and point the client's user authentication endpoint at it. Supply the same session and CSRF token or bearer credential as for channel authorization.
+
+```vela
+r = router.post(r, "/broadcasting/user-auth")
+if r.matched { return channels.identify(request, "") }
+```
+
+When a client calls `pusher.signin()`, the server signs the account ID and socket ID. Use `channels.sendUser("", "42", "inbox.updated", data)` to notify all connected tabs signed in as user 42. A presence subscription alone does not grant this access.
+
+### Signed HTTP requests
+
+Use a Channels server SDK configured with the app ID, key, secret and the listener's external HTTPS origin. The [integration tests](../test_pusher.py) also show how to sign a request directly. The listener checks the HMAC-SHA256 signature, timestamp within 600 seconds and the protocol's `body_md5` digest of the exact JSON request bytes. A signed request can be replayed within that window. Keep query strings out of proxy logs.
+
+| Method and path under `/apps/{id}` | Behavior |
+| --- | --- |
+| `POST /events` | Send a named event with a string `data` field to one `channel` or up to 100 `channels`. An optional `socket_id` excludes one connection. |
+| `POST /batch_events` | Validate a `batch` of up to ten single-channel events before publishing any of them. |
+| `GET /channels` | List occupied rooms, optionally restricted by `filter_by_prefix`. |
+| `GET /channels/{room}` | Return occupancy. Set `info=subscription_count` to count sockets. Presence queries can also request `user_count` for distinct members. |
+| `GET /channels/{room}/users` | List distinct IDs subscribed to a presence room. |
+| `POST /users/{id}/terminate_connections` | Close signed-in sockets for this user. Revoke their credentials separately to prevent reconnection. |
+
+The HTTP body limit of 16 KiB also applies to batches. A transport failure can leave a partially delivered batch. The listener reports uncertain delivery and never retries a publish. With Redis, remote inventory snapshots refresh about once per second and expire after ten seconds. Configure identical application keys on all listeners and upgrade them together because the broker now scopes topics by app key.
 
 ## Limits
 

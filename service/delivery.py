@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 
 from . import mail_http
 
-MAILBOX = r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+"
+MAILBOX = mail_http.MAILBOX
 
 
 class DeliveryError(Exception):
@@ -69,6 +69,27 @@ def post(endpoint, context, body, headers, limit=0):
         conn.close()
 
 
+def compose(row, mail, sender):
+    """Build headers from checked fields only. Bcc recipients appear in the SMTP envelope, never in a header."""
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = sender, ", ".join(mail["to"]), mail["subject"]
+    for header, key in (("Cc", "cc"), ("Reply-To", "reply_to")):
+        if mail[key]:
+            message[header] = ", ".join(mail[key])
+    message["Date"] = formatdate(row["created_at"], usegmt=True)
+    message["Message-ID"] = f"<{row['envelope']}@{sender.rsplit('@', 1)[-1]}>"
+    if mail["text"] or not mail["html"]:
+        message.set_content(mail["text"])
+        if mail["html"]:
+            message.add_alternative(mail["html"], subtype="html")
+    else:
+        message.set_content(mail["html"], subtype="html")
+    for name, kind, data in mail["attachments"]:
+        major, minor = kind.split("/")
+        message.add_attachment(data, maintype=major, subtype=minor, filename=name)
+    return message
+
+
 def smtp_sender():
     host, sender = os.getenv("VELA_SMTP_HOST"), os.getenv("VELA_MAIL_FROM")
     user, password = os.getenv("VELA_SMTP_USER"), os.getenv("VELA_SMTP_PASSWORD")
@@ -77,26 +98,24 @@ def smtp_sender():
         raise ValueError("Set VELA_SMTP_HOST, VELA_MAIL_FROM and optional TLS port and login pair")
     context = tls("VELA_SMTP_CA")
 
-    def send(row):
-        recipient = row["recipient"]
-        if not all(re.fullmatch(MAILBOX, a) for a in (sender, recipient)):
+    def send(row, mail):
+        if not re.fullmatch(MAILBOX, sender):
             raise DeliveryError("failed")
-        message = EmailMessage()
-        message["From"], message["To"], message["Subject"] = sender, recipient, row["subject"]
-        message["Date"] = formatdate(row["created_at"], usegmt=True)
-        message["Message-ID"] = f"<{row['envelope']}@{sender.rsplit('@', 1)[-1]}>"
-        message.set_content(row["body"])
+        message = compose(row, mail, sender)
+        recipients = mail["to"] + mail["cc"] + mail["bcc"]
         submitted = False
         smtp = None
+        refused = {}
         try:
             smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=15)
             if user:
                 smtp.login(user, password)
             submitted = True
-            smtp.send_message(message, from_addr=sender, to_addrs=[recipient])
+            refused = smtp.send_message(message, from_addr=sender, to_addrs=recipients)
         except smtplib.SMTPRecipientsRefused as exc:
-            code = exc.recipients.get(recipient, (500,))[0]
-            raise DeliveryError("retry" if 400 <= code < 500 else "failed") from None
+            # Nothing was accepted. Retry only when every refusal was temporary.
+            codes = [reply[0] for reply in exc.recipients.values()]
+            raise DeliveryError("retry" if codes and all(400 <= code < 500 for code in codes) else "failed") from None
         except smtplib.SMTPResponseException as exc:
             raise DeliveryError("retry" if 400 <= exc.smtp_code < 500 else "failed") from None
         except OSError:
@@ -109,6 +128,9 @@ def smtp_sender():
                     smtp.quit()
                 except OSError:
                     smtp.close()
+        if refused:
+            # The relay accepted the other recipients, so the message is never submitted again.
+            print(f"Outbox {row['id']} mail smtp refused {len(refused)} recipient(s)", flush=True)
     return send
 
 
@@ -126,8 +148,8 @@ def provider_sender(name):
         raise ValueError("Set VELA_POSTMARK_STREAM to a message stream ID")
     context = tls(prefix + "_CA")
 
-    def send(row):
-        headers, body = mail_http.request(name, row, sender, key, stream)
+    def send(row, mail):
+        headers, body = mail_http.request(name, row, mail, sender, key, stream)
         state = mail_http.outcome(name, *post(endpoint, context, body, headers, mail_http.REPLY_LIMIT))
         if state != "sent":
             raise DeliveryError(state)
@@ -142,11 +164,14 @@ def mail_sender():
     senders = [(name, smtp_sender() if name == "smtp" else provider_sender(name)) for name in chain]
 
     def send(row):
-        if not re.fullmatch(MAILBOX, row["recipient"]):
-            raise DeliveryError("failed")
+        # Check the whole message once, before any provider is contacted.
+        try:
+            mail = mail_http.message(row)
+        except (TypeError, ValueError, RecursionError):
+            raise DeliveryError("failed") from None
         for index, (name, attempt) in enumerate(senders, 1):
             try:
-                attempt(row)
+                attempt(row, mail)
                 return name
             except SetupError:
                 print(f"Outbox {row['id']} mail {name} unreachable", flush=True)
@@ -204,17 +229,19 @@ def recover(db):
 
 
 def claim(db, channel, number):
+    # The mail worker also owns the version 1 envelopes written by starter/mail.vel.
+    kinds = (channel, mail_http.VERSIONED if channel == "mail" else channel)
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.row_factory = sqlite3.Row
         if number is not None:
-            row = db.execute("""SELECT * FROM _vx_mail WHERE id=? AND channel=?
-                                AND state IN ('pending','private','failed')""", (number, channel)).fetchone()
+            row = db.execute("""SELECT * FROM _vx_mail WHERE id=? AND channel IN (?,?)
+                                AND state IN ('pending','private','failed')""", (number, *kinds)).fetchone()
             if not row:
                 raise ValueError("Expected a pending or failed mail ID")
         else:
-            row = db.execute("""SELECT * FROM _vx_mail WHERE channel=? AND state IN ('pending','private')
-                                AND next_at<=unixepoch() ORDER BY id LIMIT 1""", (channel,)).fetchone()
+            row = db.execute("""SELECT * FROM _vx_mail WHERE channel IN (?,?) AND state IN ('pending','private')
+                                AND next_at<=unixepoch() ORDER BY id LIMIT 1""", kinds).fetchone()
         if row:
             db.execute("""UPDATE _vx_mail SET state='sending',attempts=attempts+1,next_at=unixepoch()+120
                           WHERE id=?""", (row["id"],))

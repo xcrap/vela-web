@@ -31,6 +31,7 @@ int VWDeferred(VWRequest *request, uint64_t deadline);
 void VWDrainDeferred(void);
 NSDictionary *VWResponseTicket(NSDictionary *message);
 void VWEnterResponseHandler(unsigned int seconds);
+void VWEnableAwait(unsigned int seconds);
 NSDictionary *VWRunDeferredTask(NSDictionary *task, NSString *database, uint64_t deadline,
                                 BOOL (^cancelled)(void));
 int VWCallHandler(VWRequest *request);

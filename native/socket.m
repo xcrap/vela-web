@@ -42,7 +42,14 @@ uint64_t vx_ext_broadcast(const char *channel, const char *message) {
 
 vx_result vx_ext_publish(const char *channel, const char *message) {
     if (!VWCurrent()) return vx_error("Publishing requires a request");
-    uint64_t count = VWBroadcast(@(channel), @(message));
+    NSString *topic = @(channel);
+    // Translate the default application topic used by pre-registry scaffolds.
+    if ([topic hasPrefix:@"pusher:"] && VWPusherChannel([topic substringFromIndex:7])) {
+        VWPusherApp *app = VWPusherAppForKey(@"");
+        if (!app) return vx_error("Channels unavailable");
+        topic = [app topic:[topic substringFromIndex:7] excluding:nil];
+    }
+    uint64_t count = VWBroadcast(topic, @(message));
     if (count == UINT64_MAX) return vx_error("Broadcast unavailable");
     NSString *delivered = @(count).stringValue;
     return vx_ok(delivered.UTF8String, delivered.length);
@@ -67,6 +74,19 @@ NSDictionary *VWLocalMembers(void) {
     return rooms;
 }
 
+NSArray *VWLocalSubscriptions(void) {
+    NSMutableArray *rows = [NSMutableArray array];
+    NSArray *clients;
+    @synchronized (subscribers()) { clients = subscribers().allObjects; }
+    for (VWSubscriber *client in clients) {
+        if (!client.channels) continue;
+        @synchronized (client) {
+            if (client.fd >= 0) [rows addObject:client.channels.subscriptions];
+        }
+    }
+    return rows;
+}
+
 void VWCloseSockets(void) {
     @synchronized (subscribers()) {
         for (VWSubscriber *c in subscribers()) {
@@ -83,6 +103,15 @@ uint64_t VWPublish(NSString *channel, NSString *message) {
     for (VWSubscriber *client in clients) {
         if (client.channels) {
             @synchronized (client) {
+                if ([client.channels terminate:channel]) {
+                    int fd = client.fd;
+                    uint16_t code = htons(4009);
+                    if (sendFrame(client, 8, [NSData dataWithBytes:&code length:2])) {
+                        shutdown(fd, SHUT_RDWR);
+                        count++;
+                    }
+                    continue;
+                }
                 for (NSData *frame in [client.channels delivery:channel message:message])
                     if (sendFrame(client, 1, frame)) count++;
             }
@@ -135,12 +164,18 @@ static uint16_t listenFrames(VWSubscriber *client, int fd) {
             [message appendData:part];
             if (last) {
                 if (![[NSString alloc] initWithData:message encoding:NSUTF8StringEncoding]) return 1007;
-                // Echo only to the sender. Only a Vela handler can publish.
                 if (client.channels) {
+                    NSDictionary *broadcast = nil;
                     @synchronized (client) {
-                        NSData *reply = [client.channels receive:message];
+                        NSData *reply = [client.channels receive:message broadcast:&broadcast];
                         if (!reply) return 1008;
                         if (reply.length && !sendFrame(client, 1, reply)) return 0;
+                    }
+                    // Never hold the sender's lock while locking a peer.
+                    if (broadcast) {
+                        uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 3ULL * NSEC_PER_SEC;
+                        if (VWDistribute(broadcast[@"topic"], broadcast[@"message"], deadline) == UINT64_MAX)
+                            return 1011;
                     }
                 } else if (!sendFrame(client, 1, message)) return 0;
                 message = nil;
@@ -166,7 +201,11 @@ BOOL VWUpgrade(VWRequest *r) {
         "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %@\r\n\r\n", accept];
     VWSubscriber *client = [VWSubscriber new];
     if ([r.format isEqual:@"channels"]) {
-        client.channels = [VWChannels new];
+        // Old scaffolds passed a constant payload for the primary app.
+        NSString *key = [r.payload isEqual:@"connected"] ? r.path.lastPathComponent : r.payload;
+        VWPusherApp *app = VWPusherAppForKey(key);
+        if (!app) return NO;
+        client.channels = [[VWChannels alloc] initWithApp:app];
     } else if ([r.format isEqual:@"presence"]) {
         id data = [NSJSONSerialization JSONObjectWithData:VWUTF8(r.payload) options:0 error:NULL];
         if (![data isKindOfClass:NSDictionary.class] || ![data[@"channel"] isKindOfClass:NSString.class] ||
@@ -176,7 +215,7 @@ BOOL VWUpgrade(VWRequest *r) {
         client.member = data[@"id"];
     } else {
         if ([r.payload hasPrefix:@"presence:"] || [r.payload hasPrefix:@"pusher:"] ||
-            [r.payload hasPrefix:@"members:"]) return NO;
+            [r.payload hasPrefix:@"members:"] || [r.payload hasPrefix:@"terminate:"]) return NO;
         client.channel = r.payload;
     }
     client.fd = r.fd;

@@ -1,0 +1,88 @@
+import faker
+import json
+
+// Invented combinations. A real place or business may share a name by chance.
+fn streetNames() -> string {
+    return "[\"Oak\",\"Harbor\",\"Mill\",\"Chapel\",\"Station\",\"Garden\",\"Orchard\",\"Lake\"," +
+        "\"Bridge\",\"Market\",\"Church\",\"Park\",\"Hill\",\"River\",\"Cedar\",\"Maple\"]"
+}
+
+fn streetKinds() -> string { return "[\"Street\",\"Avenue\",\"Road\",\"Lane\",\"Way\",\"Drive\",\"Place\",\"Court\"]" }
+
+fn cityStarts() -> string {
+    return "[\"Ash\",\"Bright\",\"Clear\",\"Fair\",\"Green\",\"Lake\",\"Mill\",\"North\"," +
+        "\"Oak\",\"Red\",\"Silver\",\"Stone\",\"West\",\"Elm\",\"East\",\"Spring\"]"
+}
+
+fn cityEnds() -> string { return "[\"ford\",\"field\",\"haven\",\"port\",\"ton\",\"bury\",\"dale\",\"wood\",\"view\",\"brook\"]" }
+
+fn regions() -> string {
+    return "[\"Alder County\",\"Bay County\",\"Cedar County\",\"Delta County\",\"Elm County\"," +
+        "\"Fern County\",\"Glen County\",\"Hollow County\"]"
+}
+
+fn countries() -> string {
+    return "[\"Portugal\",\"Spain\",\"Ireland\",\"Canada\",\"Brazil\",\"Japan\",\"Norway\",\"New Zealand\"]"
+}
+
+fn companyStarts() -> string {
+    return "[\"Atlas\",\"Beacon\",\"Cobalt\",\"Harbor\",\"Juniper\",\"Keystone\",\"Lumen\",\"Meridian\"," +
+        "\"Northgate\",\"Orchid\",\"Pioneer\",\"Quarry\",\"Riverside\",\"Summit\",\"Tidewater\",\"Willow\"]"
+}
+
+fn industries() -> string {
+    return "[\"Analytics\",\"Bakery\",\"Builders\",\"Consulting\",\"Design\",\"Foods\",\"Health\",\"Labs\"," +
+        "\"Logistics\",\"Media\",\"Outfitters\",\"Robotics\",\"Software\",\"Studios\",\"Systems\",\"Travel\"]"
+}
+
+fn companySuffixes() -> string { return "[\"Co.\",\"Group\",\"Inc.\",\"Ltd.\",\"LLC\",\"Partners\"]" }
+fn levels() -> string { return "[\"Junior\",\"Associate\",\"Senior\",\"Lead\",\"Staff\",\"Principal\"]" }
+
+fn areas() -> string {
+    return "[\"Product\",\"Data\",\"Platform\",\"Marketing\",\"Finance\",\"Support\",\"Security\",\"Operations\"]"
+}
+
+fn roles() -> string {
+    return "[\"Engineer\",\"Designer\",\"Analyst\",\"Manager\",\"Specialist\",\"Coordinator\",\"Consultant\",\"Architect\"]"
+}
+
+fn street(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 40)
+    return success(text(1 + faker.sample(row, 0) % 1999) + " " + faker.pick(row, 1, streetNames())? + " " +
+        faker.pick(row, 2, streetKinds())?)
+}
+
+fn city(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 41)
+    return success(faker.pick(row, 0, cityStarts())? + faker.pick(row, 1, cityEnds())?)
+}
+
+fn region(seed: u64, index: u64) -> Result { return faker.pick(faker.draw(seed, index, 42), 0, regions()) }
+
+// Five digits without a leading zero.
+fn postcode(seed: u64, index: u64) -> string { return text(10000 + faker.draw(seed, index, 43) % 90000) }
+
+fn country(seed: u64, index: u64) -> Result { return faker.pick(faker.draw(seed, index, 44), 0, countries()) }
+
+// Each field equals the matching single-value helper for the same seed and index.
+fn address(seed: u64, index: u64) -> Result {
+    return success("{\"street\":" + json.quote(street(seed, index)?) +
+        ",\"city\":" + json.quote(city(seed, index)?) +
+        ",\"region\":" + json.quote(region(seed, index)?) +
+        ",\"postcode\":" + json.quote(postcode(seed, index)) +
+        ",\"country\":" + json.quote(country(seed, index)?) + "}")
+}
+
+fn company(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 45)
+    return success(faker.pick(row, 0, companyStarts())? + " " + faker.pick(row, 1, industries())? + " " +
+        faker.pick(row, 2, companySuffixes())?)
+}
+
+fn department(seed: u64, index: u64) -> Result { return faker.pick(faker.draw(seed, index, 46), 0, areas()) }
+
+fn jobTitle(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 47)
+    return success(faker.pick(row, 0, levels())? + " " + faker.pick(row, 1, areas())? + " " +
+        faker.pick(row, 2, roles())?)
+}

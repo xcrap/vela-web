@@ -106,6 +106,48 @@ fn read(input: string) -> Result {
         self.assertEqual(file["lines"]["10"], 0)
         self.assertEqual([edge["hits"] for edge in file["branches"] if edge["line"] == 9], [0, 0])
 
+    def test_extended_branches_preserve_evaluation_and_typed_payloads(self):
+        module = '''fn label(name: string) -> string {
+    value = count(name)
+    if value.ok { return "high" }
+    return "other"
+}
+fn valid(check: Result<bool>) -> Result<bool> {
+    return success(check?)
+}
+fn count(name: string) -> Result<u64> {
+    size = 0
+    for byte in name {
+        if (byte == 80 || byte == 70) && size == 0 { size = size + 1 }
+    }
+    for i in 0..size { size = size + i }
+    chosen = valid(success(name == "Pico"))
+    if !chosen? { return failure("not selected") }
+    return success(size)
+}
+'''
+        (self.app / "island.vel").write_text(module)
+        self.cli("suite", "--source-file", "island.vel", "--source-coverage", self.report, "--all-branches")
+        edges = json.loads(self.report.read_text())["files"]["island.vel"]["branches"]
+        for kind, counts in [("for", [10, 2, 2, 2]), ("&&", [2, 8]), ("||", [1, 9]), ("?", [2, 0, 2, 0])]:
+            self.assertEqual([edge["hits"] for edge in edges if edge["kind"] == kind], counts, kind)
+
+    def test_extended_propagation_counts_success_and_failure(self):
+        module = r'''import json
+fn label(name: string) -> string {
+    result = extract(name)
+    if result.ok { return "high" }
+    return "other"
+}
+fn extract(name: string) -> Result {
+    return success(json.getString("{\"Pico\":\"peak\"}", name)?)
+}
+'''
+        (self.app / "island.vel").write_text(module)
+        self.cli("suite", "--source-file", "island.vel", "--source-coverage", self.report, "--all-branches")
+        edges = json.loads(self.report.read_text())["files"]["island.vel"]["branches"]
+        self.assertEqual([edge["hits"] for edge in edges if edge["kind"] == "?"], [1, 1])
+
     def test_closure_and_file_selection(self):
         source = self.app / "island.vel"
         source.rename(self.app / "labels.vel")

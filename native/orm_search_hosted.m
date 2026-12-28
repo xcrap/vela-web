@@ -1,0 +1,158 @@
+#import "transport.h"
+
+// Algolia and Typesense adapters. ormsearch.vel maps records and reads replies.
+// This file owns origins, keys, index prefixes and the write guards.
+// Defined in orm_search.m.
+BOOL VWSearchOrigin(NSString *origin, BOOL testing);
+BOOL VWSearchName(NSString *key);
+BOOL VWSearchInteger(id value);
+long VWSearchTransfer(NSString *url, NSArray<NSString *> *fields, NSString *ca, NSString *method, NSData *body,
+                      NSMutableData *data);
+
+enum { hostedBody = 512 * 1024 };
+
+static NSString *documentKey(id value) {
+    if (VWSearchInteger(value)) value = [value stringValue];
+    return [value isKindOfClass:NSString.class] && VWSearchName(value) ? value : nil;
+}
+
+// Forward object upserts only. Index clears, deletions and other batch actions
+// never leave the process, and each objectID must equal the record's own id.
+static NSData *algoliaBatch(NSString *value, NSString *action) {
+    NSDictionary *input = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
+    NSArray *requests = [input isKindOfClass:NSDictionary.class] && input.count == 1 ? input[@"requests"] : nil;
+    if (![requests isKindOfClass:NSArray.class] || !requests.count || requests.count > 100) return nil;
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *item in requests) {
+        NSDictionary *record = [item isKindOfClass:NSDictionary.class] && item.count == 2 &&
+                               [item[@"action"] isEqual:action] ? item[@"body"] : nil;
+        NSString *key = [record isKindOfClass:NSDictionary.class] ? record[@"objectID"] : nil;
+        if (![key isKindOfClass:NSString.class] || ![documentKey(record[@"id"]) isEqual:key] ||
+            [seen containsObject:key])
+            return nil;
+        [seen addObject:key];
+    }
+    return [NSJSONSerialization dataWithJSONObject:input options:0 error:NULL];
+}
+
+// Typesense imports JSON Lines. Reserialize each checked record onto one line.
+static NSData *typesenseLines(NSString *value) {
+    NSArray *rows = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
+    if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 100) return nil;
+    NSMutableData *lines = [NSMutableData data];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *row in rows) {
+        NSString *key = [row isKindOfClass:NSDictionary.class] ? row[@"id"] : nil;
+        NSData *line = [key isKindOfClass:NSString.class] && VWSearchName(key) && ![seen containsObject:key] ?
+                           [NSJSONSerialization dataWithJSONObject:row options:0 error:NULL] : nil;
+        if (!line) return nil;
+        [seen addObject:key];
+        if (lines.length) [lines appendBytes:"\n" length:1];
+        [lines appendData:line];
+    }
+    return lines;
+}
+
+// Each provider reads only its own variables. Searches use the search key and
+// everything else uses the write key, with no fallback between the two.
+static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSString *value, uint64_t offset,
+                        uint64_t limit) {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    BOOL algolia = [provider isEqual:@"algolia"], search = [op isEqual:@"search"];
+    if (!(algolia || [provider isEqual:@"typesense"]) || ![env[@"VELA_SEARCH_PROVIDER"] isEqual:provider])
+        return vx_error("Invalid VELA_SEARCH_PROVIDER");
+    NSString *prefix = algolia ? @"VELA_ALGOLIA_" : @"VELA_TYPESENSE_";
+    NSString *role = search ? @"SEARCH_KEY" : @"WRITE_KEY";
+    NSString *key = env[[prefix stringByAppendingString:role]];
+    NSString *other = env[[prefix stringByAppendingString:search ? @"WRITE_KEY" : @"SEARCH_KEY"]];
+    NSString *ca = env[[prefix stringByAppendingString:@"CA"]];
+    NSString *scope = env[[prefix stringByAppendingString:@"INDEX_PREFIX"]] ?: @"";
+    NSString *origin = env[[prefix stringByAppendingString:@"ENDPOINT"]];
+    NSString *app = env[@"VELA_ALGOLIA_APP_ID"], *problem = nil;
+    if (!VWMatch(key, @"[!-~]{1,4096}") || [key isEqual:other]) problem = role;
+    else if (ca.length && !ca.isAbsolutePath) problem = @"CA";
+    else if (scope.length && !VWMatch(scope, @"[A-Za-z0-9_-]{1,64}")) problem = @"INDEX_PREFIX";
+    else if (algolia && !VWMatch(app, @"[A-Za-z0-9]{1,32}")) problem = @"APP_ID";
+    else {
+        if (algolia && !origin)
+            origin = [NSString stringWithFormat:@"https://%@%@.algolia.net", app.lowercaseString, search ? @"-dsn" : @""];
+        if (!VWSearchOrigin(origin, NO)) problem = @"ENDPOINT";
+    }
+    if (problem) return vx_error([NSString stringWithFormat:@"Invalid %@%@", prefix, problem].UTF8String);
+    if (!VWSearchName(index) || scope.length + index.length > 128) return vx_error("Invalid search index");
+    NSString *target = [scope stringByAppendingString:index];
+    NSString *base = [origin stringByAppendingFormat:@"%@%@", algolia ? @"/1/indexes/" : @"/collections/", target];
+    NSString *url, *method = @"POST", *type = @"application/json";
+    NSData *body = nil;
+    BOOL merge = [op isEqual:@"update"];
+    if (search) {
+        if (!limit || limit > 100 || offset > 1000000 || VWUTF8(value).length > 4096)
+            return vx_error("Invalid search query, limit or offset");
+        NSDictionary *request;
+        if (algolia) {
+            url = [base stringByAppendingString:@"/query"];
+            request = @{@"query":value, @"offset":@(offset), @"length":@(limit),
+                        @"attributesToHighlight":@[], @"attributesToSnippet":@[]};
+        } else {
+            // A POST keeps query text out of URLs and their length limits.
+            NSString *fields = env[@"VELA_TYPESENSE_QUERY_BY"];
+            if (!VWMatch(fields, @"[A-Za-z0-9_.-]{1,64}(?:,[A-Za-z0-9_.-]{1,64}){0,15}"))
+                return vx_error("Invalid VELA_TYPESENSE_QUERY_BY");
+            url = [origin stringByAppendingString:@"/multi_search"];
+            request = @{@"searches":@[@{@"collection":target, @"q":value, @"query_by":fields,
+                                        @"offset":@(offset), @"limit":@(limit)}]};
+        }
+        body = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
+    } else if (merge || [op isEqual:@"replace"]) {
+        if (algolia) {
+            url = [base stringByAppendingString:@"/batch"];
+            body = algoliaBatch(value, merge ? @"partialUpdateObject" : @"updateObject");
+        } else {
+            url = [base stringByAppendingString:merge ? @"/documents/import?action=emplace"
+                                                      : @"/documents/import?action=upsert"];
+            body = typesenseLines(value);
+            type = @"text/plain";
+        }
+        if (!body) return vx_error("Expected 1 to 100 documents with distinct valid IDs");
+    } else if ([op isEqual:@"delete"]) {
+        if (!VWSearchName(value)) return vx_error("Invalid search document ID");
+        url = [base stringByAppendingFormat:@"%@%@", algolia ? @"/" : @"/documents/", value];
+        method = @"DELETE";
+    } else if (algolia && [op isEqual:@"task"]) {
+        if (!VWMatch(value, @"(?:0|[1-9][0-9]{0,15})")) return vx_error("Invalid search task ID");
+        url = [base stringByAppendingFormat:@"/task/%@", value];
+        method = @"GET";
+    } else return vx_error("Invalid search operation");
+    if (body.length > hostedBody) return vx_error("Search body exceeds 512 KiB");
+    NSArray *credentials = algolia ? @[[@"X-Algolia-Application-Id: " stringByAppendingString:app],
+                                       [@"X-Algolia-API-Key: " stringByAppendingString:key]]
+                                   : @[[@"X-TYPESENSE-API-KEY: " stringByAppendingString:key]];
+    NSArray *headers = [credentials arrayByAddingObjectsFromArray:
+                        @[[@"Content-Type: " stringByAppendingString:type], @"Accept: application/json"]];
+    NSMutableData *data = [NSMutableData data];
+    long code = VWSearchTransfer(url, headers, ca, method, body, data);
+    if (!code) return vx_error("Search transport failed or response exceeded 1 MiB");
+    if (code != 200) return vx_error([NSString stringWithFormat:@"Search service returned HTTP %ld", code].UTF8String);
+    if (!data.length || !VWDecode(data)) return vx_error("Expected UTF-8 search response");
+    return vx_ok(data.bytes, data.length);
+}
+
+vx_result vx_ext_ormSearchHosted(const char *provider, const char *op, const char *index, const char *value,
+                                 uint64_t offset, uint64_t limit) {
+    @autoreleasepool {
+        if (vx_len(value) > hostedBody) return vx_error("Search body exceeds 512 KiB");
+        NSString *text = vx_len(value) == strlen(value) ? @(value) : nil;
+        if (!text) return vx_error("Expected UTF-8 search input");
+        return hosted(@(provider), @(op), @(index), text, offset, limit);
+    }
+}
+
+// Unset selects the Meilisearch adapter. Unknown names fail before any request.
+vx_result vx_ext_ormSearchProvider(void) {
+    @autoreleasepool {
+        NSString *name = NSProcessInfo.processInfo.environment[@"VELA_SEARCH_PROVIDER"] ?: @"meilisearch";
+        if (![@[@"meilisearch", @"algolia", @"typesense"] containsObject:name])
+            return vx_error("Invalid VELA_SEARCH_PROVIDER");
+        return vx_ok(name.UTF8String, strlen(name.UTF8String));
+    }
+}

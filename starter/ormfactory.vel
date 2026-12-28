@@ -58,7 +58,7 @@ fn sequenceWith(factory: Factory, count: u64, build: scoped fn(u64) -> Result) -
 
 // The parent may be a generated row or an existing model. Carry the original
 // JSON type through to the foreign key and never expand an ID as a template.
-fn forParent(factory: Factory, key: string, parent: string) -> Result<Factory> {
+fn parentKey(parent: string) -> Result {
     id = json.raw(parent, "id")?
     if id[0] == '"' {
         value = json.getString(parent, "id")?
@@ -72,7 +72,89 @@ fn forParent(factory: Factory, key: string, parent: string) -> Result<Factory> {
             return failure("Expected an integer or text parent ID")
         }
     }
-    return success(state(factory, "{" + json.quote(key) + ":" + id + "}"))
+    return success(id)
+}
+
+fn forParent(factory: Factory, key: string, parent: string) -> Result<Factory> {
+    return success(state(factory, "{" + json.quote(key) + ":" + parentKey(parent)? + "}"))
+}
+
+// Position of the next array element, or of the closing bracket.
+fn following(list: string, end: u64) -> u64 {
+    pos = json.skip(list, end)
+    if list[pos] == ',' { return json.skip(list, pos + 1) }
+    return pos
+}
+
+// Replace or append one member of a flat state object.
+fn withField(entry: string, key: string, raw: string) -> Result {
+    output = "{"
+    pos = json.skip(entry, json.skip(entry, 0) + 1)
+    while entry[pos] != '}' {
+        name = json.stringAt(entry, pos)?
+        value = json.skip(entry, json.skip(entry, json.next(entry, pos)) + 1)
+        end = json.next(entry, value)
+        if name != key { output = output + slice(entry, pos, end)? + "," }
+        pos = following(entry, end)
+    }
+    return success(output + json.quote(key) + ":" + raw + "}")
+}
+
+// Give each of the next count rows the first parent, then the second, and so
+// on, starting again after the last parent.
+fn forParents(factory: Factory, key: string, parents: string, count: u64) -> Result<Factory> {
+    start = factory.first
+    return forParentsWith(factory, key, parents, count, fn[start](index, total) {
+        return success((index - start) % total)
+    })
+}
+
+// Merge a parent ID into each of the next count template positions, keeping
+// the current sequence. The chooser receives the absolute row index and the
+// parent count and returns a zero-based position. Parents are model rows with
+// an "id" or a plain array of IDs, such as the result of orm.pluck.
+fn forParentsWith(factory: Factory, key: string, parents: string, count: u64,
+    choose: scoped fn(u64, u64) -> Result<u64>) -> Result<Factory> {
+    if count == 0 || count > 1000 || factory.first > 9223372036854775807 - (count - 1) {
+        return failure("Expected 1 to 1000 states with signed integer indexes")
+    }
+    if parents.len > 1048576 { return failure("Parent list exceeds 1 MiB") }
+    json.parse(parents)?
+    ids = stringVector()
+    pos = json.skip(parents, 0)
+    if parents[pos] != '[' { return failure("Expected an array of parents or IDs") }
+    pos = json.skip(parents, pos + 1)
+    while parents[pos] != ']' {
+        end = json.next(parents, pos)
+        parent = slice(parents, pos, end)?
+        if parent[0] != '{' { parent = "{\"id\":" + parent + "}" }
+        push(mut ids, parentKey(parent)?)
+        pos = following(parents, end)
+    }
+    if ids.len == 0 { return failure("Expected at least one parent") }
+    steps = factory.steps
+    json.parse(steps)?
+    states = stringVector()
+    pos = json.skip(steps, 0)
+    if steps[pos] != '[' { return failure("Invalid factory sequence entry") }
+    pos = json.skip(steps, pos + 1)
+    while steps[pos] != ']' {
+        if steps[pos] != '{' { return failure("Invalid factory sequence entry") }
+        end = json.next(steps, pos)
+        push(mut states, slice(steps, pos, end)?)
+        pos = following(steps, end)
+    }
+    if states.len == 0 { return failure("Invalid factory sequence entry") }
+    output = "["
+    for i in 0..count {
+        position = choose(factory.first + i, ids.len)?
+        if position >= ids.len { return failure("Parent choice out of range") }
+        row = withField(states[i % states.len], key, ids[position])?
+        if i != 0 { output = output + "," }
+        if output.len + row.len + 1 > 65536 { return failure("Factory sequence exceeds 64 KiB") }
+        output = output + row
+    }
+    return success(sequence(factory, output + "]"))
 }
 
 fn batch(factory: Factory, count: u64) -> Result {

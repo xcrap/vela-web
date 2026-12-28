@@ -1,0 +1,60 @@
+import faker
+
+// Plain English words keep fixtures readable without imitating real content.
+fn vocabulary() -> string {
+    return "[\"amber\",\"anchor\",\"apple\",\"autumn\",\"basket\",\"beacon\",\"birch\",\"bright\"," +
+        "\"canvas\",\"cedar\",\"clever\",\"cloud\",\"copper\",\"coral\",\"crisp\",\"delta\"," +
+        "\"ember\",\"fable\",\"falcon\",\"field\",\"forest\",\"garden\",\"gentle\",\"glacier\"," +
+        "\"harbor\",\"hollow\",\"island\",\"ivory\",\"jasper\",\"kettle\",\"lantern\",\"lively\"," +
+        "\"maple\",\"meadow\",\"mellow\",\"morning\",\"nimble\",\"ocean\",\"olive\",\"orchard\"," +
+        "\"pebble\",\"pine\",\"quiet\",\"rapid\",\"river\",\"saddle\",\"silver\",\"spring\"," +
+        "\"steady\",\"stone\",\"summer\",\"sunny\",\"thistle\",\"timber\",\"valley\",\"velvet\"," +
+        "\"willow\",\"winter\",\"yellow\",\"zephyr\",\"bramble\",\"lagoon\",\"prairie\",\"tundra\"]"
+}
+
+// Uppercase an initial ASCII letter and keep every other byte.
+fn capital(value: string) -> Result {
+    if value.len == 0 || value[0] < 'a' || value[0] > 'z' { return success(value) }
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    at = value[0] - 'a'
+    return success(slice(letters, at, at + 1)? + slice(value, 1, value.len)?)
+}
+
+fn word(seed: u64, index: u64) -> Result {
+    return faker.pick(faker.draw(seed, index, 10), 0, vocabulary())
+}
+
+fn words(seed: u64, index: u64, count: u64) -> Result {
+    if count == 0 || count > 64 { return failure("Expected 1 to 64 words") }
+    row = faker.draw(seed, index, 11)
+    parts = stringVector()
+    for i in 0..count { push(mut parts, faker.pick(row, i, vocabulary())?) }
+    return success(joinText(parts, " "))
+}
+
+fn sentence(seed: u64, index: u64, count: u64) -> Result {
+    return success(capital(words(faker.draw(seed, index, 12), 0, count)?)? + ".")
+}
+
+// Each sentence has 6 to 12 words.
+fn paragraph(seed: u64, index: u64, count: u64) -> Result {
+    if count == 0 || count > 16 { return failure("Expected 1 to 16 sentences") }
+    row = faker.draw(seed, index, 13)
+    parts = stringVector()
+    for i in 0..count { push(mut parts, sentence(row, i, faker.number(row, i, 6, 12)?)?) }
+    return success(joinText(parts, " "))
+}
+
+fn title(seed: u64, index: u64, count: u64) -> Result {
+    if count == 0 || count > 16 { return failure("Expected 1 to 16 title words") }
+    row = faker.draw(seed, index, 14)
+    parts = stringVector()
+    for i in 0..count { push(mut parts, capital(faker.pick(row, i, vocabulary())?)?) }
+    return success(joinText(parts, " "))
+}
+
+// Two words and the index, so a slug never repeats within one index range.
+fn slug(seed: u64, index: u64) -> Result {
+    row = faker.draw(seed, index, 15)
+    return success(faker.pick(row, 0, vocabulary())? + "-" + faker.pick(row, 1, vocabulary())? + "-" + text(index))
+}

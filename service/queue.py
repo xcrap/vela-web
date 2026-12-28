@@ -121,12 +121,16 @@ def step_output(command, app, env, payload, timeout, capture, current):
                 child.kill()
 
 
-def execute(app, database, program, name, payload, timeout, *, result=False, token=None, current=None, attempt=1):
+def execute(app, database, program, name, payload, timeout, *, result=False, token=None, current=None,
+            attempt=1, private=False):
     """Run the registered handler. Production and workflow payloads travel on stdin."""
     env = os.environ.copy()
+    if private:
+        # A registered job does not need the worker's SQS receive/delete privileges.
+        env = {k: v for k, v in env.items() if not k.startswith(("AWS_", "VELA_SQS_"))}
     env["VELA_JOB_ATTEMPT"] = str(attempt)
     env["VELA_JOB_ID"] = token or ""
-    use_pipe = result or env.get("VELA_ENV") == "production"
+    use_pipe = private or result or env.get("VELA_ENV") == "production"
     command = [program, "--job-stdin" if use_pipe else "--job", name, "" if use_pipe else payload, database]
     try:
         data = payload.encode() if use_pipe else b""
@@ -162,7 +166,7 @@ def local_attempt(db, app, database, program, prefer_flow):
     return True, bool(error)
 
 
-def work(app, database, program, args, remote):
+def work(app, database, program, args, remote, *, external=None):
     """Use a separate SQLite connection per thread. Drain on restart or SIGTERM."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
@@ -175,12 +179,16 @@ def work(app, database, program, args, remote):
     stop = threading.Event()
 
     def generation():
+        if external:
+            return None
         if remote:
             return redis.call("queue:generation")
         with closing(sqlite3.connect(database)) as db:
             return db.execute("SELECT generation FROM _vx_queue_control WHERE id=1").fetchone()[0]
 
     def attempt(prefer_flow):
+        if external:
+            return external()
         if remote:
             return distributed.run_attempt(app, database, program, prefer_flow)
         with closing(sqlite3.connect(database)) as db:

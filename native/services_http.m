@@ -1,19 +1,17 @@
 #import "transport.h"
 #import "services_fake.h"
 #import "services_events.h"
-#if defined(__linux__) || defined(VW_USE_CURL)
 #import "services_curl.h"
-#else
+#if !defined(__linux__) && !defined(VW_USE_CURL)
 #import <Security/Security.h>
 
 // One short-lived session per request. A serial delegate queue bounds decoded
 // bytes as they arrive, including when a peer streams or compresses a response.
-static const NSUInteger responseLimit = 4 * 1024 * 1024;
-
 @interface VWHTTPDelegate : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic, strong) NSMutableData *data;
 @property(nonatomic, strong) VWEventReader *reader;
 @property(nonatomic) NSUInteger received;
+@property(nonatomic) int mode;
 @property(nonatomic, strong) dispatch_semaphore_t finished;
 @property(nonatomic, strong) NSHTTPURLResponse *response;
 @property(nonatomic, strong) NSArray *roots;
@@ -52,8 +50,8 @@ static const NSUInteger responseLimit = 4 * 1024 * 1024;
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
     didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))reply {
-    if (response.expectedContentLength > (int64_t)responseLimit) {
-        self.problem = "HTTP response exceeds 4 MiB";
+    if (response.expectedContentLength > (int64_t)VWBodyLimit(self.mode)) {
+        self.problem = VWOversize(self.mode);
         reply(NSURLSessionResponseCancel);
         return;
     }
@@ -68,8 +66,8 @@ static const NSUInteger responseLimit = 4 * 1024 * 1024;
 }
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    if (data.length > responseLimit - self.received) {
-        self.problem = "HTTP response exceeds 4 MiB";
+    if (data.length > VWBodyLimit(self.mode) - self.received) {
+        self.problem = VWOversize(self.mode);
         [task cancel];
         return;
     }
@@ -136,9 +134,10 @@ static BOOL headers(NSMutableURLRequest *request, const char *text, BOOL ai) {
 }
 
 #if !defined(__linux__) && !defined(VW_USE_CURL)
-static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, BOOL stream) {
+static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeout, int mode) {
     VWHTTPDelegate *client = [VWHTTPDelegate new];
     if (ca.length && !(client.roots = anchor(ca))) return vx_error("invalid HTTP CA file");
+    client.mode = mode;
     client.finished = dispatch_semaphore_create(0);
     client.data = [NSMutableData data];
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -150,7 +149,7 @@ static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeou
     config.connectionProxyDictionary = @{};
     config.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:client delegateQueue:nil];
-    if (stream) {
+    if (mode & VWModeStream) {
         client.reader = [VWEventReader new];
         client.reader.session = session;
         client.reader.deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
@@ -166,7 +165,9 @@ static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeou
     [session finishTasksAndInvalidate];
     if (client.problem) return vx_error(client.problem);
     if (!client.response) return vx_error("missing HTTP response");
-    NSString *body = [[NSString alloc] initWithData:client.data encoding:NSUTF8StringEncoding];
+    // Binary bodies, such as synthesized audio, cross into Vela as base64.
+    NSString *body = mode & VWModeBinary ? [client.data base64EncodedStringWithOptions:0]
+        : [[NSString alloc] initWithData:client.data encoding:NSUTF8StringEncoding];
     if (!body) return vx_error("HTTP response is not UTF-8");
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
     for (NSString *key in client.response.allHeaderFields) headers[key.lowercaseString] = client.response.allHeaderFields[key];
@@ -191,19 +192,35 @@ static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
     if ([prefix isEqual:@"VELA_ANTHROPIC"]) return !strcmp(path, "/messages");
     if ([prefix isEqual:@"VELA_GEMINI"])
         return VWMatch(@(path), [@"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:" stringByAppendingString:
-                       stream ? @"streamGenerateContent[?]alt=sse" : @"(?:generateContent|embedContent)"]);
+                       stream ? @"streamGenerateContent[?]alt=sse" : @"(?:generateContent|embedContent|batchEmbedContents)"]);
     return !strcmp(path, "/chat/completions") || (!stream && [prefix isEqual:@"VELA_AI"] && !strcmp(path, "/embeddings"));
 }
 
+// Only services_media.m, which builds and checks each body, reaches these.
+static BOOL mediaRoute(NSString *prefix, const char *path) {
+    return [prefix isEqual:@"VELA_AI"] && (!strcmp(path, "/images/generations") ||
+                                           !strcmp(path, "/audio/speech") || !strcmp(path, "/audio/transcriptions"));
+}
+
+static NSDictionary *envelope(vx_result result) {
+    NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:result.value
+        length:vx_len(result.value)] options:0 error:nil];
+    vx_release(result.value);
+    return reply;
+}
+
+// A nil record logs the UTF-8 body in a fake. The body may borrow Vela text,
+// so the request copies it only after validation.
 static vx_result perform(const char *profile, const char *method, const char *path, const char *fields,
-                         const char *body, uint64_t seconds, BOOL stream, NSString *traceparent) {
+                         NSData *body, NSString *record, uint64_t seconds, int mode, NSString *traceparent) {
     @autoreleasepool {
+        BOOL stream = (mode & VWModeStream) != 0, media = (mode & VWModeMedia) != 0;
         NSString *prefix = settings(profile);
         if (!prefix) return vx_error("unknown HTTP client");
         BOOL ai = ![prefix isEqual:@"VELA_HTTP"];
         BOOL anthropic = [prefix isEqual:@"VELA_ANTHROPIC"], gemini = [prefix isEqual:@"VELA_GEMINI"];
         if (!seconds || seconds > 120 || vx_len(path) > 8192 || vx_len(fields) > 16384 ||
-            vx_len(body) > 1048576) return vx_error("invalid HTTP size or timeout");
+            body.length > (media ? VWMediaBytes + 65536 : 1048576)) return vx_error("invalid HTTP size or timeout");
         NSDictionary *env = NSProcessInfo.processInfo.environment;
         NSString *kind = ai ? @"ai" : @"http";
         BOOL fake = VWIsFake(kind);
@@ -214,22 +231,31 @@ static vx_result perform(const char *profile, const char *method, const char *pa
             return vx_error("expected an HTTPS base URL and a safe relative path");
         NSString *verb = @(method);
         if (![@[@"GET",@"POST",@"PUT",@"PATCH",@"DELETE",@"HEAD"] containsObject:verb] ||
-            (([verb isEqual:@"GET"] || [verb isEqual:@"HEAD"]) && vx_len(body))) return vx_error("invalid HTTP method or body");
-        if (ai && (![verb isEqual:@"POST"] || !aiRoute(prefix, path, stream))) return vx_error("invalid AI route");
+            (([verb isEqual:@"GET"] || [verb isEqual:@"HEAD"]) && body.length)) return vx_error("invalid HTTP method or body");
+        if ((ai || media) && (![verb isEqual:@"POST"] ||
+                              !(media ? mediaRoute(prefix, path) : aiRoute(prefix, path, stream))))
+            return vx_error("invalid AI route");
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.HTTPMethod = verb;
         request.timeoutInterval = seconds;
-        if (vx_len(body)) request.HTTPBody = [NSData dataWithBytes:body length:vx_len(body)];
+        if (body.length) request.HTTPBody = [NSData dataWithBytes:body.bytes length:body.length];
         if (!headers(request, fields, ai)) return vx_error("invalid or reserved HTTP header");
         if (traceparent.length && ![request valueForHTTPHeaderField:@"traceparent"])
             [request setValue:traceparent forHTTPHeaderField:@"traceparent"];
         if (stream) [request setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
         if (fake) {
-            vx_result result = VWFakeHTTP(kind, verb, @(path), @(body));
-            if (!stream || *result.error) return result;
-            NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:result.value
-                length:vx_len(result.value)] options:0 error:nil];
-            vx_release(result.value);
+            NSString *logged = record ?: [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+            vx_result result = VWFakeHTTP(kind, verb, @(path), logged ?: @"");
+            if (*result.error || !(mode & (VWModeStream | VWModeBinary))) return result;
+            NSMutableDictionary *reply = [envelope(result) mutableCopy];
+            if (!reply) return vx_error("invalid HTTP response");
+            if (mode & VWModeBinary) {
+                // The fake reply's UTF-8 text stands in for the binary body.
+                reply[@"headers"] = @{@"content-type":@"application/octet-stream"};
+                reply[@"body"] = [[reply[@"body"] dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+                NSData *json = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
+                return json ? vx_ok(json.bytes, json.length) : vx_error("invalid HTTP response");
+            }
             if ([reply[@"status"] integerValue] != 200) return vx_error("expected a successful event stream");
             VWEventReader *reader = [VWEventReader new];
             [reader append:[reply[@"body"] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -253,18 +279,40 @@ static vx_result perform(const char *profile, const char *method, const char *pa
                 [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
             }
         }
-        return VWSendHTTP(request, ca, seconds, stream);
+        return VWSendHTTP(request, ca, seconds, mode);
+    }
+}
+
+static vx_result text(const char *profile, const char *method, const char *path, const char *fields,
+                      const char *body, uint64_t seconds, int mode) {
+    @autoreleasepool {
+        NSData *view = [NSData dataWithBytesNoCopy:(void *)body length:vx_len(body) freeWhenDone:NO];
+        return perform(profile, method, path, fields, view, nil, seconds, mode, VWHeader(@"traceparent"));
     }
 }
 
 vx_result vx_ext_clientRequest(const char *profile, const char *method, const char *path, const char *fields,
                                const char *body, uint64_t seconds) {
-    return perform(profile, method, path, fields, body, seconds, NO, VWHeader(@"traceparent"));
+    return text(profile, method, path, fields, body, seconds, 0);
 }
 
 vx_result vx_ext_clientEvents(const char *profile, const char *method, const char *path, const char *fields,
                               const char *body, uint64_t seconds) {
-    return perform(profile, method, path, fields, body, seconds, YES, VWHeader(@"traceparent"));
+    return text(profile, method, path, fields, body, seconds, VWModeStream);
+}
+
+// services_media.m supplies a complete body and a fake record without the
+// uploaded bytes. The openai profile supplies the base, key and trust root.
+vx_result VWMediaHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode) {
+    @autoreleasepool {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"Content-Type":type} options:0 error:nil];
+        vx_result route = vx_ok(path, strlen(path)), fields = vx_ok(json.bytes, json.length);
+        vx_result reply = perform("ai", "POST", route.value, fields.value, body, record, 120,
+                                  VWModeMedia | mode, VWHeader(@"traceparent"));
+        vx_release(route.value);
+        vx_release(fields.value);
+        return reply;
+    }
 }
 
 // GETs share the same configured origin but never share cookies or credentials
@@ -287,11 +335,10 @@ vx_result vx_ext_clientPool(const char *paths, uint64_t seconds) {
         void (^fetch)(size_t) = ^(size_t i) {
             @autoreleasepool {
                 const char *path = [items[i] UTF8String];
-                vx_result input = vx_ok(path, strlen(path)), fields = vx_ok("{}", 2), empty = vx_ok("", 0);
-                vx_result reply = perform("http", "GET", input.value, fields.value, empty.value, seconds, NO, traceparent);
+                vx_result input = vx_ok(path, strlen(path)), fields = vx_ok("{}", 2);
+                vx_result reply = perform("http", "GET", input.value, fields.value, nil, @"", seconds, 0, traceparent);
                 vx_release(input.value);
                 vx_release(fields.value);
-                vx_release(empty.value);
                 if (!*reply.error) {
                     NSData *bytes = [NSData dataWithBytes:reply.value length:vx_len(reply.value)];
                     @synchronized (rows) { rows[i] = bytes; }

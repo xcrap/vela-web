@@ -33,7 +33,7 @@ def add_commands(subparsers):
     push.add_argument("--delay", type=positive, default=0, metavar="SECONDS")
     push.add_argument("--unique", metavar="KEY")
     push.add_argument("--debounce", action="store_true", help="replace a unique job before it starts")
-    push.add_argument("--tries", type=positive, default=3)
+    push.add_argument("--tries", type=positive, help="attempts for local and Redis jobs (default 3)")
     push.add_argument("--timeout", type=positive, default=30)
     queue = command("queue:work", "run queued jobs and workflow steps")
     queue.add_argument("--concurrency", type=positive, default=1, help="execute up to 32 jobs concurrently")
@@ -120,8 +120,13 @@ def mail(args, db):
 def run(args, app, database, program=None):
     cmd = args.command
     driver = os.getenv("VELA_QUEUE_DRIVER") or "sqlite"
-    if driver not in ("sqlite", "redis"):
-        raise ValueError("Expected VELA_QUEUE_DRIVER=sqlite or redis")
+    if driver not in ("sqlite", "redis", "sqs"):
+        raise ValueError("Expected VELA_QUEUE_DRIVER=sqlite, redis or sqs")
+    if driver == "sqs" and cmd.startswith(("queue:", "schedule:", "workflow:", "event:", "flag:")):
+        from service import sqs
+        return sqs.run(args, app, database, program)
+    if cmd == "queue:push" and args.tries is None:
+        args.tries = 3
     remote = driver == "redis"
     if cmd == "queue:install" and not remote:
         raise ValueError("Set VELA_QUEUE_DRIVER=redis before installing queue functions")

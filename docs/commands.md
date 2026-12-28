@@ -42,7 +42,7 @@ Open the HTML file locally to search operations and expand request and response 
 
 ## Distribute a provider
 
-Use `package:index CATALOG -o DIRECTORY` to [publish a static HTTPS catalog](providers.md#publish-an-https-catalog). Search with `package:search URL --sha256 DIGEST`. The [install walkthrough](registry.md) covers selecting a provider, verifying its lock offline, testing imported Vela code and restoring a missing module. Use `package:update APP URL --sha256 DIGEST` to preview a new snapshot before applying it.
+Use `package:index CATALOG -o DIRECTORY` to [publish a static HTTPS catalog](providers.md#publish-an-https-catalog). Search with `package:search URL --sha256 DIGEST`. Use [`--token-env NAME` for private catalogs and `--cache DIR --offline`](providers.md#private-catalogs-and-offline-installs) to reuse verified downloads. The [install walkthrough](registry.md) covers selecting a provider, verifying its lock offline, testing imported Vela code and restoring a missing module. Use `package:update APP URL --sha256 DIGEST` to preview a new snapshot before applying it.
 
 ## Generate a typed service
 
@@ -79,7 +79,7 @@ Visit `/__vela` for [request inspection](tooling.md#inspect-a-request). The insp
 
 ## Test and update
 
-The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, `--lcov OUT`, repeated `--source-file FILE` filters, `--min-lines PERCENT` and `--min-branches PERCENT`.
+The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, `--lcov OUT`, `--all-branches`, repeated `--source-file FILE` filters, `--min-lines PERCENT` and `--min-branches PERCENT`.
 
 ```sh
 ./vela web suite "$app" --jobs 2 --coverage .build/catalog-coverage.json

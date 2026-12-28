@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from development import provider_name
+from provider_cache import Cache
 import provider_catalog as catalog
 from provider_remote import Registry, restore
 import providers
@@ -27,6 +28,9 @@ def add_commands(commands):
             command.add_argument("app", type=Path)
         command.add_argument("source", help="local directory or HTTPS URL to index.json")
         command.add_argument("--ca-file", type=Path, help="trusted private HTTPS root certificate")
+        command.add_argument("--token-env", metavar="NAME", help="read a private registry token from NAME")
+        command.add_argument("--cache", type=Path, metavar="DIR", help="reuse verified registry files in DIR")
+        command.add_argument("--offline", action="store_true", help="read only from --cache without network access")
         if task != "restore":
             command.add_argument("--sha256", help="expected SHA-256 digest of the remote index")
         if task in ("add", "restore"):
@@ -55,10 +59,11 @@ def run(args, app=None):
     if "://" in args.source:
         if command != "package:restore" and pin is None:
             raise ValueError("Remote packages require --sha256 from a trusted source")
-        source = Registry(args.source, args.ca_file, pin)
+        cache = Cache(args.cache, app) if args.cache else None
+        source = Registry(args.source, args.ca_file, pin, cache=cache, offline=args.offline, token_env=args.token_env)
     else:
         if (pin is not None or args.ca_file or getattr(args, "provider", None) or getattr(args, "version", None)
-                or command == "package:search"):
+                or command == "package:search" or args.token_env is not None or args.cache or args.offline):
             raise ValueError("Registry options require an HTTPS URL")
         source = Path(args.source).absolute()
 

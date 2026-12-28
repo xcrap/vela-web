@@ -106,6 +106,39 @@ if name == "heading" {
 
 The child inherits the application environment. It has no client socket, request headers, cookies, session or scoped services. Authenticate the caller and authorize each operation before dispatch. Include only the data the handler needs. Set response headers in the original worker. Middleware runs there before the child starts, so it cannot inspect the final body. Keep stdout free for the response. Return HTML, JSON, a local redirect or an empty response. Nested process batches, WebSockets and streaming are unavailable in the child.
 
+### Await Vela providers
+
+A report can run an independent query while the HTTP worker serves other requests. After checking access to the report, return `tasks.respond("report", "{}", "", 3000)` from the route. Add these imports and a top-level provider to [handlers.vel](../starter/handlers.vel).
+
+```vela
+import futures
+import sqlite
+
+fn total(db: string) -> Result {
+    return sqlite.query(db, "SELECT COUNT(*) AS n FROM notes")
+}
+```
+
+Inside `run`, add this branch before the unknown-handler error.
+
+```vela
+if name == "report" {
+    rows = futures.await(total, database, 1500)?
+    return success(web.data(200, rows))
+}
+```
+
+[The futures module](../starter/futures.vel) uses Vela's reactor. Pass a named function with signature `fn(string) -> Result`. Open connections inside the provider. The input and result each have a 64 KiB limit. Keep the final HTTP response within the handler limit too.
+
+| Call | Behavior |
+| --- | --- |
+| `futures.await(total, database, 1500)?` | Wait for one result in the isolated handler. |
+| `futures.both(a, x, b, y, 1500)?` | Start two providers. Read `.left` and `.right` in argument order. Either error stops the pair. |
+| `futures.race(a, x, b, y, 1500)?` | Take the first success and stop remaining work. Two failures return the last error. |
+| `futures.map(a, inputs, mut output, 4, 1500)?` | Pass up to 64 strings with 1–16 concurrent jobs. Append the results in order only when the entire batch succeeds. |
+
+The last argument gives the whole operation 1–30,000 milliseconds. The original handler deadline still applies. These calls require a `tasks.respond` handler. A provider cannot start another group. A timeout or a lost client can stop unfinished work, but any committed changes remain. See the [provider and crash tests](../test_futures.py).
+
 ### Cancel an active handler
 
 For cancellable work, issue a ticket from a separate authenticated endpoint. Return the token over HTTPS to the authorized caller and send it back in a POST body when starting or cancelling the operation. Enforce the same authorization and browser CSRF checks on all three endpoints. A ticket is a bearer capability. Keep it out of URLs and logs.

@@ -1,6 +1,7 @@
 #import "trace.h"
 #import "cors.h"
 #import "inspect.h"
+#import "pusher.h"
 #import "orm.h"
 #import "transport.h"
 #include <arpa/inet.h>
@@ -191,7 +192,7 @@ void VWClient(int fd, int port, NSString *database) {
             r.status = 200;
             r.format = @"json";
             r.payload = @"{\"status\":\"ok\"}";
-        } else if (!error) error = VWDispatch(r);
+        } else if (!error && !VWPusherRequest(r)) error = VWDispatch(r);
         respond(r, error);
     } @catch (NSException *exception) {
         fprintf(stderr, "web request failed: %s\n", exception.name.UTF8String);

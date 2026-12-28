@@ -1,0 +1,117 @@
+import faker
+
+// UTC only, matching the dates module's range through 9999-12-31T23:59:59Z.
+fn latest() -> u64 { return 253402300799 }
+
+fn leap(year: u64) -> bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn monthDays(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if leap(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+// Civil calendar conversion after Howard Hinnant's algorithms, from 1970.
+fn daysFrom(year: u64, month: u64, dayOfMonth: u64) -> u64 {
+    y = year
+    if month <= 2 { y = year - 1 }
+    era = y / 400
+    yoe = y - era * 400
+    m = month + 9
+    if month > 2 { m = month - 3 }
+    doy = (153 * m + 2) / 5 + dayOfMonth - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn day(timestamp: u64) -> Result {
+    if timestamp > latest() { return failure("Date outside 1970 to 9999") }
+    z = timestamp / 86400 + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    dayOfMonth = doy - (153 * mp + 2) / 5 + 1
+    month = mp + 3
+    if mp >= 10 { month = mp - 9 }
+    year = yoe + era * 400
+    if month <= 2 { year = year + 1 }
+    return success(faker.padded(year, 4) + "-" + faker.padded(month, 2) + "-" + faker.padded(dayOfMonth, 2))
+}
+
+fn clock(seconds: u64) -> string {
+    return faker.padded(seconds / 3600, 2) + ":" + faker.padded((seconds / 60) % 60, 2) + ":" +
+        faker.padded(seconds % 60, 2)
+}
+
+fn iso(timestamp: u64) -> Result {
+    return success(day(timestamp)? + "T" + clock(timestamp % 86400) + "Z")
+}
+
+fn digits(value: string, start: u64, count: u64) -> Result<u64> {
+    result = 0
+    end = start + count
+    for i in start..end {
+        c = value[i]
+        if c < '0' || c > '9' { return failure("Expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ") }
+        result = result * 10 + c - '0'
+    }
+    return success(result)
+}
+
+// Parse a UTC date or date-time to Unix seconds. A date alone means midnight.
+fn utc(value: string) -> Result<u64> {
+    invalid = "Expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ from 1970 to 9999"
+    if value.len != 10 && value.len != 20 { return failure(invalid) }
+    if value[4] != '-' || value[7] != '-' { return failure(invalid) }
+    year = digits(value, 0, 4)?
+    month = digits(value, 5, 2)?
+    dayOfMonth = digits(value, 8, 2)?
+    if year < 1970 || month == 0 || month > 12 || dayOfMonth == 0 || dayOfMonth > monthDays(year, month) {
+        return failure(invalid)
+    }
+    midnight = daysFrom(year, month, dayOfMonth) * 86400
+    if value.len == 10 { return success(midnight) }
+    if value[10] != 'T' || value[13] != ':' || value[16] != ':' || value[19] != 'Z' { return failure(invalid) }
+    hour = digits(value, 11, 2)?
+    minute = digits(value, 14, 2)?
+    second = digits(value, 17, 2)?
+    if hour > 23 || minute > 59 || second > 59 { return failure(invalid) }
+    return success(midnight + hour * 3600 + minute * 60 + second)
+}
+
+fn instant(seed: u64, index: u64, first: u64, last: u64) -> Result<u64> {
+    if first > last || last > latest() { return failure("Expected ordered Unix seconds from 1970 to 9999") }
+    return faker.number(faker.draw(seed, index, 30), 0, first, last)
+}
+
+fn dateTime(seed: u64, index: u64, first: u64, last: u64) -> Result {
+    return iso(instant(seed, index, first, last)?)
+}
+
+fn between(seed: u64, index: u64, first: string, last: string) -> Result {
+    return dateTime(seed, index, utc(first)?, utc(last)?)
+}
+
+// Every calendar day touched by the range is equally likely.
+fn date(seed: u64, index: u64, first: u64, last: u64) -> Result {
+    if first > last || last > latest() { return failure("Expected ordered Unix seconds from 1970 to 9999") }
+    return day(faker.number(faker.draw(seed, index, 31), 0, first / 86400, last / 86400)? * 86400)
+}
+
+// A wall-clock time between two offsets in seconds after midnight.
+fn timeOfDay(seed: u64, index: u64, first: u64, last: u64) -> Result {
+    if first > last || last > 86399 { return failure("Expected ordered seconds within one day") }
+    return success(clock(faker.number(faker.draw(seed, index, 32), 0, first, last)?))
+}
+
+// An instant from start through start + span, such as an update after creation.
+fn after(seed: u64, index: u64, start: u64, span: u64) -> Result<u64> {
+    if start > latest() || span > latest() - start { return failure("Expected an instant no later than 9999") }
+    return faker.number(faker.draw(seed, index, 33), 0, start, start + span)
+}

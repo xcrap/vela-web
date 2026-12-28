@@ -1,6 +1,7 @@
 // RESP2 over a verified TLS connection. Plaintext is restricted to an
 // unauthenticated IPv4 loopback instance outside production.
 #include "services_redis.h"
+#include "services_redis_cluster.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <poll.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#define REDIS_LINE 384
 #define CACHE_BYTES (1024 * 1024)
 
 typedef struct {
@@ -35,31 +37,35 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int initialized;
 static void init_curl(void) { initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }
 
+// Only a connection failure before sending AUTH or any command can fall
+// back to another seed. A TLS validation failure is terminal.
 static int connect_cache(Redis *client, const char *host, unsigned port, int tls, const char *ca) {
     char url[320];
-    if (strlen(host) > 253 || strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != strlen(host))
-        return 0;
+    long left = (long)(client->deadline - now_ms());
+    if (left <= 0) return 0;
     snprintf(url, sizeof url, "%s://%s:%u/", tls ? "https" : "http", host, port);
     pthread_once(&once, init_curl);
     if (!initialized) return 0;
     CURL *curl = client->handle = curl_easy_init();
     if (!curl) return 0;
-    client->deadline = now_ms() + 5000;
     // CONNECT_ONLY negotiates TLS and leaves all application bytes to RESP.
-    return !curl_easy_setopt(curl, CURLOPT_URL, url) &&
+    int configured = !curl_easy_setopt(curl, CURLOPT_URL, url) &&
            !curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1) &&
            !curl_easy_setopt(curl, CURLOPT_PROXY, "") &&
            !curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) &&
            !curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L) &&
            !curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 3000L) &&
-           !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L) &&
+           !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, left) &&
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) &&
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) &&
            !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
            (!ca || (!curl_easy_setopt(curl, CURLOPT_CAINFO, ca) &&
-                    !curl_easy_setopt(curl, CURLOPT_CAPATH, NULL))) &&
-           !curl_easy_perform(curl) &&
-           !curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &client->fd) && client->fd != CURL_SOCKET_BAD;
+                    !curl_easy_setopt(curl, CURLOPT_CAPATH, NULL)));
+    if (!configured) return 0;
+    CURLcode status = curl_easy_perform(curl);
+    if (status == CURLE_COULDNT_CONNECT || status == CURLE_COULDNT_RESOLVE_HOST ||
+        status == CURLE_OPERATION_TIMEDOUT) return -1;
+    return !status && !curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &client->fd) && client->fd != CURL_SOCKET_BAD;
 }
 
 static size_t transfer(Redis *client, char *bytes, size_t n, int write) {
@@ -103,7 +109,7 @@ static int receive(Redis *client, char *s, size_t n) {
     return 1;
 }
 
-static int request(Redis *client, char line[128], size_t count, const char **args) {
+static int request(Redis *client, char line[REDIS_LINE], size_t count, const char **args) {
     char prefix[40];
     int size = snprintf(prefix, sizeof prefix, "*%zu\r\n", count);
     if (!send_all(client, prefix, size)) return 0;
@@ -113,7 +119,7 @@ static int request(Redis *client, char line[128], size_t count, const char **arg
         if (!send_all(client, prefix, size) || !send_all(client, args[i], length) ||
             !send_all(client, "\r\n", 2)) return 0;
     }
-    for (size_t i = 0; i < 127; ++i) {
+    for (size_t i = 0; i < REDIS_LINE - 1; ++i) {
         if (!receive(client, line + i, 1) || !line[i]) return 0;
         if (line[i] == '\n') {
             line[i + 1] = 0;
@@ -137,16 +143,19 @@ static vx_result read_value(Redis *client, const char *header) {
     return result;
 }
 
-static vx_result exchange(Redis *client, size_t count, const char **args, const char *user, const char *password) {
-    char line[128];
+static const char *exchange(Redis *client, size_t count, const char **args, const char *user,
+                          const char *password, int asking, char *line) {
     if (password) {
         const char *auth[] = {"AUTH", user ? user : password, password};
         if (!request(client, line, user ? 3 : 2, auth) || strcmp(line, "+OK\r\n"))
-            return vx_error("Redis authentication failed");
+            return "Redis authentication failed";
     }
-    if (!request(client, line, count, args)) return vx_error("Redis I/O failed");
-    if (*line == '+' || *line == ':') return vx_ok(line + 1, strlen(line) - 3);
-    return read_value(client, line);
+    if (asking) {
+        const char *ask[] = {"ASKING"};
+        if (!request(client, line, 1, ask) || strcmp(line, "+OK\r\n"))
+            return "Redis Cluster rejected ASKING";
+    }
+    return request(client, line, count, args) ? NULL : "Redis I/O failed";
 }
 
 vx_result VWRedisCall(size_t count, const char **args) {
@@ -159,20 +168,64 @@ vx_result VWRedisCall(size_t count, const char **args) {
     const char *env = setting("VELA_ENV");
     if (!s || strlen(s) > 5 || strspn(s, "0123456789") != strlen(s))
         return vx_error("set VELA_REDIS_PORT to a port");
-    unsigned port = (unsigned)strtoul(s, NULL, 10);
-    if (!port || port > 65535) return vx_error("invalid Redis port");
     if (!host) host = "127.0.0.1";
-    int restricted = strcmp(host, "127.0.0.1") || (env && !strcmp(env, "production"));
+    RedisPeers peers = {0};
+    if (!redis_peers(&peers, host, s, setting("VELA_REDIS_CLUSTER")))
+        return vx_error("invalid Redis endpoint or cluster");
+    int restricted = peers.count > 1 || strcmp(host, "127.0.0.1") || (env && !strcmp(env, "production"));
     if ((user || restricted) && !password) return vx_error("Redis authentication required");
     if (mode && strcmp(mode, "1") && strcmp(mode, "0")) return vx_error("invalid Redis TLS mode");
     int tls = restricted || ca || password || (mode && !strcmp(mode, "1"));
     if (tls && mode && !strcmp(mode, "0")) return vx_error("Redis TLS required");
-    Redis client = {0};
-    vx_result result = connect_cache(&client, host, port, tls, ca)
-        ? exchange(&client, count, args, user, password)
-        : vx_error("cannot establish Redis connection");
-    if (client.handle) curl_easy_cleanup(client.handle);
-    return result;
+
+    size_t first = (!strcmp(args[0], "FCALL") || !strcmp(args[0], "EVAL")) ? 3 : 1;
+    if (count <= first) return vx_error("missing Redis key");
+    unsigned slot = peers.count > 1 ? redis_slot(args[first]) : 0;
+    static _Thread_local RedisNode last;
+    static _Thread_local unsigned previous;
+    unsigned node = 0;
+    if (peers.count > 1 && last.port && previous == slot) {
+        unsigned cached = redis_find(&peers, &last);
+        if (cached < peers.count) node = cached;
+    }
+    int64_t deadline = now_ms() + 5000;
+    int asking = 0;
+    for (unsigned redirects = 0; redirects < 5; ++redirects) {
+        Redis client = {.deadline = deadline};
+        for (unsigned tried = 0;; ++tried) {
+            RedisNode *peer = &peers.nodes[node];
+            int status = connect_cache(&client, peer->host, peer->port, tls, ca);
+            if (status > 0) break;
+            if (client.handle) curl_easy_cleanup(client.handle);
+            client.handle = NULL;
+            if (status == 0 || redirects || tried + 1 == peers.count)
+                return vx_error("cannot establish Redis connection");
+            node = (node + 1) % peers.count;
+        }
+        char line[REDIS_LINE];
+        const char *error = exchange(&client, count, args, user, password, asking, line);
+        if (error) {
+            curl_easy_cleanup(client.handle);
+            return vx_error(error);
+        }
+        if (peers.count > 1 && (!strncmp(line, "-MOVED ", 7) || !strncmp(line, "-ASK ", 5))) {
+            curl_easy_cleanup(client.handle);
+            asking = line[1] == 'A';
+            if (!redis_redirect(line, slot, &peers, &node, asking))
+                return vx_error("invalid or unapproved Redis Cluster redirect");
+            continue;
+        }
+        vx_result result = (*line == '+' || *line == ':')
+            ? vx_ok(line + 1, strlen(line) - 3)
+            : read_value(&client, line);
+        curl_easy_cleanup(client.handle);
+        if (peers.count > 1 && !asking && !*result.error) {
+            last = peers.nodes[node];
+            previous = slot;
+        }
+        return result;
+    }
+    return vx_error("too many Redis Cluster redirects");
 }
 
 vx_result vx_ext_redisCommand(const char *op, const char *key, const char *value, uint64_t ttl) {
@@ -216,10 +269,16 @@ static int valid_scope(const char *s) {
            strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(s);
 }
 
+vx_result VWSQSPush(const char *name, const char *payload, const char *delay, const char *unique);
+
 vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const char *c, const char *d) {
     const char *driver = setting("VELA_QUEUE_DRIVER");
     const char *scope = setting("VELA_REDIS_NAMESPACE"), *queue = setting("VELA_QUEUE");
-    if (!driver || strcmp(driver, "redis")) return vx_error("expected VELA_QUEUE_DRIVER=redis");
+    if (driver && !strcmp(driver, "sqs")) {
+        if (vx_len(op) != 10 || strcmp(op, "queue:push")) return vx_error("unsupported SQS operation");
+        return VWSQSPush(a, b, c, d);
+    }
+    if (!driver || strcmp(driver, "redis")) return vx_error("expected VELA_QUEUE_DRIVER=redis or sqs");
     if (!queue) queue = "default";
     if (!valid_scope(scope) || !valid_scope(queue)) return vx_error("invalid Redis queue or namespace");
     const char *names[] = {"state", "ready", "reserved", "failed", "schedule", "runs", "history", "flags"};

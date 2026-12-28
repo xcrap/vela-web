@@ -1,0 +1,306 @@
+"""Loopback SQS protocol and a synthetic clock. No cloud account is used."""
+
+import argparse
+from contextlib import redirect_stdout
+from hashlib import sha256
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from threading import Lock, Thread
+import unittest
+from unittest.mock import patch
+
+from build import HERE, SCRATCH, compile_app
+import services
+from service import queue, sqs
+from test_services_production import certificates
+
+
+SOURCE = r"""
+import services
+
+fn main() {
+    op = arg(1)
+    if op == "--job-stdin" {
+        data = services.jobInput()?
+        if arg(2) != "receipt" { fail("private handler detail") }
+        textValue = data + ":" + text(services.jobAttempt()) + ":" + services.jobId()
+        services.notifyOnce(arg(4), "journal", textValue, services.jobId())?
+        return
+    }
+    if op == "send" { print(services.enqueue(arg(2), "receipt", arg(3))?) }
+    if op == "later" { print(services.delayed(arg(2), "receipt", arg(3), 15)?) }
+    if op == "once" { print(services.unique(arg(2), "receipt", arg(3), "invoice-73")?) }
+    if op == "invalid" { print(services.delayed(arg(2), "receipt", arg(3), 901)?) }
+}
+"""
+
+# Opt in to the installed SDK against this same loopback server. A source
+# checkout requires only the standard library for the worker contract tests.
+SDK = os.getenv("VELA_TEST_SQS_SDK") == "1"
+CONFIG = {"VELA_ENV": "testing", "VELA_QUEUE_DRIVER": "sqs", "VELA_SQS_REGION": "us-east-1",
+          "VELA_SQS_ACCESS_KEY": "test-key", "VELA_SQS_SECRET_KEY": "test-secret",
+          "VELA_SQS_SESSION_TOKEN": "fixture/sqs+token=", "VELA_S3_SECRET_KEY": "not-the-sqs-key",
+          "AWS_EC2_METADATA_DISABLED": "true", "AWS_ACCESS_KEY_ID": "ignored", "AWS_SECRET_ACCESS_KEY": "ignored",
+          "AWS_ENDPOINT_URL_SQS": "https://127.0.0.1:1"}
+
+
+class Queue:
+    def __init__(self):
+        self.items, self.dead, self.actions = [], [], []
+        self.now, self.serial, self.maximum = 0, 0, 2
+        self.lock = Lock()
+        self.failure = None
+
+    def close(self):
+        pass
+
+    def __getattr__(self, method):
+        if method not in ("get_queue_attributes", "send_message", "receive_message",
+                          "change_message_visibility", "delete_message"):
+            raise AttributeError(method)
+
+        def call(**fields):
+            operation = "".join(w.title() for w in method.split("_"))
+            reply = self.handle(operation, fields)
+            return dict(reply, ResponseMetadata={"HTTPStatusCode": 200})
+        return call
+
+    def handle(self, op, fields):
+        with self.lock:
+            self.actions.append((op, fields))
+            if self.failure == op:
+                raise RuntimeError("private receipt or credential")
+            if op == "SendMessage":
+                self.serial += 1
+                item = dict(MessageId=f"example-{self.serial}", Body=fields["MessageBody"],
+                            Attempts=0, Due=self.now + fields.get("DelaySeconds", 0))
+                self.items.append(item)
+                return {"MessageId": item["MessageId"]}
+            if op == "GetQueueAttributes":
+                counts = {"ApproximateNumberOfMessages": str(sum(i["Due"] <= self.now for i in self.items)),
+                          "ApproximateNumberOfMessagesNotVisible": "0",
+                          "ApproximateNumberOfMessagesDelayed": str(sum(i["Due"] > self.now for i in self.items))}
+                if self.maximum:
+                    counts["RedrivePolicy"] = json.dumps({
+                        "maxReceiveCount": self.maximum,
+                        "deadLetterTargetArn": "arn:aws:sqs:us-east-1:123456789012:dlq"})
+                return {"Attributes": counts}
+            if op == "ReceiveMessage":
+                for item in self.items.copy():
+                    if item["Due"] > self.now:
+                        continue
+                    if item["Attempts"] >= self.maximum:
+                        self.dead.append(item)
+                        self.items.remove(item)
+                        continue
+                    item["Attempts"] += 1
+                    item["Due"] = self.now + fields["VisibilityTimeout"]
+                    receipt = item["MessageId"] + "-private-" + str(item["Attempts"])
+                    item["Receipt"] = receipt
+                    return {"Messages": [{"MessageId": item["MessageId"], "ReceiptHandle": receipt,
+                                           "Body": item["Body"],
+                                           "Attributes": {"ApproximateReceiveCount": str(item["Attempts"])}}]}
+                return {}
+            item = next(i for i in self.items if i.get("Receipt") == fields["ReceiptHandle"] and i["Due"] > self.now)
+            if op == "DeleteMessage":
+                self.items.remove(item)
+            elif op == "ChangeMessageVisibility":
+                item["Due"] = self.now + fields["VisibilityTimeout"]
+            else:
+                raise ValueError("unexpected command")
+            return {}
+
+
+def verify(headers, body):
+    """Independently verify both the native producer and SDK request signatures."""
+    match = re.fullmatch(r"AWS4-HMAC-SHA256 Credential=test-key/([^,]+), SignedHeaders=([^,]+), Signature=([a-f0-9]{64})",
+                         headers["authorization"])
+    date = headers["x-amz-date"]
+    scope = f"{date[:8]}/us-east-1/sqs/aws4_request"
+    if (not match or match[1] != scope or headers["x-amz-security-token"] != CONFIG["VELA_SQS_SESSION_TOKEN"]
+            or headers["content-type"] != "application/x-amz-json-1.0"):
+        return False
+    names = match[2].split(";")
+    if not {"x-amz-security-token", "x-amz-target", "host", "content-type", "x-amz-date"} <= set(names):
+        return False
+    signed = "".join(f"{key}:{headers[key].strip()}\n" for key in names)
+    canonical = "\n".join(["POST", "/", "", signed, match[2], sha256(body).hexdigest()])
+    message = "\n".join(["AWS4-HMAC-SHA256", date, scope, sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + CONFIG["VELA_SQS_SECRET_KEY"]).encode()
+    for part in scope.split("/"):
+        key = hmac.digest(key, part.encode(), "sha256")
+    return hmac.compare_digest(match[3], hmac.digest(key, message.encode(), "sha256").hex())
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        target = self.headers["X-Amz-Target"]
+        if self.path != "/" or not verify(self.headers, body) or not target.startswith("AmazonSQS."):
+            self.send_error(403)
+            return
+        try:
+            result = self.server.backend.handle(target.split(".")[1], json.loads(body))
+            self.send_response(200)
+        except RuntimeError:
+            result = {"message": "private receipt or credential", "__type": "TestError"}
+            self.send_response(500)
+        encoded = json.dumps(result).encode()
+        self.send_header("Content-Type", "application/x-amz-json-1.0")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+
+class SQS(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        SCRATCH.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(prefix="sqs-", dir=SCRATCH)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.home = Path(tmp.name)
+        cls.program = cls.home / "compiled"
+        shutil.copyfile(HERE / "starter/services.vel", cls.home / "services.vel")
+        (cls.home / "main.vel").write_text(SOURCE)
+        compile_app(cls.home, cls.program)
+        cls.parser = argparse.ArgumentParser()
+        services.add_commands(cls.parser.add_subparsers(dest="command"))
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.addClassCleanup(cls.server.server_close)
+        cls.server.socket = certificates(cls.home).wrap_socket(cls.server.socket, server_side=True)
+        thread = Thread(target=cls.server.serve_forever, args=(0.03,))
+        thread.start()
+        cls.addClassCleanup(thread.join)
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def setUp(self):
+        self.db = self.home / (self._testMethodName + ".sqlite3")
+        services.prepare(self.db)
+        self.backend = self.server.backend = Queue()
+        self.url = f"https://127.0.0.1:{self.server.server_port}/123456789012/jobs"
+        env = patch.dict(os.environ, dict(CONFIG, VELA_SQS_QUEUE_URL=self.url,
+                                         VELA_SQS_CA=str(self.home / "ca.pem"), HOME=str(self.home)), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        if not SDK:
+            stub = patch.object(sqs, "client", return_value=self.backend)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def native(self, operation, payload, error=False):
+        result = subprocess.run([self.program, operation, self.db, payload], cwd=self.home, text=True,
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode == 0, not error, result.stderr[:130])
+        self.assertNotIn(CONFIG["VELA_SQS_SECRET_KEY"], result.stderr)
+        return result.stdout.strip()
+
+    def cli(self, operation, *args):
+        values = self.parser.parse_args([operation, str(self.home), *args])
+        with redirect_stdout(io.StringIO()) as output:
+            services.run(values, self.home, self.db, self.program)
+        return output.getvalue()
+
+    def journal(self):
+        db = sqlite3.connect(self.db)
+        try:
+            return [r[0] for r in db.execute("SELECT message FROM _vx_notifications ORDER BY id")]
+        finally:
+            db.close()
+
+    def test_signed_native_send_and_parallel_workers(self):
+        self.assertEqual(self.native("send", "Café 🌋"), "example-1")
+        self.native("later", "Dusk")
+        self.cli("queue:push", "receipt", "Dawn", "--timeout", "60")
+        self.assertEqual([r["count"] for r in json.loads(self.cli("queue:stats"))], [2, 0, 1])
+        self.cli("queue:work", "--concurrency", "2")
+        self.assertEqual(sorted(msg.split(":")[0] for msg in self.journal()), ["Café 🌋", "Dawn"])
+        self.assertEqual(len(self.backend.items), 1)
+        self.backend.now += 16
+        self.cli("queue:work")
+        self.assertTrue(self.journal()[-1].startswith("Dusk:1:sqs:"))
+        self.assertEqual(self.backend.items, [])
+        self.assertEqual(sum(name == "DeleteMessage" for name, _ in self.backend.actions), 3)
+        self.assertIn(90, [f["VisibilityTimeout"] for op, f in self.backend.actions if op == "ChangeMessageVisibility"])
+
+    def test_expired_delivery_and_redrive(self):
+        self.native("send", "one")
+        self.backend.failure = "DeleteMessage"
+        with patch.object(queue, "step_output", wraps=queue.step_output) as worker:
+            with self.assertRaisesRegex(ValueError, "delete_message unconfirmed"):
+                self.cli("queue:work")
+            command, _, env, payload = worker.call_args.args[:4]
+            self.assertFalse(any(k.startswith(("VELA_SQS_", "AWS_")) for k in env))
+            self.assertEqual((command[1], command[3], payload), ("--job-stdin", "", b"one"))
+        self.backend.failure = None
+        self.backend.now += 61
+        self.cli("queue:work")
+        self.assertEqual(len(self.journal()), 1)
+        self.cli("queue:push", "broken", "private")
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "job attempt"):
+                self.cli("queue:work")
+            self.backend.now += 10
+        self.cli("queue:work")
+        self.assertEqual(len(self.backend.dead), 1)
+        self.assertEqual(len(self.backend.items), 0)
+
+    def test_fifo_and_rejections(self):
+        self.native("once", "order", error=True)
+        self.native("invalid", "over limit", error=True)
+        with patch.dict(os.environ, VELA_SQS_QUEUE_URL=self.url + ".fifo", VELA_SQS_GROUP_ID="shop"):
+            self.native("once", "order")
+            self.native("later", "bad", error=True)
+            self.cli("queue:push", "receipt", "ticket", "--unique", "ticket-5")
+            sent = [f for op, f in self.backend.actions if op == "SendMessage"]
+            self.assertEqual([msg["MessageDeduplicationId"] for msg in sent], ["invoice-73", "ticket-5"])
+            self.assertTrue(all(msg["MessageGroupId"] == "shop" and "DelaySeconds" not in msg for msg in sent))
+        with self.assertRaisesRegex(ValueError, "redrive"):
+            self.cli("queue:push", "receipt", "bad", "--tries", "9")
+        with self.assertRaisesRegex(ValueError, "SQS supports"):
+            self.cli("queue:failed")
+
+    def test_isolation_and_visibility_failures(self):
+        self.native("send", "one")
+        self.backend.maximum = 0
+        with self.assertRaisesRegex(ValueError, "dead-letter"):
+            self.cli("queue:work")
+        self.backend.maximum = 2
+        self.backend.failure = "ChangeMessageVisibility"
+        with self.assertRaisesRegex(ValueError, "visibility unconfirmed"):
+            self.cli("queue:work")
+        self.assertEqual(self.journal(), [])
+        self.assertEqual(len(self.backend.items), 1)
+        self.backend.failure = "SendMessage"
+        self.native("send", "two", error=True)
+        with self.assertRaisesRegex(ValueError, "send_message unconfirmed"):
+            self.cli("queue:push", "receipt", "three")
+        self.assertEqual(sum(name == "SendMessage" for name, _ in self.backend.actions), 3)
+
+    def test_reject_untrusted_endpoint_and_malformed_job(self):
+        with patch.dict(os.environ, VELA_ENV="production"):
+            self.native("send", "private", error=True)
+            with self.assertRaisesRegex(ValueError, "regional AWS"):
+                self.cli("queue:stats")
+        with patch.dict(os.environ, VELA_SQS_SECRET_KEY=""):
+            self.native("send", "private", error=True)
+            with self.assertRaisesRegex(ValueError, "SECRET_KEY"):
+                self.cli("queue:stats")
+        self.assertEqual(self.backend.actions, [])
+        self.native("send", "never")
+        self.backend.items[0]["Body"] = '{"v":1,"name":"receipt","payload":"never","timeout":false}'
+        with self.assertRaisesRegex(ValueError, "job attempt"):
+            self.cli("queue:work")
+        self.assertEqual(self.journal(), [])
+        self.assertEqual(len(self.backend.items), 1)

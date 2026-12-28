@@ -1,12 +1,8 @@
-#import "transport.h"
+#import "cloud.h"
 
 enum { minPart = 5 * 1024 * 1024, maxPart = 8 * 1024 * 1024, maxParts = 10000 };
 
-long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
-                     NSString *query, NSMutableDictionary *response);
 NSString *VWCloudResult(NSData *data, NSString *bucket, NSString *key, BOOL initiating);
-BOOL VWCloudKey(NSString *key);
-BOOL VWCloudConfig(NSDictionary *env);
 
 static NSString *uploadID(NSString *raw) {
     if (raw.length > 1024 || !VWMatch(raw, @"[!-~]+")) return nil;

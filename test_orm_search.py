@@ -158,7 +158,7 @@ class Search(unittest.TestCase):
 
     def test_search_pagination_and_read_only_key(self):
         query = 'São "Pico" & / ?\n🐋'
-        result = self.invoke("page", query, VELA_MEILI_API_KEY="")
+        result = self.invoke("page", query, VELA_MEILI_API_KEY="", VELA_SEARCH_PROVIDER="meilisearch")
         self.assertEqual(result, {"hits": [{"title": query}], "offset": 1, "limit": 2})
         self.assertEqual(self.server.calls, [
             ("POST", "/indexes/books/search", {"q": query, "offset": 1, "limit": 2})])
@@ -201,6 +201,9 @@ class Search(unittest.TestCase):
                         {"VELA_MEILI_ENDPOINT": self.env["VELA_MEILI_ENDPOINT"] + "/path"},
                         {"VELA_MEILI_API_KEY": "bad\r\nToken"}):
             self.assertIn("Invalid VELA_MEILI", self.invoke("delete", "1", ok=False, **options))
+        for provider in ("elastic", ""):
+            self.assertIn("Invalid VELA_SEARCH_PROVIDER",
+                          self.invoke("delete", "1", ok=False, VELA_SEARCH_PROVIDER=provider))
         self.assertEqual(self.server.calls, [])
 
     def test_redirects_invalid_responses_and_body_caps(self):

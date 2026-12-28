@@ -1,0 +1,328 @@
+"""Local TLS fixtures for the Algolia and Typesense adapters with synthetic keys."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import tempfile
+from threading import Thread
+import unittest
+
+from build import compile_app
+
+HERE = Path(__file__).resolve().parent
+SCRATCH = HERE.parents[1] / ".build"
+WRITE = "synthetic-write-token"
+READ = "synthetic-read-token"
+MEILI = "synthetic-meili-token"
+APP = "SYNTH42"
+QUERY = 'São "Pico" & / ?\n🐋'
+
+SOURCE = r'''import orm
+import ormsearch
+import json
+
+fn run(op: string, index: string, input: string) -> Result {
+    if op == "page" { return ormsearch.page(index, input, 1, 2) }
+    if op == "search" { return ormsearch.search(index, input, 1) }
+    if op == "task" { return ormsearch.task(index, input) }
+    if op == "delete" { return ormsearch.delete(index, input) }
+    if op == "update" { return ormsearch.update(index, input) }
+    if op == "bad-limit" { return ormsearch.search(index, input, 101) }
+    if op == "bad-offset" { return ormsearch.page(index, input, 1000001, 1) }
+    if op == "too-large" {
+        body = "x"
+        for i in 0..19 { body = body + body }
+        return ormsearch.update(index, "{\"id\":1,\"text\":" + json.quote(body) + "}")
+    }
+    if op == "publish" {
+        db = ":memory:"
+        orm.schema(db, "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, private TEXT NOT NULL)")?
+        orm.insert(db, "books", "{\"id\":1,\"title\":\"Ocean islands 🐋\",\"private\":\"sensitive\"}")?
+        orm.insert(db, "books", "{\"id\":2,\"title\":\"Not published\",\"private\":\"other\"}")?
+        query = orm.where(orm.table(db, "books"), "id", "1")
+        return ormsearch.indexPage(query, index, "id, title")
+    }
+    return failure("Unknown test command")
+}
+
+fn main() {
+    print(run(arg(1), arg(2), arg(3))?)
+}
+'''
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # A TLS name mismatch closes the connection before any HTTP request.
+            if hasattr(self, "raw_requestline"):
+                raise
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, code, payload, length=True):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(code)
+        if code == 307:
+            self.send_header("Location", "/credential-capture")
+        self.send_header("Content-Type", "application/json")
+        if length:
+            self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except OSError:
+            pass  # The client closes as soon as the bounded reader refuses a response.
+
+    def handle_api(self):
+        n = int(self.headers.get("content-length", "0"))
+        raw = self.rfile.read(n).decode() if n else ""
+        lines = "/documents/import?" in self.path
+        body = [json.loads(line) for line in raw.split("\n")] if lines else json.loads(raw) if raw else None
+        self.server.calls.append((self.command, self.path, body))
+        if MEILI in str(self.headers):
+            return self.send(400, {})
+        if self.path.startswith("/1/indexes/"):
+            return self.algolia(body)
+        return self.typesense(body, lines)
+
+    do_PUT = do_POST = do_DELETE = do_GET = handle_api
+
+    def results(self, query, result, wrap=lambda result: result):
+        if query == "redirect":
+            return self.send(307, {})
+        if query == "secret":
+            return self.send(403, {"message": WRITE + " " + READ})
+        if query == "malformed":
+            return self.send(200, b"{")
+        if query in ("large", "advertised"):
+            return self.send(200, b"x" * (1024 * 1024 + 1), length=query == "advertised")
+        if query == "wrong-hit":
+            result["hits"] = ["bad"]
+        if query == "too-many":
+            result["hits"] *= 2
+        return self.send(200, wrap(result))
+
+    def algolia(self, body):
+        search = self.path.endswith("/query")
+        if (self.headers.get("X-Algolia-Application-Id") != APP or
+                self.headers.get("X-Algolia-API-Key") != (READ if search else WRITE) or
+                self.headers.get("Content-Type") != "application/json" or "Authorization" in self.headers):
+            return self.send(401, {"message": "Unexpected credentials " + WRITE})
+        if search:
+            return self.results(body["query"], {"hits": [{"objectID": "1", "id": 1, "title": body["query"]}],
+                                                "nbHits": 5, "page": 0, "params": READ})
+        if self.path.startswith("/1/indexes/staging_bad/"):
+            return self.send(200, {"taskID": True})
+        if "/task/" in self.path:
+            uid = int(self.path.rsplit("/", 1)[1])
+            status = {7: "notPublished", 8: "unknown"}.get(uid, "published")
+            return self.send(200, {"status": status, "pendingTask": uid == 7, "message": WRITE})
+        return self.send(200, {"taskID": 1234567890123, "objectIDs": ["1"], "deletedAt": WRITE})
+
+    def typesense(self, body, lines):
+        search = self.path == "/multi_search"
+        if (self.headers.get("X-TYPESENSE-API-KEY") != (READ if search else WRITE) or
+                self.headers.get("Content-Type") != ("text/plain" if lines else "application/json") or
+                "Authorization" in self.headers):
+            return self.send(401, {"message": "Unexpected credentials " + WRITE})
+        if search:
+            query = body["searches"][0]["q"]
+            if query == "failed":
+                return self.send(200, {"results": [{"code": 404, "error": "Not found " + READ}]})
+            result = {"found": 3, "out_of": 9, "page": 1, "request_params": {"q": READ},
+                      "hits": [{"document": {"id": "1", "title": query}, "highlights": [READ], "text_match": 7}]}
+            return self.results(query, result, lambda result: {"results": [result]})
+        if lines:
+            replies = [{"success": True} if row.get("title") != "reject" else
+                       {"success": False, "error": WRITE, "document": json.dumps(row)} for row in body]
+            return self.send(200, "\n".join(map(json.dumps, replies)).encode())
+        removed = self.path.rsplit("/", 1)[1]
+        return self.send(200, {"id": "other" if removed == "mismatch" else removed, "secret": WRITE})
+
+
+class HostedSearch(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        SCRATCH.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(prefix="orm-search-hosted-", dir=SCRATCH)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.base = Path(tmp.name)
+        cls.exe = cls.base / "client"
+        for module in ("orm.vel", "ormsearch.vel"):
+            shutil.copyfile(HERE / "starter" / module, cls.base / module)
+        (cls.base / "main.vel").write_text(SOURCE)
+        compile_app(cls.base, cls.exe)
+        config, cert, key = [cls.base / name for name in ("local.cnf", "local.crt", "local.key")]
+        config.write_text("[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n"
+                          "[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n"
+                          "extendedKeyUsage=serverAuth\n")
+        subprocess.run(["/usr/bin/openssl", "req", "-config", config, "-newkey", "rsa:2048", "-nodes",
+                        "-x509", "-days", "1", "-keyout", key, "-out", cert], cwd=cls.base,
+                       env={"HOME": tmp.name, "PATH": os.environ["PATH"]},
+                       capture_output=True, check=True, timeout=15)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server = cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        cls.addClassCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.shutdown)
+        cls.origin = f"https://127.0.0.1:{server.server_port}"
+        # Meilisearch credentials stay in the environment and must never be sent.
+        cls.env = {"HOME": tmp.name, "TMPDIR": tmp.name, "PATH": os.environ["PATH"],
+                   "VELA_ENV": "testing", "VELA_MEILI_API_KEY": MEILI}
+        cls.providers = {
+            "algolia": {"VELA_SEARCH_PROVIDER": "algolia", "VELA_ALGOLIA_APP_ID": APP,
+                        "VELA_ALGOLIA_ENDPOINT": cls.origin, "VELA_ALGOLIA_CA": str(cert),
+                        "VELA_ALGOLIA_WRITE_KEY": WRITE, "VELA_ALGOLIA_SEARCH_KEY": READ,
+                        "VELA_ALGOLIA_INDEX_PREFIX": "staging_"},
+            "typesense": {"VELA_SEARCH_PROVIDER": "typesense", "VELA_TYPESENSE_ENDPOINT": cls.origin,
+                          "VELA_TYPESENSE_CA": str(cert), "VELA_TYPESENSE_WRITE_KEY": WRITE,
+                          "VELA_TYPESENSE_SEARCH_KEY": READ, "VELA_TYPESENSE_INDEX_PREFIX": "staging_",
+                          "VELA_TYPESENSE_QUERY_BY": "title,summary"},
+        }
+
+    def setUp(self):
+        self.server.calls = []
+
+    # Pass None to remove a variable from the provider's configuration.
+    def invoke(self, provider, op, value="", *, index="books", ok=True, **environment):
+        env = dict(self.env, **self.providers[provider])
+        env.update(environment)
+        env = {name: setting for name, setting in env.items() if setting is not None}
+        result = subprocess.run([self.exe, op, index, value], env=env, cwd=self.base,
+                                capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+        for token in (READ, WRITE, MEILI):
+            self.assertNotIn(token, result.stdout + result.stderr)
+        return json.loads(result.stdout) if ok else result.stderr
+
+    def test_algolia_batches_receipts_and_tasks(self):
+        accepted = {"taskUid": 1234567890123, "indexUid": "books", "status": "enqueued"}
+        self.assertEqual(self.invoke("algolia", "publish"), accepted)
+        update = [{"id": 1, "title": "Atlantic"}, {"id": "ref_1", "title": "🌊", "tags": ["a", {"id": 9}]}]
+        self.assertEqual(self.invoke("algolia", "update", json.dumps(update), VELA_ALGOLIA_SEARCH_KEY=None),
+                         accepted)
+        self.assertEqual(self.invoke("algolia", "delete", "ref_1"), accepted)
+        self.assertEqual(self.invoke("algolia", "task", "1234567890123"),
+                         {"uid": 1234567890123, "indexUid": "books", "status": "succeeded"})
+        self.assertEqual(self.invoke("algolia", "task", "7"), {"uid": 7, "indexUid": "books", "status": "processing"})
+        batch = "/1/indexes/staging_books/batch"
+        self.assertEqual(self.server.calls, [
+            ("POST", batch, {"requests": [{"action": "updateObject",
+                                           "body": {"objectID": "1", "id": 1, "title": "Ocean islands 🐋"}}]}),
+            ("POST", batch, {"requests": [{"action": "partialUpdateObject", "body": dict(row, objectID=str(row["id"]))}
+                                          for row in update]}),
+            ("DELETE", "/1/indexes/staging_books/ref_1", None),
+            ("GET", "/1/indexes/staging_books/task/1234567890123", None),
+            ("GET", "/1/indexes/staging_books/task/7", None),
+        ])
+
+    def test_algolia_search_uses_only_the_read_key(self):
+        result = self.invoke("algolia", "page", QUERY, VELA_ALGOLIA_WRITE_KEY=None)
+        self.assertEqual(result, {"hits": [{"objectID": "1", "id": 1, "title": QUERY}], "offset": 1, "limit": 2,
+                                  "total": 5})
+        self.assertEqual(self.server.calls, [("POST", "/1/indexes/staging_books/query", {
+            "query": QUERY, "offset": 1, "length": 2, "attributesToHighlight": [], "attributesToSnippet": []})])
+
+    def test_typesense_imports_and_deletes(self):
+        done = {"indexUid": "books", "status": "succeeded"}
+        self.assertEqual(self.invoke("typesense", "publish"), done)
+        update = [{"id": 1, "title": "Atlantic"}, {"id": "ref_1", "title": "🌊", "tags": ["a", {"id": 9}]}]
+        self.assertEqual(self.invoke("typesense", "update", json.dumps(update), VELA_TYPESENSE_SEARCH_KEY=None), done)
+        self.assertEqual(self.invoke("typesense", "delete", "ref_1"), done)
+        partial = [{"id": 1, "title": "reject"}, {"id": 2}]
+        self.assertIn("rejected 1 of 2", self.invoke("typesense", "update", json.dumps(partial), ok=False))
+        self.invoke("typesense", "delete", "mismatch", ok=False)
+        self.assertIn("no tasks", self.invoke("typesense", "task", "1", ok=False))
+        imports = "/collections/staging_books/documents/import?action="
+        self.assertEqual(self.server.calls, [
+            ("POST", imports + "upsert", [{"id": "1", "title": "Ocean islands 🐋"}]),
+            ("POST", imports + "emplace", [dict(row, id=str(row["id"])) for row in update]),
+            ("DELETE", "/collections/staging_books/documents/ref_1", None),
+            ("POST", imports + "emplace", [{"id": "1", "title": "reject"}, {"id": "2"}]),
+            ("DELETE", "/collections/staging_books/documents/mismatch", None),
+        ])
+
+    def test_typesense_search_returns_documents(self):
+        result = self.invoke("typesense", "page", QUERY, VELA_TYPESENSE_WRITE_KEY=None)
+        self.assertEqual(result, {"hits": [{"id": "1", "title": QUERY}], "offset": 1, "limit": 2, "total": 3})
+        self.invoke("typesense", "search", "failed", ok=False)
+        search = {"collection": "staging_books", "q": QUERY, "query_by": "title,summary", "offset": 1, "limit": 2}
+        self.assertEqual(self.server.calls[0], ("POST", "/multi_search", {"searches": [search]}))
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_verified_tls_and_explicit_configuration(self):
+        port = self.server.server_port
+        for provider, prefix in (("algolia", "VELA_ALGOLIA_"), ("typesense", "VELA_TYPESENSE_")):
+            cases = [
+                ({prefix + "CA": None}, "Search transport failed"),
+                ({prefix + "ENDPOINT": f"https://localhost:{port}"}, "Search transport failed"),
+                ({prefix + "ENDPOINT": f"http://127.0.0.1:{port}"}, prefix + "ENDPOINT"),
+                ({prefix + "ENDPOINT": self.origin + "/path"}, prefix + "ENDPOINT"),
+                ({prefix + "SEARCH_KEY": None}, prefix + "SEARCH_KEY"),
+                ({prefix + "SEARCH_KEY": WRITE}, prefix + "SEARCH_KEY"),
+                ({prefix + "SEARCH_KEY": "bad\r\nToken"}, prefix + "SEARCH_KEY"),
+                ({prefix + "CA": "local.crt"}, prefix + "CA"),
+                ({prefix + "INDEX_PREFIX": "../"}, prefix + "INDEX_PREFIX"),
+                ({"VELA_SEARCH_PROVIDER": "elastic"}, "Invalid VELA_SEARCH_PROVIDER"),
+                ({"VELA_SEARCH_PROVIDER": ""}, "Invalid VELA_SEARCH_PROVIDER"),
+                ({"VELA_SEARCH_PROVIDER": None}, "Invalid VELA_MEILI configuration"),
+            ]
+            if provider == "algolia":
+                cases.append(({"VELA_ALGOLIA_APP_ID": "bad app"}, "VELA_ALGOLIA_APP_ID"))
+            else:
+                cases += [({"VELA_TYPESENSE_QUERY_BY": None}, "VELA_TYPESENSE_QUERY_BY"),
+                          ({"VELA_TYPESENSE_QUERY_BY": "title,"}, "VELA_TYPESENSE_QUERY_BY")]
+            for options, message in cases:
+                with self.subTest(provider=provider, options=options):
+                    self.assertIn(message, self.invoke(provider, "search", "trusted", ok=False, **options))
+            for options in ({prefix + "WRITE_KEY": None}, {prefix + "WRITE_KEY": READ}):
+                with self.subTest(provider=provider, options=options):
+                    self.assertIn(prefix + "WRITE_KEY", self.invoke(provider, "delete", "1", ok=False, **options))
+        self.assertEqual(self.server.calls, [])
+
+    def test_local_rejections(self):
+        documents = ("[]", "false", '{"title":"x"}', '{"id":true}', '{"id":1.5}', '{"id":-1}', '{"id":""}',
+                     '{"id":"a/"}', '[{"id":1},{"id":"1"}]', '{"id":1,"id":2}', '[{"id":1},2]',
+                     '{"id":12345678901234567}', json.dumps([{"id": i} for i in range(101)]))
+        for provider in ("algolia", "typesense"):
+            for op, value in (("bad-limit", ""), ("bad-offset", ""), ("too-large", ""), ("search", "x" * 4097),
+                              ("delete", ""), ("delete", "../x"), ("delete", "x%2Fy")):
+                with self.subTest(provider=provider, op=op, value=value[:12]):
+                    self.invoke(provider, op, value, ok=False)
+            for data in documents:
+                with self.subTest(provider=provider, data=data[:24]):
+                    self.invoke(provider, "update", data, ok=False)
+            # The configured prefix counts toward the 128-byte index name limit.
+            for index in ("../x", "bad?token", "x" * 121):
+                with self.subTest(provider=provider, index=index[:12]):
+                    self.assertIn("Invalid search index", self.invoke(provider, "search", "ok", index=index, ok=False))
+        for uid in ("001", "1/other", "12345678901234567", ""):
+            self.invoke("algolia", "task", uid, ok=False)
+        self.invoke("algolia", "update", '{"id":1,"objectID":"2"}', ok=False)
+        self.assertEqual(self.server.calls, [])
+
+    def test_invalid_responses_omit_provider_text(self):
+        queries = ("secret", "redirect", "malformed", "wrong-hit", "too-many", "large", "advertised")
+        for provider in ("algolia", "typesense"):
+            for query in queries:
+                with self.subTest(provider=provider, query=query):
+                    self.invoke(provider, "search", query, ok=False)
+        self.invoke("algolia", "delete", "1", index="bad", ok=False)
+        self.invoke("algolia", "task", "8", ok=False)
+        self.assertEqual([path for _, path, _ in self.server.calls],
+                         ["/1/indexes/staging_books/query"] * 7 + ["/multi_search"] * 7 +
+                         ["/1/indexes/staging_bad/1", "/1/indexes/staging_books/task/8"])
+
+
+if __name__ == "__main__":
+    unittest.main()

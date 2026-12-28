@@ -24,6 +24,7 @@ void VWEnterResponseHandler(unsigned int seconds) {
     sigaddset(&alarms, SIGALRM);
     if (signal(SIGALRM, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &alarms, NULL)) _exit(1);
     alarm(seconds);
+    VWEnableAwait(seconds);
 }
 
 static NSDictionary *plan(id item, NSString *database, NSDictionary *programs, unsigned int handlerSeconds) {

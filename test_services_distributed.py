@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from service import redis
-from test_services import HERE, SCRATCH
+from test_services import HERE, SCRATCH, fixture
 from test_services_production import certificates, secure_redis, PROGRAM
 import release
 
@@ -27,7 +28,7 @@ class Distributed(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="services-dist-", dir=SCRATCH)
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
-        certificates(cls.root)
+        cls.tls = certificates(cls.root, cluster=True)
         app = cls.root / "source"
         cls.bundle = cls.root / "bundle"
         shutil.copytree(HERE / "starter", app)
@@ -70,6 +71,72 @@ class Distributed(unittest.TestCase):
 
     def invoke(self, volume, name, *args, error=False):
         return self.execute([self.bundle / "server", name, volume / "app.sqlite3", *args], error)
+
+    def test_cluster_routing(self):
+        from test_redis_cluster import cluster, on
+        with cluster(self.home) as ports:
+            # Unknown primaries stop installation before any library is changed.
+            with patch.dict(os.environ, VELA_REDIS_CLUSTER="127.0.0.1:" + ports[1]):
+                self.assertIn("Unapproved", self.web(self.a, "queue:install", error=True))
+            with patch.dict(os.environ, VELA_QUEUE="other"):
+                self.assertIn("queue:install", self.web(self.a, "queue:stats", error=True))
+            self.web(self.a, "queue:install")
+            # The seed owns demo:other, node 2 owns demo:many, node 3 owns demo:default.
+            for queue in ("other", "many", "default"):
+                with patch.dict(os.environ, VELA_QUEUE=queue):
+                    self.invoke(self.a, "once", json.dumps({"recipient": "ana", "message": queue}))
+                    self.assertEqual(json.loads(self.web(self.b, "queue:stats")),
+                                     [{"state": "ready", "count": 1}])
+                    self.web(self.b, "queue:work")
+            inbox = json.loads(self.web(self.b, "notifications:list", "ana"))
+            self.assertEqual(sorted(msg["message"] for msg in inbox), ["default", "many", "other"])
+            self.assertEqual(self.invoke(self.a, "count"), "1")
+            self.assertEqual(self.invoke(self.b, "count"), "2")
+            self.invoke(self.a, "set", "cluster")
+            self.assertEqual(self.invoke(self.b, "get"), "cluster")
+            self.invoke(self.a, "del")
+            with patch.dict(os.environ, VELA_REDIS_CLUSTER="127.0.0.1:" + ports[1]):
+                self.assertIn("Unapproved", self.web(self.a, "queue:stats", error=True))
+                self.assertIn("unapproved", self.invoke(self.a, "count", error=True))
+            # The first TCP connection fails before AUTH. A second seed is safe.
+            with socket.socket() as down:
+                down.bind(("127.0.0.1", 0))
+                with patch.dict(os.environ, VELA_REDIS_PORT=str(down.getsockname()[1])):
+                    self.assertEqual(self.invoke(self.a, "count"), "3")
+                    self.assertEqual(self.web(self.b, "queue:stats"), "[]")
+            # Move an empty slot. The original owner replies ASK until handoff.
+            key = "vela:4:prod:sample"
+            slot = on(ports[1], "CLUSTER", "KEYSLOT", key)
+            src, dst = ports[1], ports[2]
+            on(dst, "CLUSTER", "SETSLOT", slot, "IMPORTING", on(src, "CLUSTER", "MYID"))
+            on(src, "CLUSTER", "SETSLOT", slot, "MIGRATING", on(dst, "CLUSTER", "MYID"))
+            self.invoke(self.a, "set", "moving")
+            self.assertEqual(redis.raw("GET", key, key=key), "moving")
+            self.assertEqual(self.invoke(self.b, "get"), "moving")
+            self.assertEqual(on(dst, "CLUSTER", "COUNTKEYSINSLOT", slot), "1")
+
+    def test_cluster_errors_do_not_replay_writes(self):
+        from test_redis_cluster import Fault
+        with fixture(Fault) as seed, fixture(Fault) as second:
+            seed.context = second.context = self.tls
+            seed_port, peer = str(seed.server_address[1]), str(second.server_address[1])
+            os.environ.update(VELA_REDIS_PORT=seed_port, VELA_REDIS_CLUSTER="127.0.0.1:" + peer)
+            second.reply = b"+OK\r\n"
+            for seed.reply in (b"", b"-TRYAGAIN busy\r\n", b"-MOVED 9 :" + peer.encode() + b"\r\n"):
+                seed.commands.clear()
+                self.invoke(self.a, "count", error=True)
+                self.web(self.b, "queue:push", "notify", "{}", error=True)
+                self.assertEqual(seed.commands, [b"AUTH", b"EVAL", b"AUTH", b"FCALL"])
+                self.assertEqual(second.commands, [])
+            # Two misconfigured peers keep redirecting the request back and forth.
+            for slot, invoke in ((16337, lambda: self.invoke(self.a, "count", error=True)),
+                                 (15166, lambda: self.web(self.b, "queue:stats", error=True))):
+                seed.commands.clear()
+                second.commands.clear()
+                seed.reply = f"-MOVED {slot} :{peer}\r\n".encode()
+                second.reply = f"-MOVED {slot} :{seed_port}\r\n".encode()
+                self.assertIn("redirects", invoke())
+                self.assertEqual(seed.commands.count(b"AUTH") + second.commands.count(b"AUTH"), 5)
 
     def test_persistent_workflow(self):
         plan = [{"job": "welcome", "payload": {"name": "Ana", "recipient": "ana"}},

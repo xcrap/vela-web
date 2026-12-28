@@ -1,4 +1,4 @@
-#import "transport.h"
+#import "cloud.h"
 #import <curl/curl.h>
 
 enum { maxObject = 2 * 1024 * 1024 };
@@ -24,6 +24,7 @@ BOOL VWCloudConfig(NSDictionary *env) {
                     VWMatch(endpoint, @"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}");
     NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
     return (loopback || VWMatch(endpoint, @"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?")) &&
+        (!env[@"VELA_S3_CA"] || [env[@"VELA_S3_CA"] hasPrefix:@"/"]) &&
         VWMatch(env[@"VELA_S3_BUCKET"], @"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]") &&
         VWMatch(env[@"VELA_S3_REGION"], @"[a-z0-9-]{1,63}") &&
         VWMatch(env[@"VELA_S3_ACCESS_KEY"], @"[A-Za-z0-9_-]{1,128}") &&
@@ -33,22 +34,27 @@ BOOL VWCloudConfig(NSDictionary *env) {
 
 NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body);
 
-static size_t readTag(char *bytes, size_t unit, size_t count, void *target) {
+static size_t readHeaders(char *bytes, size_t unit, size_t count, void *target) {
     if (!unit || count > 16384 / unit) return 0;
     size_t size = unit * count;
-    if (size >= 5 && !strncasecmp(bytes, "ETag:", 5)) {
+    const char *separator = memchr(bytes, ':', size);
+    if (!separator) return size;
+    size_t n = separator - bytes;
+    NSString *name = [[NSString alloc] initWithBytes:bytes length:n encoding:NSASCIIStringEncoding].lowercaseString;
+    if ([name isEqual:@"etag"] || [name isEqual:@"content-length"] ||
+        [name isEqual:@"content-type"] || [name isEqual:@"last-modified"]) {
         NSMutableDictionary *headers = (__bridge NSMutableDictionary *)target;
-        NSString *line = [[NSString alloc] initWithBytes:bytes + 5 length:size - 5 encoding:NSASCIIStringEncoding];
-        if (!line || headers[@"etag"]) return 0;
-        headers[@"etag"] = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *line = [[NSString alloc] initWithBytes:bytes+n+1 length:size-n-1 encoding:NSASCIIStringEncoding];
+        if (!line || headers[name]) return 0;
+        headers[name] = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     }
     return size;
 }
 
 // Only the configured origin is eligible for credentials.
 // No redirect or proxy may route the request to another service.
-long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
-                     NSString *query, NSMutableDictionary *response) {
+static long transfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
+                     NSString *query, NSMutableDictionary *response, VWCloudFile *file) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{ ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; });
@@ -60,6 +66,8 @@ long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData 
     if (!curl) return 0;
     struct curl_slist *list = NULL;
     long status = 0;
+    const char *ca = [env[@"VELA_S3_CA"] fileSystemRepresentation];
+    curl_off_t limit = file ? file->limit : maxObject;
     for (NSString *header in headers) {
         struct curl_slist *next = curl_slist_append(list, header.UTF8String);
         if (!next) goto done;
@@ -71,27 +79,42 @@ long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData 
         !curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) &&
         !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) &&
         !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) &&
+        (!ca || !curl_easy_setopt(curl, CURLOPT_CAINFO, ca)) &&
         !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
         !curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L) &&
-        !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, query ? 30000L : 4000L) &&
+        !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, query || file ? 30000L : 4000L) &&
         !curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list) &&
-        (!response || (!curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, readTag) &&
+        (!response || (!curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, readHeaders) &&
                        !curl_easy_setopt(curl, CURLOPT_HEADERDATA, (__bridge void *)response))) &&
-        !curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, appendChunk) &&
-        !curl_easy_setopt(curl, CURLOPT_WRITEDATA, (__bridge void *)result) &&
+        !curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file ? VWCloudWriteFile : appendChunk) &&
+        !curl_easy_setopt(curl, CURLOPT_WRITEDATA, file ? (void *)file : (__bridge void *)result) &&
         // HEAD describes the full object size but never reads its bytes.
-        ([method isEqual:@"HEAD"] || !curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)maxObject)) &&
+        ([method isEqual:@"HEAD"] || !curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, limit)) &&
         (!body || (!curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.length) &&
                    !curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.bytes ?: ""))) &&
         (![method isEqual:@"HEAD"] || !curl_easy_setopt(curl, CURLOPT_NOBODY, 1L)) &&
         !curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.UTF8String) &&
         curl_easy_perform(curl) == CURLE_OK) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        if (file && status == 200) {
+            curl_off_t expected = -1;
+            if (curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected) != CURLE_OK ||
+                expected < 0 || (uint64_t)expected != file->written) status = 0;
+        }
     }
 done:
     curl_easy_cleanup(curl);
     curl_slist_free_all(list);
     return status;
+}
+
+long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
+                     NSString *query, NSMutableDictionary *response) {
+    return transfer(env, method, key, body, result, query, response, NULL);
+}
+
+long VWCloudDownload(NSDictionary *env, NSString *key, VWCloudFile *file) {
+    return transfer(env, @"GET", key, nil, nil, nil, nil, file);
 }
 
 static vx_result object(NSString *op, NSString *key, NSData *body, uint8_t *output, size_t capacity) {
@@ -145,4 +168,31 @@ vx_result vx_ext_cloudWrite(const char *key, const uint8_t *bytes, uint64_t n) {
 
 vx_result vx_ext_cloudRead(const char *key, uint8_t *bytes, uint64_t n) {
     @autoreleasepool { return object(@"fetch", @(key), nil, bytes, n); }
+}
+
+vx_result vx_ext_cloudHead(const char *path) {
+    @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (vx_len(path) != strlen(path) || !VWCloudKey(@(path))) return vx_error("Invalid object key");
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+        long status = VWCloudTransfer(env, @"HEAD", @(path), nil, [NSMutableData data], nil, headers);
+        if (status == 404) return vx_error("Object not found");
+        NSString *length = headers[@"content-length"];
+        if (status != 200 || !VWMatch(length, @"[0-9]{1,19}") ||
+            strtoull(length.UTF8String, NULL, 10) > INT64_MAX) return vx_error("Invalid object metadata");
+        NSMutableDictionary *meta = [@{@"size":@(length.longLongValue)} mutableCopy];
+        if (headers[@"etag"]) meta[@"etag"] = headers[@"etag"];
+        if (headers[@"content-type"]) {
+            NSString *media = [headers[@"content-type"] componentsSeparatedByString:@";"].firstObject;
+            meta[@"content_type"] = [media stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        }
+        if (headers[@"last-modified"]) {
+            time_t stamp = curl_getdate([headers[@"last-modified"] UTF8String], NULL);
+            if (stamp == -1) return vx_error("Invalid object timestamp");
+            meta[@"last_modified"] = @(stamp);
+        }
+        NSData *bytes = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
+        return bytes ? vx_ok(bytes.bytes, bytes.length) : vx_error("Could not encode object metadata");
+    }
 }

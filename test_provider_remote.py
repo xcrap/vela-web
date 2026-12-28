@@ -23,12 +23,19 @@ import updates
 class Files(Relay):
     def handle(self):
         path = self.rfile.readline().decode().split()[1]
-        while self.rfile.readline() not in (b"\r\n", b""):
-            pass
+        token = None
+        for line in self.rfile:
+            if line == b"\r\n":
+                break
+            name, _, value = line.partition(b":")
+            if name.lower() == b"authorization":
+                token = value.strip()
         self.server.commands.append(path)
         if hasattr(self.server, "before_response"):
             self.server.before_response(path)
         status, body = self.server.values.get(path, (404, b""))
+        if token != getattr(self.server, "required_token", None):
+            status, body = 401, b"wrong credentials"
         self.wfile.write(f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(body)}\r\n"
                          f"Location: /redirect\r\nConnection: close\r\n\r\n".encode() + body)
 
@@ -120,6 +127,63 @@ class RemoteProviders(unittest.TestCase):
             self.assertEqual(wanted, updates.snapshot(self.app, False))
             self.assertEqual(len(server.commands), 1)
             self.cli("package:verify", self.app)
+
+    def test_private_catalog_and_offline_repair(self):
+        cache = self.root / "cache"
+        with self.registry() as server, patch.dict(os.environ, {"TEST_REGISTRY_READ": "synthetic-token"}):
+            server.required_token = b"Bearer synthetic-token"
+            pin = self.publish(server)
+            opts = [self.url, "--sha256", pin, "--cache", cache]
+            self.cli("package:search", *opts, *self.trust, error="HTTP 401")
+            self.cli("package:add", self.app, *opts, *self.trust, "--token-env", "TEST_REGISTRY_READ",
+                     "--provider", "money")
+            self.assertEqual(len(server.commands), 3)
+            for file in [self.app / "providers.lock", *cache.glob("*.json")]:
+                self.assertNotIn(b"synthetic-token", file.read_bytes())
+            self.assertEqual(len(list(cache.glob("*.json"))), 2)
+            original = updates.snapshot(self.app, False)
+            (self.app / "money.vel").unlink()
+            self.cli("package:restore", self.app, self.url, "--cache", cache, "--offline")
+            self.assertEqual(original, updates.snapshot(self.app, False))
+            self.cli("package:verify", self.app)
+            self.assertEqual(len(server.commands), 3)
+        # A fresh app can consume both the index and its objects after the server exits.
+        other = self.root / "other"
+        scaffold(other, quiet=True)
+        self.cli("package:discover", other, *opts, "--offline")
+        self.assertEqual(self.cli("package:list", other), "money 1.0.0\n")
+        self.assertIn("money 1.0.0", self.cli("package:search", *opts, "--offline"))
+
+    def test_cache_integrity_and_offline_misses(self):
+        cache = self.root / "cache"
+        before = updates.snapshot(self.app, False)
+        with self.registry() as server:
+            pin = self.publish(server)
+            opts = [self.url, "--sha256", pin, "--cache", cache]
+            self.cli("package:search", self.url, "--sha256", pin, "--offline", error="--cache")
+            self.cli("package:search", *opts, "--offline", error="not cached")
+            self.assertFalse(cache.exists())
+            self.cli("package:search", *opts, *self.trust)
+            self.cli("package:update", self.app, *opts, "--offline", "--token-env", "NEVER", error="--offline")
+            self.cli("package:discover", self.app, *opts, "--offline", error="not cached")
+            index = cache / (pin + ".json")
+            index.write_bytes(b"{}")
+            self.cli("package:search", *opts, *self.trust, error="SHA-256")
+            index.unlink()
+            index.symlink_to(self.root / "release" / "index.json")
+            self.cli("package:search", *opts, "--offline", error="regular file")
+            self.cli("package:discover", self.app, self.catalog, "--cache", cache, error="HTTPS URL")
+            self.cli("package:discover", self.app, self.url, "--sha256", pin, "--cache", self.app / "objects",
+                     error="outside the application")
+            self.assertEqual(server.commands, ["/v1/index.json"])
+        self.assertEqual(before, updates.snapshot(self.app, False))
+
+    def test_private_catalog_requires_explicit_token(self):
+        with self.registry() as server, patch.dict(os.environ, {"TEST_REGISTRY_READ": "bad\nvalue"}):
+            opts = [self.url, "--sha256", self.publish(server), *self.trust]
+            for name in ("", "NO_TEST_REGISTRY_TOKEN", "TEST_REGISTRY_READ", "Invalid-Name"):
+                self.cli("package:search", *opts, "--token-env", name, error="token")
+            self.assertFalse(server.commands)
 
     def test_explicit_trust_precedes_install(self):
         before = updates.snapshot(self.app, False)
