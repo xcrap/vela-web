@@ -1,0 +1,95 @@
+import web
+import router
+import orm
+import json
+
+// Bound only on a match. The database is the configured ORM connection.
+struct Action {
+    method: string
+    path: string
+    body: string
+    params: string
+    database: string
+}
+
+struct Group {
+    method: string
+    path: string
+    input: string
+    database: string
+    allow: string
+    status: u64
+    format: string
+    // Only unmatched groups retain a prefix. A match replaces it with the response body.
+    prefixOrBody: string
+}
+
+fn start(request: web.Request, current: router.Router) -> Group {
+    return Group(request.method, request.path, request.body, request.database, current.allow, 0, "", "")
+}
+
+// A nested prefix applies only while its registrar is executing.
+fn group(current: Group, prefix: string, register: scoped fn(Group) -> Group) -> Group {
+    if current.status != 0 { return current }
+    if prefix.len < 2 || prefix[0] != '/' || prefix[prefix.len - 1] == '/' {
+        fail("Route group prefix must start with / and end with a segment")
+    }
+    child = current
+    child.prefixOrBody = current.prefixOrBody + prefix
+    done = register(child)
+    if done.status == 0 { done.prefixOrBody = current.prefixOrBody }
+    return done
+}
+
+fn bind(group: Group, method: string, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    if group.status != 0 { return group }
+    next = group
+    current = router.Router(group.method, group.path, false, "{}", group.allow)
+    match = router.route(current, method, group.prefixOrBody + path)
+    next.allow = match.allow
+    if match.matched {
+        result = action(Action(group.method, group.path, group.input, match.params, orm.connection(group.database)))
+        next.status = result.status
+        next.format = result.format
+        next.allow = result.allow
+        next.prefixOrBody = result.body
+    }
+    return next
+}
+
+fn param(action: Action, key: string) -> string {
+    value = json.getString(action.params, key)
+    if !value.ok { fail("Missing route parameter " + key) }
+    return value.value
+}
+
+fn get(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "GET", path, action)
+}
+
+fn post(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "POST", path, action)
+}
+
+fn put(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "PUT", path, action)
+}
+
+fn patch(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "PATCH", path, action)
+}
+
+fn delete(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "DELETE", path, action)
+}
+
+fn options(group: Group, path: string, action: scoped fn(Action) -> web.Response) -> Group {
+    return bind(group, "OPTIONS", path, action)
+}
+
+fn finish(group: Group) -> web.Response {
+    if group.status == 0 {
+        return router.unmatched(router.Router(group.method, group.path, false, "{}", group.allow))
+    }
+    return web.Response(group.status, group.format, group.allow, group.prefixOrBody)
+}

@@ -25,9 +25,10 @@ static id column(sqlite3_stmt *stmt, int index) {
     }
 }
 
-NSArray *VAQuery(sqlite3 *db, const char *sql, NSArray *args) {
+NSArray *VAQuery(VAStore *db, const char *sql, NSArray *args) {
+    if (db->postgres) return VASharedQuery(db, sql, args);
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return nil;
+    if (sqlite3_prepare_v2(db->local, sql, -1, &stmt, NULL) != SQLITE_OK) return nil;
     int rc = SQLITE_OK;
     for (NSUInteger i = 0; i < args.count && rc == SQLITE_OK; i++)
         rc = bindValue(stmt, (int)i + 1, args[i]);
@@ -44,25 +45,45 @@ NSArray *VAQuery(sqlite3 *db, const char *sql, NSArray *args) {
         }
         rc = sqlite3_step(stmt);
     }
-    return sqlite3_finalize(stmt) == SQLITE_OK && rc == SQLITE_DONE ? row : nil;
+    if (sqlite3_finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE) return nil;
+    db->changes = sqlite3_changes64(db->local);
+    return row;
+}
+
+static BOOL begin(VAStore *db) {
+    return sqlite3_open_v2(VWDatabase().fileSystemRepresentation, &db->local, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+        sqlite3_busy_timeout(db->local, 2000) == SQLITE_OK &&
+        sqlite3_exec(db->local, "PRAGMA foreign_keys = ON; BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+// Keep mail invisible to the local delivery worker until the account change
+// has committed. An outbox insertion failure aborts that change on both stores.
+BOOL VAMail(VAStore *db, NSString *recipient, NSString *subject, NSString *body) {
+    if (!db->local && !begin(db)) return NO;
+    VAStore mail = {.local = db->local};
+    return VAQuery(&mail, "INSERT INTO _vx_mail(recipient,subject,body,state) SELECT ?,?,?,? WHERE ?",
+                   @[recipient ?: @"", subject, body, VWProduction() ? @"private" : @"local", @(recipient != nil)]) != nil;
 }
 
 // The same lock covers checking a session and changing the associated rows.
-id VATransaction(id (^body)(sqlite3 *db)) {
-    if (!VWDatabase().length || !VWState()) return nil;
-    sqlite3 *db = NULL;
+id VATransaction(id (^body)(VAStore *db)) {
+    if (!VWDatabase().length || !VWState() || VWState()[@"auth.unavailable"]) return nil;
+    const char *url = getenv("VELA_AUTH_DATABASE_URL");
+    if (url) return VASharedTransaction([NSString stringWithUTF8String:url], body);
+    VAStore db = {.now = time(NULL)};
     id result = nil;
-    if (sqlite3_open_v2(VWDatabase().fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
-        sqlite3_busy_timeout(db, 2000);
-        if (sqlite3_exec(db, "PRAGMA foreign_keys = ON; BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
-            result = body(db);
-            if (result && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
-                result = nil;
-            if (!result) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        }
+    if (begin(&db)) {
+        result = body(&db);
+        if (result && sqlite3_exec(db.local, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+            result = nil;
+        if (!result) sqlite3_exec(db.local, "ROLLBACK", NULL, NULL, NULL);
     }
-    sqlite3_close(db);
+    sqlite3_close(db.local);
     return result;
+}
+
+uint64_t vx_ext_authUnavailable(void) {
+    return VWState()[@"auth.unavailable"] != nil;
 }
 
 NSData *VADigest(NSString *text) {
@@ -92,7 +113,7 @@ NSString *VARandomToken(void) {
 // Multiple local projects can share one browser. Cookies have no port scope.
 static NSString *cookieName(void) {
     NSString *prefix = VWProduction() ? @"__Host-vela_session_" : @"vela_session_";
-    return [prefix stringByAppendingString:hex(VADigest(VWDatabase()).bytes, 8)];
+    return [prefix stringByAppendingString:hex(VADigest(VWState()[@"auth.scope"] ?: VWDatabase()).bytes, 8)];
 }
 
 static NSData *sessionKey(void) {
@@ -116,13 +137,21 @@ void VASetCookie(NSString *token) {
     VWSetHeader(@"Set-Cookie", VWProduction() ? [value stringByAppendingString:@"; Secure"] : value);
 }
 
-NSArray *VASession(sqlite3 *db) {
+NSArray *VASession(VAStore *db) {
     if (VAHasAuthorization()) return @[];
     NSData *key = sessionKey();
     if (!key) return @[];
-    NSNumber *now = @(time(NULL));
-    NSArray *row = VAQuery(db, "SELECT token_hash, csrf, user_id, last_used FROM auth_sessions "
-                             "WHERE token_hash=? AND last_used > ?-1800 AND created > ?-28800", @[key, now, now]);
+    NSNumber *now = @(db->now);
+    // Take locks in the same order as account maintenance, then recheck the
+    // session after any concurrent password change or privilege revocation.
+    if (db->postgres && !VAQuery(db,
+        "SELECT id FROM auth_users WHERE id=(SELECT user_id FROM auth_sessions WHERE token_hash=?) FOR UPDATE",
+        @[key])) return nil;
+    NSArray *row = VAQuery(db, db->postgres ?
+        "SELECT token_hash, csrf, user_id, last_used FROM auth_sessions "
+        "WHERE token_hash=? AND last_used>? AND created>? FOR UPDATE" :
+        "SELECT token_hash, csrf, user_id, last_used FROM auth_sessions "
+        "WHERE token_hash=? AND last_used>? AND created>?", @[key, @(db->now - 1800), @(db->now - 28800)]);
     if (row.count && ![row[3] isEqual:now] &&
         !VAQuery(db, "UPDATE auth_sessions SET last_used=? WHERE token_hash=?", @[now, key]))
         return nil;
@@ -137,12 +166,13 @@ BOOL VAVerified(NSArray *session, const char *token) {
 }
 
 // A fresh random ID and CSRF token also discard all prior session data.
-BOOL VAReplace(sqlite3 *db, NSString *token, NSNumber *user, NSString *csrf) {
+BOOL VAReplace(VAStore *db, NSString *token, NSNumber *user, NSString *csrf) {
     NSData *old = sessionKey();
     if (old && !VAQuery(db, "DELETE FROM auth_sessions WHERE token_hash=?", @[old])) return NO;
     if (!token.length) return YES;
-    NSNumber *now = @(time(NULL));
-    if (!VAQuery(db, "DELETE FROM auth_sessions WHERE last_used <= ?-1800 OR created <= ?-28800", @[now, now]))
+    NSNumber *now = @(db->now);
+    if (!VAQuery(db, "DELETE FROM auth_sessions WHERE last_used<=? OR created<=?",
+                 @[@(db->now - 1800), @(db->now - 28800)]))
         return NO;
     return VAQuery(db, "INSERT INTO auth_sessions(token_hash,user_id,csrf,created,last_used) VALUES(?,?,?,?,?)",
                    @[VADigest(token), user ?: NSNull.null, csrf, now, now]) != nil;
@@ -157,9 +187,10 @@ NSString *VAJSON(id object) {
 // Refer only to the token digest here so idle session expiry stays independent.
 void VAFlashBegin(void) {
     if (VAHasAuthorization() || !VWHeader(@"cookie").length) return;
-    NSData *digest = sessionKey();
-    if (!digest) return;
-    VATransaction(^id(sqlite3 *db) {
+    if (!getenv("VELA_AUTH_DATABASE_URL") && !sessionKey()) return;
+    VATransaction(^id(VAStore *db) {
+        NSData *digest = sessionKey();
+        if (!digest) return @YES;
         if (!VAQuery(db, "DELETE FROM auth_values WHERE token_hash=? AND flash=2", @[digest])) return nil;
         return VAQuery(db, "UPDATE auth_values SET flash=2 WHERE token_hash=? AND flash=1", @[digest]);
     });

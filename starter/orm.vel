@@ -241,6 +241,23 @@ fn statements(database: string) -> Result {
     return execute(table(database, ""), "statements", "")
 }
 
+// Request totals include all ORM connections. Reading a snapshot has no
+// database side effects and never requires a connection string.
+extern fn ormQueryCount() -> u64
+extern fn ormStats() -> Result
+
+fn queryCount() -> u64 {
+    return ormQueryCount()
+}
+
+fn stats() -> Result {
+    return ormStats()
+}
+
+fn nPlusOne() -> Result {
+    return json.raw(stats()?, "warnings")
+}
+
 // A descriptor names both the SQL relationship and the output JSON field.
 // Reuse a descriptor for eager reads and many-to-many writes.
 struct Relation {
@@ -265,8 +282,59 @@ fn manyToMany(model: string, pivot: string, ownerKey: string, relatedKey: string
         "," + json.quote(ownerKey) + "," + json.quote(relatedKey) + "]")
 }
 
+// Traverse parent -> intermediate -> model without returning intermediate rows.
+fn through(model: string, intermediate: string, ownerKey: string, intermediateKey: string) -> Relation {
+    return Relation(model, "[\"through\"," + json.quote(model) + "," + json.quote(intermediate) +
+        "," + json.quote(ownerKey) + "," + json.quote(intermediateKey) + "]")
+}
+
+fn oneThrough(model: string, intermediate: string, ownerKey: string, intermediateKey: string) -> Relation {
+    return Relation(model, "[\"oneThrough\"," + json.quote(model) + "," + json.quote(intermediate) +
+        "," + json.quote(ownerKey) + "," + json.quote(intermediateKey) + "]")
+}
+
+fn latestChild(model: string, foreignKey: string) -> Relation {
+    return Relation(model, "[\"latest\"," + json.quote(model) + "," + json.quote(foreignKey) + "]")
+}
+
 fn named(relation: Relation, name: string) -> Relation {
     return Relation(name, relation.definition)
+}
+
+// Build one branch at a time. Nesting a second branch on the same relation
+// keeps both branches and fetches their common parent once.
+fn nested(relation: Relation, child: Relation) -> Relation {
+    return Relation(relation.name, "[\"nested\"," + relation.definition + "," +
+        json.quote(child.name) + "," + child.definition + "]")
+}
+
+fn matching(relation: Relation, column: string, value: string) -> Relation {
+    return Relation(relation.name, "[\"where\"," + relation.definition + "," +
+        json.quote(column) + "," + json.quote(value) + "]")
+}
+
+fn counted(relation: Relation) -> Relation {
+    return Relation(relation.name + "_count", "[\"count\"," + relation.definition + "]")
+}
+
+// Restrict related records to public fields. Include keys needed by children.
+fn columns(relation: Relation, names: string) -> Relation {
+    return Relation(relation.name, "[\"columns\"," + relation.definition + "," + json.quote(names) + "]")
+}
+
+// A polymorphic target uses <field>_id and <field>_type. On the inverse side
+// only tables explicitly mapped by the application are candidates.
+fn morphMany(model: string, field: string, kind: string) -> Relation {
+    return matching(children(model, field + "_id"), field + "_type", kind)
+}
+
+fn morphOne(model: string, field: string, kind: string) -> Relation {
+    return matching(oneChild(model, field + "_id"), field + "_type", kind)
+}
+
+fn morphTo(field: string, models: string) -> Relation {
+    return Relation(field, "[\"morph\"," + json.quote(field + "_type") + "," +
+        json.quote(field + "_id") + "," + json.quote(models) + "]")
 }
 
 extern fn ormLoad(database: string, rows: string, name: string, definition: string) -> Result
@@ -277,6 +345,21 @@ fn load(database: string, rows: string, relation: Relation) -> Result {
 
 fn eager(query: Query, relation: Relation) -> Result {
     return load(query.database, all(query)?, relation)
+}
+
+fn eagerOne(query: Query, relation: Relation) -> Result {
+    row = first(query)?
+    if row == "null" { return success("null") }
+    return json.at(load(query.database, "[" + row + "]", relation)?, 0)
+}
+
+fn eagerCursor(query: Query, relation: Relation, token: string, size: u64) -> Result {
+    if size > 128 { return failure("Eager loading accepts up to 128 parents per page") }
+    result = cursor(query, token, size)?
+    rows = load(query.database, json.raw(result, "data")?, relation)?
+    return success("{\"data\":" + rows + ",\"per_page\":" + text(size) +
+        ",\"next_cursor\":" + json.raw(result, "next_cursor")? +
+        ",\"previous_cursor\":" + json.raw(result, "previous_cursor")? + "}")
 }
 
 struct Link {

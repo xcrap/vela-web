@@ -1,0 +1,14 @@
+[
+  {"visit":"/account/register", "visible":"#email"},
+  {"fill":"#email","value":"demo-owner@example.test"},
+  {"fill":"#password","value":"synthetic local account 73"},
+  {"click":"form.login button","path":"/account","contains":"Your teams"},
+  {"click":"a[href='/teams']","path":"/teams","contains":"Create a team"},
+  {"fill":"#name","value":"São Miguel"},
+  {"click":"form[action='/api/teams'] button","path":"/teams/1","contains":"São Miguel"},
+  {"fill":"#label","value":"Field supplies"},
+  {"fill":"#cents","value":"1250"},
+  {"click":"form.login button","contains":"Field supplies"},
+  {"click":"button[value=paid]","contains":"#1 · paid"},
+  {"visible":"footer a[href='/account']","contains":"€12.50"}
+]

@@ -1,3 +1,4 @@
+import web
 import json
 
 extern fn taskBatch(tasks: string, milliseconds: u64) -> Result
@@ -19,4 +20,15 @@ fn run(task: string, milliseconds: u64) -> Result {
 
 fn join(first: string, second: string, milliseconds: u64) -> Result {
     return taskBatch("[" + first + "," + second + "]", milliseconds)
+}
+
+// Finish routing now. The listener frees the handler slot and waits for an
+// isolated Vela job to produce a JSON document on the original connection.
+fn defer(name: string, payload: string, milliseconds: u64) -> web.Response {
+    parsed = json.parse(payload)
+    if !parsed.ok || payload.len > 16384 || milliseconds == 0 || milliseconds > 30000 {
+        return web.error(500, "Invalid deferred job")
+    }
+    return web.Response(200, "defer", "", "{\"ms\":" + text(milliseconds) +
+        ",\"task\":" + job(name, payload) + "}")
 }

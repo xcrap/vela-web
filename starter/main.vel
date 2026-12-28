@@ -1,3 +1,4 @@
+import inspector
 import channels
 import providers
 import json
@@ -10,11 +11,14 @@ import controller
 import jobs
 import middleware
 import router
+import routes
+import resources
 import schema
 import uploads
 import web
 
 fn dispatch(request: web.Request) -> web.Response {
+    if request.method == "GET" && request.path == "/__vela" { return inspector.show(request) }
     if router.group(request.path, "/account") { return account.dispatch(request) }
     if router.group(request.path, "/auth") { return auth.dispatch(request) }
     if request.method == "--routes" {
@@ -77,7 +81,7 @@ fn dispatch(request: web.Request) -> web.Response {
     r = router.delete(r, "/api/files/{key}")
     if r.matched { return uploads.destroy(router.param(r, "key")) }
 
-    return router.unmatched(r)
+    return routes.finish(resources.register(routes.start(request, r)))
 }
 
 fn main() {

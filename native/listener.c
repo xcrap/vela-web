@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,11 +28,23 @@ static void *watch_supervisor(void *arg) {
     _exit(1);
 }
 
-int web_inherit(const char *spec, unsigned *port) {
+bool web_watch_supervisor(int control) {
+    pthread_t watcher;
+    return !pthread_create(&watcher, NULL, watch_supervisor, (void *)(intptr_t)control) &&
+           !pthread_detach(watcher);
+}
+
+int web_inherit(const char *spec, unsigned *port, unsigned *timeout_ms) {
     int listener = descriptor(&spec, ':');
     if (listener < 0) return -1;
-    int control = descriptor(&spec, '\0');
+    bool timed = strchr(spec, ':') != NULL;
+    int control = descriptor(&spec, timed ? ':' : '\0');
     if (control < 0 || control == listener) return -1;
+    if (timed) {
+        if (!*spec || strlen(spec) > 6 || spec[strspn(spec, "0123456789")]) return -1;
+        *timeout_ms = strtoul(spec, NULL, 10);
+        if (!*timeout_ms || *timeout_ms > 300000) return -1;
+    }
     struct sockaddr_in addr;
     socklen_t len = sizeof addr;
     struct sockaddr_storage peer;
@@ -43,8 +56,6 @@ int web_inherit(const char *spec, unsigned *port) {
         getpeername(control, (struct sockaddr *)&peer, &plen) || peer.ss_family != AF_UNIX)
         return -1;
     *port = ntohs(addr.sin_port);
-    pthread_t watcher;
-    if (pthread_create(&watcher, NULL, watch_supervisor, (void *)(intptr_t)control) ||
-        pthread_detach(watcher) || write(control, "+", 1) != 1) return -1;
+    if (!web_watch_supervisor(control) || write(control, "+", 1) != 1) return -1;
     return listener;
 }

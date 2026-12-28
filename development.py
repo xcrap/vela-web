@@ -19,6 +19,7 @@ def add_commands(commands, *, packaged=False):
     if not packaged:
         watch = commands.add_parser("dev", help="recompile .vel changes and serve the latest successful build")
         watch.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+        watch.add_argument("--inspect", action="store_true", help="enable local /__vela inspection")
         watch.add_argument("--port", type=int, default=8000)
         package = commands.add_parser("package:new", help="create a local Vela provider")
         package.add_argument("directory", type=Path)

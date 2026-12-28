@@ -5,7 +5,9 @@ import web
 
 // Return the first rejection, or a zero status to continue to the route.
 fn before(request: web.Request) -> web.Response {
-    if web.production() && request.method == "POST" {
+    method = request.method
+    write = method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+    if web.production() && write {
         decision = context.throttle("writes:" + context.clientAddress(), 60, 60)
         if decision.status != 0 { return decision }
     }

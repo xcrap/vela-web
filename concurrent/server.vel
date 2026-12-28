@@ -1,10 +1,18 @@
-// Each invocation owns its request and response. No Vela value crosses threads.
+// The HTTP process owns every connection. Only validated messages cross
+// the private channel to each independent Vela application worker.
 import main
 import web
 import scan
 import http
 
 extern fn announce(port: string)
+extern fn startHandlers(workers: u64, timeout: u64, database: string) -> Result
+extern fn stopHandlers()
+extern fn watchLauncher(fd: u64) -> Result
+extern fn callHandler(frame: string) -> Result
+extern fn acceptCalls() -> Result
+extern fn readCall() -> Result
+extern fn sendReply(frame: string) -> Result
 extern fn webBody(method: string, target: string, headers: string, payload: string) -> Result
 extern fn webPath(target: string) -> Result
 extern fn webValid(status: u64, format: string, allow: string, body: string) -> u64
@@ -26,6 +34,39 @@ fn respond(req: string, response: web.Response) -> Result {
     return http.respond(req, response.status, headers, response.body)
 }
 
+// Only the final field can contain a newline. A length prefix on the
+// native channel bounds the entire frame, including a multiline body.
+fn lineEnd(frame: string, start: u64) -> u64 {
+    i = start
+    while i < frame.len && frame[i] != 10 { i = i + 1 }
+    return i
+}
+
+fn serveCall(frame: string) -> Result {
+    a = lineEnd(frame, 0)
+    b = lineEnd(frame, a + 1)
+    if b >= frame.len { return failure("Invalid handler request") }
+    request = web.Request(slice(frame, 0, a)?, slice(frame, a + 1, b)?,
+                          slice(frame, b + 1, frame.len)?, arg(2))
+    r = main.dispatch(request)
+    body = r.body
+    if body.len > 16777216 || webValid(r.status, r.format, r.allow, body) == 0 {
+        r = web.error(500, "Invalid response")
+    }
+    return sendReply(text(r.status) + "\n" + r.format + "\n" + r.allow + "\n" + r.body)
+}
+
+fn deliver(req: string, frame: string) -> Result {
+    code = scan.integer(frame, 0)
+    a = lineEnd(frame, 0)
+    b = lineEnd(frame, a + 1)
+    c = lineEnd(frame, b + 1)
+    if a != 3 || a != code.end || c >= frame.len { return failure("Invalid handler response") }
+    response = web.Response(u64(code.value), slice(frame, a + 1, b)?,
+                            slice(frame, b + 1, c)?, slice(frame, c + 1, frame.len)?)
+    return respond(req, response)
+}
+
 fn handle(req: string) -> Result {
     method = http.method(req)?
     target = http.target(req)?
@@ -40,25 +81,42 @@ fn handle(req: string) -> Result {
         return respond(req, web.error(u64(code.value), "Invalid request"))
     }
     if method == "HEAD" { method = "GET" }
-    request = web.Request(method, webPath(target)?, body.value, arg(2))
-    return respond(req, main.dispatch(request))
+    reply = callHandler(method + "\n" + webPath(target)? + "\n" + body.value)
+    if reply.ok { return deliver(req, reply.value) }
+    if reply.error == "timeout" { return respond(req, web.error(504, "Handler timed out")) }
+    if reply.error == "unavailable" { return respond(req, web.error(503, "Handler unavailable")) }
+    return respond(req, web.error(500, "Handler failed"))
 }
 
 fn number(raw: string, maximum: u64) -> u64 {
     parsed = scan.integer(raw, 0)
     if parsed.end == 0 || parsed.end != raw.len || u64(parsed.value) > maximum {
-        fail("Invalid port or worker count")
+        fail("Invalid port, worker count or handler timeout")
     }
     return u64(parsed.value)
 }
 
 fn main() {
+    if arg(1) == "--vela-handler" {
+        acceptCalls()?
+        while true { serveCall(readCall()?)? }
+    }
     port = number(arg(1), 65535)
     if arg(2) == "" { fail("Expected a migrated database") }
     workers = 4
     if arg(3) != "" { workers = number(arg(3), 32) }
     if workers == 0 { fail("Expected at least one worker") }
+    timeout = 5000
+    if arg(4) != "" { timeout = number(arg(4), 300000) }
+    if timeout == 0 { fail("Expected a positive handler timeout in milliseconds") }
+    if arg(5) != "" { watchLauncher(number(arg(5), 2147483647))? }
     server = http.listenConcurrent("", port)?
+    // Cap buffering before applying the stricter 16 KiB app policy.
+    http.maxBody(server, 65536)?
+    http.drainOnSignal(server, true)?
+    startHandlers(workers, timeout, arg(2))?
     announce(http.port(server)?)
-    http.run(server, workers, 0, handle)?
+    outcome = http.run(server, workers, 0, handle)
+    stopHandlers()
+    if !outcome.ok { fail(outcome.error) }
 }

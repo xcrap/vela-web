@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPResponse, RemoteDisconnected
 import json
+import os
 from pathlib import Path
 import selectors
 import socket
@@ -19,8 +20,9 @@ CLI = WEB.parents[1] / "vela"
 
 
 @contextmanager
-def serve(app):
-    command = [CLI, "web", "serve", app, "--native", "--workers", "2", "--port", "0"]
+def serve(app, workers=2, deadline=5000):
+    command = [CLI, "web", "serve", app, "--native", "--workers", str(workers), "--port", "0",
+               "--handler-timeout-ms", str(deadline)]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
         try:
             with selectors.DefaultSelector() as selector:
@@ -111,6 +113,27 @@ class NativePool(unittest.TestCase):
                     response.begin()
                     self.assertEqual(response.status, 200)
                     self.assertIn(b"Pico", response.read())
+
+    def test_only_worker_replaced_after_crashes_and_timeout(self):
+        source = self.app / "main.vel"
+        os.mkfifo(self.app / "storage" / "app.sqlite3.wait")
+        declaration = "fn dispatch(request: web.Request) -> web.Response {"
+        source.write_text("import model\n" + source.read_text().replace(declaration, declaration + '''
+    if request.path == "/stop" { fail("intentional test exit") }
+    if request.path == "/timeout" {
+        write = model.create(request.database, "once")
+        if !write.ok { fail(write.error) }
+        wait = readFile(request.database + ".wait")
+        return web.html(200, wait.value)
+    }
+'''))
+        with serve(self.app, workers=1, deadline=500) as address:
+            for path in ["/stop"] * 4 + ["/timeout"]:
+                with self.assertRaises((RemoteDisconnected, ConnectionResetError)):
+                    call(address, path=path)
+                status, notes = call(address)
+                self.assertEqual(status, 200)
+            self.assertEqual(sum(row["title"] == "once" for row in notes), 1)
 
     def test_concurrent_writes_and_shutdown(self):
         with serve(self.app) as address:

@@ -17,14 +17,14 @@ The optional adapters use headers from `/opt/homebrew/opt` when building and loa
 To try the starter with a server, create an empty development database and a user with table creation and data access privileges. Beginning in the Vela repository root, choose the URL for that database and run
 
 ```sh
-./vela web new .build/field-book
-./vela web migrate .build/field-book
+./vela web new .build/model-book
+./vela web migrate .build/model-book
 export VELA_DATABASE_URL='postgresql://dev@127.0.0.1:5432/notebook'
-./vela web db:setup .build/field-book
-./vela web serve .build/field-book
+./vela web db:setup .build/model-book
+./vela web serve .build/model-book
 ```
 
-[db:setup](../starter/schema.vel) requires an explicit server URL. It creates an empty `notes` table with a generated ID if absent. Repeating the command preserves rows and leaves existing schema unchanged. This command handles only the example's initial table. Use `db:migrate` for subsequent application schema changes. The separate `web migrate` command manages local SQLite migrations, including framework services such as sessions and jobs. Stop the server and run `unset VELA_DATABASE_URL` before restarting to return to the local notebook.
+[db:setup](../starter/schema.vel) requires an explicit server URL. It creates an empty `notes` table with a generated ID if absent. Repeating the command preserves rows and leaves existing schema unchanged. This command handles only the example's initial table. Use `db:migrate` for subsequent application schema changes. The separate `web migrate` command manages local SQLite migrations, including framework services such as sessions and jobs. [Shared authentication](auth.md#shared-authentication) uses its own `VELA_AUTH_DATABASE_URL` and schema. Stop the server and run `unset VELA_DATABASE_URL` before restarting to return to the local notebook.
 
 For a remote PostgreSQL deployment, supply `sslmode=verify-full` and the trusted CA in the libpq configuration. With `VELA_ENV=production`, the adapter forces that mode for PostgreSQL TCP connections. The MySQL adapter requires verified TLS for remote hosts. Use a separate account with schema privileges when running migrations. Keep the web account limited to the data its handlers need.
 
@@ -33,11 +33,11 @@ For a remote PostgreSQL deployment, supply `sslmode=verify-full` and the trusted
 These commands use `VELA_DATABASE_URL` when configured and otherwise target the app's `storage/app.sqlite3`. The `--storage DIRECTORY` option changes the location of that local file. Run them against a development database to try the scaffold's tags table and two sample rows.
 
 ```sh
-./vela web db:status .build/field-book
-./vela web db:migrate .build/field-book
-./vela web db:seed .build/field-book
-./vela web db:model .build/field-book tags
-./vela web db:check .build/field-book
+./vela web db:status .build/model-book
+./vela web db:migrate .build/model-book
+./vela web db:seed .build/model-book
+./vela web db:model .build/model-book tags
+./vela web db:check .build/model-book
 ```
 
 ### Reversible schema definitions
@@ -45,9 +45,9 @@ These commands use `VELA_DATABASE_URL` when configured and otherwise target the 
 Create and review a migration in the source app. You can preview SQL for any supported dialect without opening a connection.
 
 ```sh
-./vela web db:make .build/field-book books
-./vela web db:make .build/field-book books --add subtitle:string --add isbn:string
-./vela web db:plan .build/field-book --dialect postgres
+./vela web db:make .build/model-book books
+./vela web db:make .build/model-book books --add subtitle:string --add isbn:string
+./vela web db:plan .build/model-book --dialect postgres
 ```
 
 The first command creates a numbered migration for a table with generated IDs, titles and timestamps. The second generates a later migration that adds nullable columns. Edit the new migration files before applying them. The schema builder generates the reverse statements in dependency order. For example, a fresh migration can create a table and an indexed child table together.
@@ -103,11 +103,11 @@ For changes outside the schema builder, place a new lowercase numbered JSON file
 }
 ```
 
-The runner records filenames, content digests and progress in `_vx_versions`. Never reorder or edit applied files. Add another migration to change the schema. Back up the database before reversing changes. `./vela web db:rollback .build/field-book --steps 1` runs the latest applied file's down statements, which can discard data. Higher step counts reverse files in descending order.
+The runner records filenames, content digests and progress in `_vx_versions`. Never reorder or edit applied files. Add another migration to change the schema. Back up the database before reversing changes. `./vela web db:rollback .build/model-book --steps 1` runs the latest applied file's down statements, which can discard data. Higher step counts reverse files in descending order.
 
 SQLite and PostgreSQL wrap a batch in one transaction. MySQL and MariaDB commit schema statements implicitly. Data-only files use a transaction per file on transactional tables. A failed schema change leaves an `applying` or `reverting` marker. Subsequent writes stop until an operator checks the schema and reconciles the migration ledger with the actual state. Server commands acquire an advisory lock. SQLite uses an immediate write transaction.
 
-Each [seed file](../starter/database/seeds/tags.json) names a table and an array of rows with explicit stable IDs. Values are bound separately. The seed command requires a current schema, skips existing IDs and wraps its inserts in a transaction. Choose IDs that do not collide with future generated keys.
+Each [seed file](../starter/database/seeds/tags.json) names a table and an array of rows with explicit stable IDs. Values are bound separately. The seed command requires a current schema, skips existing IDs and wraps its inserts in a transaction. Choose IDs that do not collide with future generated keys. On PostgreSQL, inserting an explicit ID leaves the identity sequence unchanged. Use separate ID ranges or synchronize the sequence during a maintenance window before accepting new rows.
 
 ## Read and write
 
@@ -310,7 +310,74 @@ fn submissions(db: string) -> Result {
 
 `children` adds an array. `oneChild` adds the first child by ID, and `owner` follows a foreign key back to its parent. A missing single record yields `null`. The output field defaults to the related table name. Use `named` to avoid overwriting an existing field. To add another relationship to already fetched rows, call `orm.load(db, rows, relation)?`.
 
-Each eager read issues one parent query and at most one related query. A many-to-many read uses a join for that second query. The loader accepts up to 128 parent objects and 1,000 related records per call. It fails on larger results so the caller can request a smaller page. Use `orm.statements(db)?` before and after the operation to inspect its query count. Transaction control statements and connection probes are excluded.
+An unfiltered direct relationship needs one parent query and at most one related query. A many-to-many read uses a join for that second query. Use `orm.eagerOne(query, relation)` for a single record or `null` on a miss. `orm.eagerCursor(query, relation, token, size)` preserves cursor metadata and loads the page's `data` records.
+
+### Nested eager loading
+
+For example, suppose each essay has many reviews and the application also needs a count of approved reviews. Both child branches below share one collection of essays.
+
+```vela
+import orm
+
+fn reviewed(db: string) -> Result {
+    writers = orm.page(orm.table(db, "writers"), 1, 25)
+    essays = orm.columns(orm.children("essays", "writer_id"), "id, title")
+    reviews = orm.children("reviews", "essay_id")
+    approved = orm.matching(reviews, "state", "approved")
+    branch = orm.nested(essays, orm.named(orm.counted(approved), "approved_count"))
+    branch = orm.nested(branch, orm.columns(orm.latestChild("reviews", "essay_id"), "id, state"))
+    return orm.eager(writers, branch)
+}
+```
+
+For up to 127 essays this takes at most four queries. The approval filter occupies one of 128 binding slots. Every level gathers distinct keys from the preceding level. Empty branches issue no SQL. A shared parent can appear under several children without repeating its lookup. A deeper chain uses `orm.nested(essays, orm.nested(reviews, reviewer))`.
+
+| Helper | Result |
+| --- | --- |
+| `matching(relation, column, value)` | Add a bound equality condition on the related table. Up to eight filters combine with AND. |
+| `columns(relation, names)` | Read only the chosen fields. Supply 1–64 comma-separated identifiers and include the keys needed for nested lookups. |
+| `latestChild(table, foreignKey)` | One matching child with the largest ID, or `null`. |
+| `through("reviews", "essays", "writer_id", "essay_id")` | All reviews for a writer via `essays.writer_id` and `reviews.essay_id`. Intermediate rows stay out of the result. |
+| `oneThrough(...)` | The lowest-ID match on the same joined path. |
+| `counted(relation)` | Group a collection by parent and return an integer, including zero for missing matches. The default field ends in `_count`. Counts cannot have nested children or a projection. |
+
+Use explicit projections before returning data to clients. An unrestricted load reads every column. Use `orm.select` followed by `orm.load` to project the root records. Choose all table and column names in application code. The loader reserves `__vw_owner` internally on joins and projections. A relationship may not overwrite a parent field or a sibling branch. Link writes accept plain pivot descriptors only.
+
+Each call accepts at most 128 root records, five relationship levels, 16 branches, 1,000 fetched or expanded rows in each branch and 4,096 expanded rows across the graph. Single-record branches still enforce the fetched-row limit. Batches hold up to 128 bound parameters including filters. Larger levels split into batches. A limit violation returns a failure so the application can request a narrower page.
+
+### Polymorphic relationships
+
+Suppose `marks` contains `subject_type` and `subject_id`. Load the inverse relation with a fixed map of stored aliases to permitted tables.
+
+```vela
+import orm
+
+fn marked(db: string) -> Result {
+    target = orm.morphTo("subject", "{\"essay\":\"essays\",\"writer\":\"writers\"}")
+    return orm.eager(orm.table(db, "marks"), target)
+}
+```
+
+The loader groups IDs by target table and issues one query per batch for each table represented. Two null fields produce a null target. An unknown alias or a missing key fails the load. Allow up to 16 aliases and supply the map in trusted code. Use `orm.morphMany("marks", "subject", "essay")` from an essay to get all its marks, or `orm.morphOne` for the first mark by ID.
+
+### Query diagnostics
+
+`orm.queryCount()` returns the number of ORM statements attempted in this request, across all connections. `orm.statements(db)?` is the counter for the current connection. Read a snapshot at any time using `orm.stats()?` or just the warnings with `orm.nPlusOne()?`. Reading either adds no SQL.
+
+```vela
+import orm
+
+fn checkBudget(db: string) -> Result {
+    before = orm.queryCount()
+    rows = orm.eager(orm.table(db, "writers"), orm.children("essays", "writer_id"))?
+    if orm.queryCount() - before > 2 { return failure("Expected at most two queries") }
+    return success(rows)
+}
+```
+
+The snapshot contains `count`, `reads`, `writes`, `failed`, `elapsed_us`, `n_plus_one`, `warnings` and `truncated`. The worker resets these at the end of the request, even on a rollback. A command gets one snapshot for the lifetime of its process. Totals include failed driver calls, schema creation and rolled-back operations. They exclude transaction control, connection probes, rejected builder inputs and SQL outside the ORM.
+
+The third successful occurrence of the same parameterized lookup on one connection raises a possible N+1 warning. Use `./vela web serve APP --inspect` on loopback and open `/__vela` for the local request history. Each group reports `driver`, `table`, `shape`, `count` and `elapsed_us`. Values remain bound separately. The snapshot omits paths, credentials, query arguments and returned records. Bulk IN filters, cursor scans, lock reads and ordinary writes count toward totals without creating warnings. Intentionally repeated reads can also qualify. Inspect the calling loop and consider eager loading before changing code. The detector stores up to 64 patterns of at most 1,024 characters. `truncated` records whether any candidate was omitted. Keep schema names and query diagnostics private.
 
 ### Many-to-many links
 

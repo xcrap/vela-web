@@ -6,6 +6,8 @@ The [entry point](../starter/main.vel) passes a [web.Request](../starter/web.vel
 
 [router.vel](../starter/router.vel) matches routes in declaration order. Use `router.get`, `post`, `put`, `patch`, `delete` or `router.route(r, "OPTIONS", pattern)`. A placeholder such as `{id}` captures exactly one nonempty segment. Use a distinct name for each placeholder. Read it with `router.param(r, "id")` after checking `r.matched`. The adapter decodes percent escapes once and rejects encoded path separators. Paths are case sensitive, including trailing slashes. HEAD follows GET without sending the body. An unmatched method on a known route returns 405 with an Allow header.
 
+[Checked route handlers](tooling.md#checked-route-handlers) can also receive typed route data. The [resource generator](tooling.md#edit-a-resource) registers six operations at once.
+
 Use `router.group(request.path, "/account")` to delegate a prefix to another module. Pass the `--routes` inspection request through all subrouters for the CLI listing. Guard side effects behind a successful route match.
 
 | API | Behavior |
@@ -93,6 +95,17 @@ A successful handler returns `stream.finish()`. The maximum encoded piece is 64 
 A field expands to HTML-escaped text. An array section runs once per object in its own scope. `?` renders when a field is truthy and `^` when it is empty, false, zero or null. Use exact field names without spaces. A referenced missing field is an error. Nest up to 16 sections. Use interpolation in HTML text and quoted attributes. URL schemes, scripts and CSS need their own context-specific validation. There is no raw interpolation directive.
 
 Include a trusted partial with `{{>note-row}}`. It receives the current scope. Includes count toward the same nesting limit as sections. `template.layout("frame", "body", data)` renders `views/body.html` at the top-level `{{@content}}` slot of `views/frame.html`. The layout and child share data. The renderer never reparses text inserted by a field.
+
+Dotted fields such as `{{user.name}}` traverse nested objects. An equality section compares a field with a literal. `{{?user.role=owner}}` renders for the owner and `{{^user.role=owner}}` for everyone else. Both close with `{{/user.role}}`. These checks control presentation only. Check permissions in the handler before returning private data.
+
+A component wraps inline markup. Put `<aside>{{@content}}</aside>` in `views/card.html` and use the following in a parent view.
+
+```html
+{{+card}}
+  <h2>{{user.name}}</h2>
+  {{?user.role=owner}}<p>Owner</p>{{/user.role}}
+{{/card}}
+```
 
 The [head module](../starter/head.vel) supports `head.social(title, description)?`, `head.meta("robots", "noindex")?`, `head.link("canonical", "/notes")?` and `head.structured("post", document)?`. Named defaults set in middleware can be replaced by the route or page. The starter renders the tags for initial Inertia documents and ordinary HTML. JSON-LD input must be an array or object. Link targets must use HTTPS or a root-relative path.
 

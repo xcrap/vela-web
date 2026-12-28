@@ -1,4 +1,6 @@
 #import "trace.h"
+#import "inspect.h"
+#import "orm.h"
 #import "transport.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -34,6 +36,7 @@ int VWCallHandler(VWRequest *request) {
         VAFlashBegin();
         return VelaMain();
     } @finally {
+        if (VWInspect()) request.state[@"sql"] = VWDatabaseStats();
         VWDatabaseReset();
         active = NULL;
     }
@@ -191,6 +194,7 @@ void VWClient(int fd, int port, NSString *database) {
         respond(r, 500);
     } @finally {
         VWTraceEnd(r, start);
+        VWRemember(r, start);
         if (VWProduction() || getenv("VELA_ACCESS_LOG")) {
             for (NSDictionary *event in r.state[@"events"]) {
                 uint64_t tick = [event[@"at_ns"] unsignedLongLongValue];

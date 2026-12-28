@@ -1,5 +1,7 @@
 # Reuse the same bounded request parser and response checks as the C worker.
 input bridge.c
+input channel.c
+input handlers.c
 input ../native/server.c
 input ../native/listener.c
 input ../native/body.c

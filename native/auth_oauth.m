@@ -3,7 +3,7 @@
 
 NSDictionary *VAProvider(NSString *name);
 uint64_t vx_ext_authSignupEnabled(void);
-NSString *VAStartSignup(sqlite3 *db, NSString *provider, NSString *subject, NSString *email, NSString *issued);
+NSString *VAStartSignup(VAStore *db, NSString *provider, NSString *subject, NSString *email, NSString *issued);
 NSString *VAAuthorize(NSDictionary *config, NSString *state, NSString *verifier);
 NSString *VAExchange(NSDictionary *config, NSString *code, NSString *verifier);
 
@@ -15,7 +15,7 @@ static NSString *begin(NSDictionary *config, const char *csrf, const char *passw
     }
     NSString *state = VARandomToken(), *verifier = VARandomToken();
     NSString *provider = config[@"provider"];
-    return VATransaction(^id(sqlite3 *db) {
+    return VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!VAVerified(session, csrf)) return @"403";
         if (proof && ![session[0] isEqual:proof]) return @"403";
@@ -23,7 +23,7 @@ static NSString *begin(NSDictionary *config, const char *csrf, const char *passw
         if (unlink) {
             if (!VAQuery(db, "DELETE FROM auth_identities WHERE user_id=? AND provider=?", @[session[2], provider]))
                 return nil;
-            if (sqlite3_changes(db) == 0) return @"404";
+            if (db->changes == 0) return @"404";
             if (!VAQuery(db, "DELETE FROM auth_sessions WHERE user_id=? AND token_hash!=?", @[session[2], session[0]]) ||
                 !VAQuery(db, "DELETE FROM auth_challenges WHERE user_id=?", @[session[2]]) ||
                 !VAQuery(db, "DELETE FROM auth_tokens WHERE user_id=?", @[session[2]]) ||
@@ -37,10 +37,12 @@ static NSString *begin(NSDictionary *config, const char *csrf, const char *passw
             NSUInteger limit = VAReserve(db, [@"mail:signup:" stringByAppendingString:enrollment], csrf);
             if (limit != 200) return @(limit).stringValue;
         }
-        if (!VAQuery(db, "DELETE FROM auth_oauth_states WHERE expires<=?", @[@(time(NULL))])) return nil;
-        if (!VAQuery(db, "INSERT OR REPLACE INTO auth_oauth_states(session,provider,digest,verifier,expires,enrollment) "
-                         "VALUES(?,?,?,?,?,?)", @[session[0], provider, VADigest(state), verifier,
-                                                   @(time(NULL)+300), enrollment ?: NSNull.null]))
+        if (!VAQuery(db, "DELETE FROM auth_oauth_states WHERE expires<=?", @[@(db->now)])) return nil;
+        if (!VAQuery(db, "INSERT INTO auth_oauth_states(session,provider,digest,verifier,expires,enrollment) "
+                         "VALUES(?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET provider=excluded.provider,"
+                         "digest=excluded.digest,verifier=excluded.verifier,expires=excluded.expires,"
+                         "enrollment=excluded.enrollment", @[session[0], provider, VADigest(state), verifier,
+                                                   @(db->now+300), enrollment ?: NSNull.null]))
             return nil;
         return VAJSON(@{@"url":VAAuthorize(config, state, verifier)});
     });
@@ -53,12 +55,12 @@ static NSString *callback(NSDictionary *config, NSString *state, NSString *code)
     NSString *provider = config[@"provider"];
     __block NSArray *initial;
     __block NSString *enrollment;
-    NSString *verifier = VATransaction(^id(sqlite3 *db) {
+    NSString *verifier = VATransaction(^id(VAStore *db) {
         initial = VASession(db);
         if (!initial.count) return nil;
         NSArray *row = VAQuery(db, "SELECT verifier,enrollment FROM auth_oauth_states "
                                    "WHERE session=? AND provider=? AND digest=? AND expires>?",
-                               @[initial[0], provider, VADigest(state), @(time(NULL))]);
+                               @[initial[0], provider, VADigest(state), @(db->now)]);
         if (!row.count || !VAQuery(db, "DELETE FROM auth_oauth_states WHERE session=?", @[initial[0]])) return nil;
         if (row[1] != NSNull.null) enrollment = row[1];
         return row[0];
@@ -69,7 +71,7 @@ static NSString *callback(NSDictionary *config, NSString *state, NSString *code)
     NSString *subject = VAExchange(config, code, verifier);
     if (!subject) return @"502";
     NSString *issued = VARandomToken();
-    NSString *result = VATransaction(^id(sqlite3 *db) {
+    NSString *result = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session.count || ![session[0] isEqual:initial[0]] || ![session[2] isEqual:initial[2]]) return @"403";
         if (enrollment) {
@@ -79,11 +81,14 @@ static NSString *callback(NSDictionary *config, NSString *state, NSString *code)
         if (session[2] != NSNull.null) {
             if (!VAQuery(db, "INSERT INTO auth_identities(provider,subject,user_id) VALUES(?,?,?) "
                              "ON CONFLICT DO NOTHING", @[provider, subject, session[2]])) return nil;
-            if (sqlite3_changes(db) != 1) return @"409";
+            if (db->changes != 1) return @"409";
             return VAReplace(db, issued, session[2], VARandomToken()) ? @"{\"linked\":true}" : nil;
         }
         // Ordinary sign-in looks up the stable provider ID exclusively.
-        NSArray *row = VAQuery(db, "SELECT user_id FROM auth_identities WHERE provider=? AND subject=?",
+        NSArray *row = VAQuery(db, db->postgres ?
+                               "SELECT user_id FROM auth_identities JOIN auth_users ON user_id=id "
+                               "WHERE provider=? AND subject=? FOR UPDATE" :
+                               "SELECT user_id FROM auth_identities WHERE provider=? AND subject=?",
                                @[provider, subject]);
         if (!row) return nil;
         if (!row.count) return @"401";

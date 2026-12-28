@@ -1,0 +1,6 @@
+// Resource modules are registered by make:resource.
+import routes
+
+fn register(group: routes.Group) -> routes.Group {
+    return group
+}

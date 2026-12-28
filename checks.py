@@ -99,7 +99,7 @@ def expand(path, saved):
     return local_path(result)
 
 
-def send_case(address, cookies, case, path):
+def send_case(address, cookies, case, path, *, observe=None):
     method = case["method"]
     headers = dict(case.get("headers", {}))
     if "multipart" in case and "body" in case:
@@ -112,11 +112,15 @@ def send_case(address, cookies, case, path):
         headers["Content-Type"] = "application/json"
     if case.get("csrf"):
         reply, token = request(address, cookies, "GET", "/auth/csrf")
+        if observe:
+            observe(reply.getheader("X-Vela-Test-Route"))
         if reply.status != 200:
             raise ValueError("could not get a CSRF token")
         headers["X-CSRF-Token"] = json.loads(token)["csrf"]
     for hop in range(6):
         reply, data = exchange(address, cookies, method, path, body, headers)
+        if observe:
+            observe(reply.getheader("X-Vela-Test-Route"))
         location = reply.getheader("Location")
         if not hop and "location" in case and case["location"] != location:
             raise ValueError(f"expected redirect to {case['location']}")
@@ -176,7 +180,7 @@ def check_json(case, document, saved):
     saved.update(captures)
 
 
-def check(address, cookies, case, saved=None):
+def check(address, cookies, case, saved=None, *, observe=None):
     if not isinstance(case, dict):
         raise ValueError("expected an object")
     unknown = case.keys() - FIELDS
@@ -192,7 +196,7 @@ def check(address, cookies, case, saved=None):
         raise ValueError("expected a numeric HTTP status")
     saved = {} if saved is None else saved
     path = expand(case["path"], saved)
-    reply, data = send_case(address, cookies, case, path)
+    reply, data = send_case(address, cookies, case, path, observe=observe)
     if reply.status != case["status"]:
         raise ValueError(f"expected {case['status']}, got {reply.status}")
     for name, target in case.get("expectHeaders", {}).items():
@@ -216,18 +220,31 @@ def check(address, cookies, case, saved=None):
         check_json(case, json.loads(data.decode()), saved)
 
 
-def run(app, program, database):
-    cases = json.loads((app / "tests.json").read_text(encoding="utf-8"))
+def read_cases(path):
+    cases = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(cases, list) or not cases:
-        raise ValueError("tests.json must contain a nonempty array")
+        raise ValueError(f"{path.name} must contain a nonempty array")
+    return cases
+
+
+def run_cases(address, cases, *, observe=None, verbose=False):
+    cookies, saved = SimpleCookie(), {}
+    for i, case in enumerate(cases, 1):
+        try:
+            check(address, cookies, case, saved, observe=observe)
+        except (KeyError, TypeError, ValueError, OSError, HTTPException) as error:
+            raise ValueError(f"case {i}: {error}") from error
+        if verbose:
+            print(f"PASS  {case['method']} {case['path']}  {case['status']}")
+
+
+def run(app, program, database):
+    cases = read_cases(app / "tests.json")
     migrate(app, database)
     prepare(database)
-    cookies, saved = SimpleCookie(), {}
     with local_server(app, program, database, isolated=True) as address:
-        for i, case in enumerate(cases, 1):
-            try:
-                check(address, cookies, case, saved)
-            except (KeyError, TypeError, ValueError, OSError, HTTPException) as error:
-                raise ValueError(f"tests.json case {i}: {error}") from error
-            print(f"PASS  {case['method']} {case['path']}  {case['status']}")
+        try:
+            run_cases(address, cases, verbose=True)
+        except ValueError as error:
+            raise ValueError(f"tests.json {error}") from error
     print(f"{len(cases)} HTTP tests passed")

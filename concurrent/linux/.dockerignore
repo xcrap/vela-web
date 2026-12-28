@@ -1,0 +1,11 @@
+*
+!server
+!plan.json
+!migrations.py
+!start.py
+!migrations/
+!migrations/*.sql
+!views/
+!views/*.html
+!lang/
+!lang/*.json

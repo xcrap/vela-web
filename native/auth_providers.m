@@ -85,7 +85,7 @@ const char *vx_ext_authProviderList(const char *csrf) {
         [providers addObject:[@{@"name":name, @"label":label, @"csrf":@(csrf), @"linked":@NO} mutableCopy]];
     }
     if (!providers.count) return VWText(@"[]");
-    NSString *listing = VATransaction(^id(sqlite3 *db) {
+    NSString *listing = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session.count) return nil;
         if (session[2] != NSNull.null) {

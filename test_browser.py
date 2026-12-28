@@ -13,7 +13,7 @@ from migrations import migrate
 from transport import local_server
 
 
-@unittest.skipUnless(os.getenv("VELA_TEST_CLIENTS"), "see docs/frontend.md for optional browser tests")
+@unittest.skipUnless(os.getenv("VELA_TEST_CLIENTS"), "set VELA_TEST_CLIENTS as described in docs/frontend.md")
 class Clients(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

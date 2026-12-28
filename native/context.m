@@ -1,5 +1,5 @@
 #import "transport.h"
-#import <sqlite3.h>
+#import "auth_store.h"
 #include <arpa/inet.h>
 
 static NSString *serviceKey(const char *name) {
@@ -45,25 +45,22 @@ const char *vx_ext_clientAddress(void) {
 vx_result vx_ext_rateWindow(const char *key, uint64_t count, uint64_t seconds) {
     if (!VWDatabase() || !*key || strlen(key) > 256 || !count || count > 1000000 ||
         !seconds || seconds > 86400) return vx_error("Invalid rate limit");
-    sqlite3 *db = NULL;
-    sqlite3_stmt *stmt = NULL;
-    const char *sql = "INSERT INTO _vx_limits(bucket,hits,expires) VALUES(?,1,unixepoch()+?) "
-        "ON CONFLICT(bucket) DO UPDATE SET hits=CASE WHEN expires<=unixepoch() THEN 1 ELSE hits+1 END,"
-        "expires=CASE WHEN expires<=unixepoch() THEN excluded.expires ELSE expires END "
-        "RETURNING hits, expires-unixepoch()";
-    BOOL ok = sqlite3_open_v2(VWDatabase().fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
-        sqlite3_busy_timeout(db, 1000) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
-        sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC) == SQLITE_OK &&
-        sqlite3_bind_int64(stmt, 2, seconds) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW;
-    long long hits = ok ? sqlite3_column_int64(stmt, 0) : 0;
-    int wait = ok ? sqlite3_column_int(stmt, 1) : 0;
-    ok = ok && sqlite3_step(stmt) == SQLITE_DONE;
-    sqlite3_finalize(stmt);
-    if (ok && !arc4random_uniform(64))
-        sqlite3_exec(db, "DELETE FROM _vx_limits WHERE expires<=unixepoch()", NULL, NULL, NULL);
-    sqlite3_close(db);
-    if (!ok) return vx_error("Rate limit unavailable");
+    NSArray *row = VATransaction(^id(VAStore *db) {
+        NSNumber *now = @(db->now);
+        NSArray *window = VAQuery(db,
+            "INSERT INTO _vx_limits(bucket,hits,expires) VALUES(?,1,?) "
+            "ON CONFLICT(bucket) DO UPDATE SET "
+            "hits=CASE WHEN _vx_limits.expires<=? THEN 1 ELSE _vx_limits.hits+1 END,"
+            "expires=CASE WHEN _vx_limits.expires<=? THEN excluded.expires ELSE _vx_limits.expires END "
+            "RETURNING hits, expires-?", @[@(key), @(db->now + seconds), now, now, now]);
+        if (!window.count) return nil;
+        if (!arc4random_uniform(64) && !VAQuery(db, "DELETE FROM _vx_limits WHERE expires<=?", @[now]))
+            return nil;
+        return window;
+    });
+    if (!row.count) return vx_error("Rate limit unavailable");
+    long long hits = [row[0] longLongValue];
+    int wait = [row[1] intValue];
     BOOL blocked = hits > (long long)count;
     VWSetHeader(@"X-RateLimit-Limit", @(count).stringValue);
     VWSetHeader(@"X-RateLimit-Remaining", @(blocked ? 0 : count-hits).stringValue);

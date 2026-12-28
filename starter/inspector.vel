@@ -1,0 +1,21 @@
+import json
+import sqlite
+import web
+import template
+
+// The supervisor only returns data when inspection is explicitly enabled.
+extern fn inspectHistory() -> string
+
+fn show(request: web.Request) -> web.Response {
+    if web.production() { return web.error(404, "Not found") }
+    history = inspectHistory()
+    if history == "" { return web.error(404, "Not found") }
+    queue = sqlite.query(request.database, "SELECT count(*) AS pending, count(failed_at) AS failed FROM _vx_jobs")
+    jobs = "[]"
+    if queue.ok { jobs = queue.value }
+    state = "{\"requests\":" + history + ",\"jobs\":" + jobs + "}"
+    if web.query("format") == "json" { return web.data(200, state) }
+    page = template.view("inspector", state)
+    if !page.ok { return web.error(500, "Could not render inspector") }
+    return web.html(200, page.value)
+}

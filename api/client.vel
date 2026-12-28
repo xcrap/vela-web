@@ -1,0 +1,52 @@
+// Generated request builders. The application supplies a trusted origin,
+// adds credentials if needed, and chooses when to call http.send or submit.
+import json
+import http
+
+fn segment(input: string) -> Result {
+    if input == "" || input == "." || input == ".." || input.len > 2048 {
+        return failure("Invalid path parameter")
+    }
+    out = ""
+    hex = "0123456789ABCDEF"
+    i = 0
+    for byte in input {
+        if byte < 32 || byte == 127 || byte == '/' || byte == 92 {
+            return failure("Invalid path parameter")
+        }
+        if byte >= 'A' && byte <= 'Z' || byte >= 'a' && byte <= 'z' || byte >= '0' && byte <= '9' ||
+            byte == '-' || byte == '_' || byte == '.' || byte == '~' {
+            out = out + slice(input, i, i + 1)?
+        } else {
+            a = byte / 16
+            b = byte % 16
+            out = out + "%" + slice(hex, a, a + 1)? + slice(hex, b, b + 1)?
+        }
+        i = i + 1
+    }
+    return success(out)
+}
+
+fn dispatch(origin: string, method: string, path: string, params: string, data: string) -> Result<http.Request> {
+    url = origin
+    start = 0
+    i = 0
+    while i < path.len {
+        if path[i] == '{' {
+            url = url + slice(path, start, i)?
+            start = i + 1
+            while i < path.len && path[i] != '}' { i = i + 1 }
+            if i == path.len { return failure("Invalid path template") }
+            key = slice(path, start, i)?
+            url = url + segment(json.getString(params, key)?)?
+            start = i + 1
+        }
+        i = i + 1
+    }
+    req = http.request(method, url + slice(path, start, path.len)?)
+    if data != "" {
+        req.body = json.parse(data)?
+        req.kind = "json"
+    }
+    return success(req)
+}

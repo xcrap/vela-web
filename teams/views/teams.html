@@ -1,0 +1,29 @@
+<small>Account #{{data.user_id}}</small>
+<h1>Your teams</h1>
+<p>Give a team owner your account number to receive an invitation.</p>
+{{#data.teams}}
+<a class="row" href="/teams/{{id}}"><span>{{name}}</span><small>{{role}}</small></a>
+{{/data.teams}}
+{{^data.teams}}<p>No teams yet. Create one or accept an invitation below.</p>{{/data.teams}}
+<h2>Create a team</h2>
+<label for="name">Team name</label>
+<form method="post" action="/api/teams">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <input id="name" name="name" maxlength="80" required placeholder="Coastal survey">
+  <button>Create team</button>
+</form>
+{{?data.invites}}
+<h2>Invitations</h2>
+<form class="files" method="post" action="/api/teams">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  {{#data.invites}}
+  <div class="row"><span>{{name}}</span>
+    <button class="link" formaction="/api/teams/{{team_id}}/invitations/{{id}}/accept">Join team</button>
+  </div>
+  {{/data.invites}}
+</form>
+{{/data.invites}}
+<h2>Inbox</h2>
+{{#data.inbox}}<div class="row"><span>{{message}}</span></div>{{/data.inbox}}
+{{^data.inbox}}<p>No notifications yet.</p>{{/data.inbox}}
+<footer><a href="/account">My private files</a><a href="/api/teams">View JSON</a></footer>

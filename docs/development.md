@@ -9,6 +9,7 @@ Start with `./vela web new APP`. Use `./vela web migrate APP` and `./vela web de
 The [context module](../starter/context.vel) provides request-scoped bindings. A provider registers a string value or JSON document under a stable name. Resolve it in handlers, or replace it with a test value before calling them. State is discarded at the end of each request.
 
 ```sh
+app=notes
 ./vela web package:new .build/billing
 ./vela web package:add "$app" .build/billing
 ```
@@ -17,11 +18,13 @@ The installer generates [providers.vel](../starter/providers.vel) from `provider
 
 Review every provider before installation. It contains executable Vela code and can include SQL. The manifest `vela-web.json` can specify `{"provider":"billing","version":"2.0.0","requires":{"money":"^1.2.0"}}`. A package includes a matching `billing.vel` file, optional sibling modules and optional `views/*.html`, `lang/*.json` or `migrations/*.sql`. Use `package:discover APP DIRECTORY` to resolve all provider manifests one directory below a reviewed local directory. Use `package:list APP` to inspect version choices and boot order.
 
+Commit `providers.lock` alongside `providers.json`. Run `package:verify APP` to check installed content, `package:restore APP DIRECTORY` to restore missing files and `package:update APP DIRECTORY` to preview a local update. See [provider updates](providers.md) for the workflow and [framework upgrades](tooling.md#refresh-an-existing-application) for scaffold changes.
+
 The resolver tries newer compatible local candidates first, pins installed versions and registers dependencies first. Requirements support `*`, exact three-part versions and caret ranges, which pin through the first nonzero part. Cycles, incompatible versions, file collisions, symlinks and edits to the generated registry are rejected. Keep the copied files and registry under version control. The installer does not fetch packages or run scripts. Register an application's routes explicitly.
 
 ## Typed providers and middleware
 
-A Vela 0.5 compiler with checked callbacks supports the optional [pipeline](../typed/pipeline.vel) and [feed controller](../typed/feed.vel). The current workspace compiler handles these callbacks directly. To test a different compiler, set `VELA_WEB_COMPILER` to its absolute path. A prebuilt driver under `.build` uses its checkout’s matching adapter header.
+The optional [pipeline](../typed/pipeline.vel) and [feed controller](../typed/feed.vel) use checked callbacks in the current workspace compiler. To test a different compiler, set `VELA_WEB_COMPILER` to its absolute path. A prebuilt driver under `.build` uses its checkout’s matching adapter header.
 
 ```sh
 ./vela web new .build/typed-book --typed
@@ -30,16 +33,18 @@ A Vela 0.5 compiler with checked callbacks supports the optional [pipeline](../t
 VELA_CONFIG_FEED_SIZE=5 ./vela web serve .build/typed-book
 ```
 
-`pipeline.serve(request, middleware.before, dispatch, middleware.after)` checks each callback at compile time. `GET /api/feed` calls `pipeline.inject(request, feed.resolve, feed.index)`. The provider returns `Result<Feed>` containing the selected data source, title and page size. Invalid configuration stops dispatch with 503. The handler receives a checked record. A test can substitute another named provider or handler. Configuration accepts `VELA_CONFIG_FEED_TITLE` and `VELA_CONFIG_FEED_SIZE` in the range 1–50. The 0.5 driver used for this integration supports named function parameters and forwarding. It cannot store a callback in a record or capture arbitrary local variables.
+`pipeline.serve(request, middleware.before, dispatch, middleware.after)` checks each callback at compile time. `GET /api/feed` calls `pipeline.inject(request, feed.resolve, feed.index)`. The provider returns `Result<Feed>` containing the selected data source, title and page size. Invalid configuration stops dispatch with 503. The handler receives a checked record. A test can substitute another named provider or handler. Configuration accepts `VELA_CONFIG_FEED_TITLE` and `VELA_CONFIG_FEED_SIZE` in the range 1–50. The pipeline uses named callbacks. A [scoped route callback](tooling.md#checked-route-handlers) can also capture explicit local values for the duration of a call.
 
 ## OpenAPI
 
 Run `./vela web openapi APP -o api.json` to create a new [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.1.html) document. Omit `-o` for standard output. A standalone release supports `./web openapi`. The tool enumerates the compiled routes and the host's `/up` probe. Each operation gets a stable ID, required path parameters and a default response. The optional [config/openapi.json](../starter/config/openapi.json) adds explicit metadata, components and per-operation details keyed by method and path. Unknown routes, ambiguous shapes and duplicate operation IDs fail generation. Supply body schemas and authorization requirements yourself. Inspect the document before publishing it, since it includes private and internal routes.
 
+Use [the API generators](tooling.md#generate-the-reference-and-clients) to turn this description into searchable offline HTML, a Vela module or a browser module. The portable and concurrent inventories omit the full framework’s `/up` probe.
+
 ## Requests and operations
 
 * `router.path("/notes/{id}", "{\"id\":\"3\"}")` returns a percent-encoded path as `Result`. Each value must be one nonempty string segment. For expiring links, see [signed URLs](auth.md).
-* `context.throttle("write:" + context.clientAddress(), 60, 60)` returns a response with status zero on success, 429 with Retry-After on exhaustion or 503 if storage is unavailable. The fixed window starts on the first attempt. The [limit table](../starter/migrations/005_limits.sql) is shared by all workers. The starter applies this to production POST requests. Choose a stable per-account key for other operations. The trusted proxy must overwrite the client address header.
+* `context.throttle("write:" + context.clientAddress(), 60, 60)` returns a response with status zero on success, 429 with Retry-After on exhaustion or 503 if storage is unavailable. The fixed window starts on the first attempt. Workers share the [local limit table](../starter/migrations/005_limits.sql) by default. [Shared authentication](auth.md#shared-authentication) can share rate limits across hosts. The starter checks production POST, PUT, PATCH and DELETE requests. Choose a stable per-account key for other operations. The trusted proxy must overwrite the client address header.
 * `web.requestId()` identifies the current request. `context.recordEvent("notes.loaded")` adds an elapsed-time marker to the structured request log. Use constant labels of up to 64 lowercase letters, dots, underscores or hyphens. The supervisor receives at most 32 events with a completed response. A killed worker can lose its in-progress markers.
 * `support.unixTime()` reads seconds since the Unix epoch. `support.iso(0)?` produces `1970-01-01T00:00:00Z`. `support.dateText(seconds, "Atlantic/Azores", "yyyy-MM-dd HH:mm")` accepts an IANA zone and a date format. `support.slug("São Miguel")` produces `sao-miguel`. `support.chance(1, 100)` samples a one-in-one-hundred chance. For stable per-account rollouts use [feature flags](services.md).
 
@@ -62,3 +67,15 @@ results = tasks.join(first, second, 1500)?
 ```
 
 `tasks.run(task, milliseconds)` returns a JSON result with `status`, `stdout`, `stderr` and `timeout`. Check the exit status even when the call succeeds. `join` preserves input order. `taskBatch` accepts a JSON array with one to four entries. Timeouts are capped at 30 seconds and by the handler's remaining budget. Combined UTF-8 output is bounded at 64 KiB per process. Production job stderr is suppressed. Job tasks require an active HTTP request. Keep durable work in [queues and workflows](services.md).
+
+### Release the handler while waiting
+
+Import `tasks` and return a deferred response from an authenticated handler after validating the input. This example calls the starter's local `welcome` job. It returns a message without sending it.
+
+```vela
+return tasks.defer("welcome", "{\"recipient\":\"ana\",\"name\":\"Ana\"}", 1500)
+```
+
+The supervisor releases the HTTP worker, then starts an isolated copy of the application to execute the named [job](../starter/jobs.vel). A successful job returns one JSON document on the original connection. Use a constant job name and a JSON payload of at most 16 KiB. Pass only the data the job needs. The task receives no active browser session. Its deadline is the smaller of the remaining request budget and the chosen timeout of 1–30,000 milliseconds. The supervisor admits 16 deferred jobs at a time. Saturation returns 503, timeout returns 504 and a failed job or invalid JSON returns 500.
+
+The supervisor never replays this work. A write may have committed even if the client lost the response. Use an idempotency key and the durable queue for work that must outlive a request. This mechanism only defers the final response. The portable concurrent starter has a separate [parallel HTTP helper](../PORTABLE.md#concurrent-upstream-calls).

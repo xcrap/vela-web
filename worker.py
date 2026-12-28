@@ -1,6 +1,7 @@
 """Build and supervise the opt-in persistent loopback worker."""
 from contextlib import contextmanager
 from pathlib import Path
+import os
 import re
 import selectors
 import signal
@@ -98,21 +99,23 @@ def running(app, program, database, *, workers=1, concurrent=False):
                 proc.wait()
 
 
-def serve(app, program, port, database, *, workers=1, concurrent=False):
+def serve(app, program, port, database, *, workers=1, concurrent=False, handler_timeout_ms=5000):
     """Stop the worker even if only the supervising CLI receives SIGTERM."""
     def shutdown(signum, frame):
         raise SystemExit(128 + signum)
 
     previous = {sig: signal.signal(sig, shutdown) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        if workers != 1 and not concurrent:
-            with pool.running(app, program, database, workers, port) as server:
+        if not concurrent:
+            with pool.running(app, program, database, workers, port, handler_timeout_ms) as server:
                 server.supervise()
             return
-        # Keep terminal signals in the CLI and always reap its child.
-        args = [program, str(port), database] + ([str(workers)] if concurrent else [])
-        with subprocess.Popen(args, cwd=app,
-                              start_new_session=True) as proc:
+        # Terminal signals go to the CLI. The listener also watches for
+        # EOF if the CLI is abruptly killed and cannot run its finally.
+        read_fd, write_fd = os.pipe()
+        args = [program, str(port), database, str(workers), str(handler_timeout_ms), str(read_fd)]
+        with os.fdopen(read_fd, 'rb'), os.fdopen(write_fd, 'wb'), \
+                subprocess.Popen(args, cwd=app, pass_fds=(read_fd,), start_new_session=True) as proc:
             try:
                 status = proc.wait()
                 if status:
@@ -121,7 +124,8 @@ def serve(app, program, port, database, *, workers=1, concurrent=False):
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=2)
+                        # Give the HTTP listener its signal-driven drain window.
+                        proc.wait(timeout=12)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()

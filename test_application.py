@@ -88,9 +88,8 @@ class Application(unittest.TestCase):
         (self.app / "config/openapi.json").write_text('{"operations":{"GET /gone":{}}}')
         self.assertIn("Unmatched", self.cli("openapi", self.app, ok=False))
 
-    @unittest.skipUnless(os.getenv("VELA_TEST_COMPILER_05"), "Set VELA_TEST_COMPILER_05 to a 0.5 compiler")
     def test_dependency_injection(self):
-        self.env["VELA_WEB_COMPILER"] = os.environ["VELA_TEST_COMPILER_05"]
+        self.env["VELA_WEB_COMPILER"] = os.environ.get("VELA_TEST_COMPILER_05", str(ROOT / "vela"))
         self.cli("new", self.app, "--typed")
         self.cli("migrate", self.app)
         self.cli("build", self.app, "-o", self.base / "app")

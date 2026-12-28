@@ -1,0 +1,47 @@
+// A dotted field traverses object members, never arbitrary expressions or methods.
+import json
+
+fn valid(name: string) -> bool {
+    if name.len == 0 { return false }
+    for c in name {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            return false
+        }
+    }
+    return true
+}
+
+fn cut(source: string, separator: u64) -> u64 {
+    i = 0
+    while i < source.len && source[i] != separator { i = i + 1 }
+    return i
+}
+
+fn read(data: string, name: string, raw: bool) -> Result {
+    node = data
+    key = name
+    depth = 0
+    while true {
+        n = cut(key, '.')
+        field = slice(key, 0, n)?
+        if !valid(field) || depth >= 16 { return failure("Invalid template field") }
+        if n == key.len {
+            if raw { return json.raw(node, key) }
+            return json.get(node, key)
+        }
+        node = json.raw(node, field)?
+        key = slice(key, n + 1, key.len)?
+        depth = depth + 1
+    }
+    return failure("Invalid template field")
+}
+
+fn matches(data: string, expression: string) -> Result<bool> {
+    equals = cut(expression, '=')
+    if equals < expression.len {
+        actual = read(data, slice(expression, 0, equals)?, false)?
+        return success(actual == slice(expression, equals + 1, expression.len)?)
+    }
+    value = read(data, expression, true)?
+    return success(!(value == "[]" || value == "false" || value == "null" || value == "\"\"" || value == "0"))
+}

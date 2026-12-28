@@ -2,9 +2,30 @@
 
 The [starter](../starter/auth.vel) supports password and linked-provider sign-in, authenticator apps, server-side sessions, named permissions and personal API tokens. Use synthetic credentials on loopback. The notebook is shared. Signing in does not make public notes private.
 
-Run `./vela web migrate APP` before serving. [003_auth.sql](../starter/migrations/003_auth.sql) creates the account tables. [004_auth_security.sql](../starter/migrations/004_auth_security.sql) adds authenticator credentials, one-time challenges and linked provider identities. [006_auth_accounts.sql](../starter/migrations/006_auth_accounts.sql) adds flash data, token abilities and provider registration. It preserves current session values and migrates existing single-permission tokens. This store stays local even if a model uses a different database.
+Run `./vela web migrate APP` before serving. [003_auth.sql](../starter/migrations/003_auth.sql) creates the account tables. [004_auth_security.sql](../starter/migrations/004_auth_security.sql) adds authenticator credentials, one-time challenges and linked provider identities. [006_auth_accounts.sql](../starter/migrations/006_auth_accounts.sql) adds flash data, token abilities and provider registration. It preserves current session values and migrates existing single-permission tokens. SQLite is the default even when application models use a different database. Use [shared authentication](#shared-authentication) to put account state on PostgreSQL.
 
 Production closes public registration by default. Set `VELA_REGISTRATION=1` to allow it. Set `VELA_REGISTRATION=0` to close registration during development. The browser sign-in page is `/account`.
+
+## Shared authentication
+
+Use the full macOS starter with Homebrew `libpq` installed when building and running the server. Set **`VELA_AUTH_DATABASE_URL`** on every host to point to one PostgreSQL database for this app and environment. The ORM's `VELA_DATABASE_URL` setting is independent. A load balancer can route each request to any host.
+
+1. Provision a private PostgreSQL database and a dedicated runtime role such as `vela_accounts`. As the schema owner, run `psql -X -v ON_ERROR_STOP=1 -f APP/database/auth_postgres.sql` once against the chosen database. The [schema](../starter/database/auth_postgres.sql) creates the `vela_auth` namespace. The runtime doesn't create tables or require owner rights.
+2. As the owner, grant the runtime role access. Keep administrative permission changes separate from the server role.
+
+```sql
+GRANT USAGE ON SCHEMA vela_auth TO vela_accounts;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA vela_auth TO vela_accounts;
+REVOKE INSERT, UPDATE, DELETE ON vela_auth.auth_schema, vela_auth.auth_permissions FROM vela_accounts;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA vela_auth TO vela_accounts;
+```
+
+3. Configure the same HTTPS origin, application key, previous keys, registration policy and provider settings on each host. Synchronize clocks for authenticator codes. Pass a private database URL through the service environment. A sample with credentials supplied by libpq's password file is `postgresql://vela_accounts@db.example.org/fieldbook?sslrootcert=/etc/vela/db-ca.pem`. Keep credentials out of source control and process arguments. TCP uses [certificate and hostname verification](https://www.postgresql.org/docs/current/libpq-ssl.html). For local tests use a private [Unix socket](https://www.postgresql.org/docs/current/libpq-connect.html).
+4. Continue running normal app migrations on each local volume. Use new volumes for a new account store. No automatic import moves SQLite accounts, password hashes, permissions or uploads. Reusing an old upload directory with unrelated numeric user IDs can give access to someone else's files.
+
+Shared state includes credentials, CSRF, session values and flash messages, permissions, personal tokens, MFA and recovery, provider identities and handshakes, verification and reset codes, login limits and `context.throttle` buckets. The database supplies session expiry time and a stable cookie namespace. Rows are locked during credential changes and one-time proof consumption. Each worker uses a dedicated connection, separate from model transactions. Omit the variable entirely to use local authentication. Empty, invalid or unavailable shared stores deny access and return 503 from the JSON auth routes. A failed operation is never replayed.
+
+Application data, upload directories and mail outboxes remain local unless configured separately. Run the mail worker on every host that queues recovery mail. A failed outbox insert aborts the account change. PostgreSQL commits before the local outbox becomes visible. A crash or disk failure between those commits may leave a changed password without a confirmation message, or require requesting a fresh code. These are separate databases with no distributed commit.
 
 ## Browser walkthrough
 
@@ -73,7 +94,7 @@ if !auth.authenticated(request) { return web.error(403, "Sign in and verify the 
 if !auth.allows("edit") { return web.error(403, "Forbidden") }
 ```
 
-Registration grants no permissions. The example `GET /auth/admin` requires `admin`. To test it, grant the permission to a previously registered synthetic account in the app's SQLite database.
+Registration grants no permissions. The example `GET /auth/admin` requires `admin`. To test it, grant the permission to a previously registered synthetic account in the app's SQLite database. With shared auth use `vela_auth.auth_permissions` and `vela_auth.auth_users` as the owner.
 
 ```sql
 INSERT INTO auth_permissions(user_id, permission)
@@ -245,5 +266,7 @@ Encryption uses [libsodium XChaCha20-Poly1305](https://doc.libsodium.org/secret-
 ## Tests
 
 Run `python3 -m unittest discover -s packages/vela-web -p 'test_auth*.py'` from the repository root. Tests use isolated databases, compiled Vela apps and loopback HTTP.
+
+For two independent native servers with separate local volumes, set `VELA_WEB_TEST_SERVERS=1` and `VELA_TEST_PGBIN` to a PostgreSQL 14+ bin directory containing `initdb`, `postgres`, `psql` and `pg_isready`. Then run `python3 packages/vela-web/test_auth_shared.py`. The test creates a disposable cluster without TCP listeners. It covers session rotation, permissions, revocation, MFA, outbox failures, concurrent code use, rate limits, a severed connection and denied database access.
 
 The implementation follows the [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) and [CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html) guidance for password derivation, session renewal and synchronizer tokens.

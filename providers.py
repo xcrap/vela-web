@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
+import updates
 
 from development import provider_name
 
@@ -100,24 +100,69 @@ def read(app):
     values = json.loads(lock.read_text())
     if not isinstance(values, list):
         raise ValueError("Expected provider registry entries")
-    return {entry["provider"]: entry for entry in map(manifest, values)}
+    entries = {}
+    for value in values:
+        item = manifest(value)
+        name = item["provider"]
+        if name in entries:
+            raise ValueError(f"Duplicate provider in registry: {name}")
+        # Ownership is generated from installed paths, never a package claim.
+        if "files" in value:
+            paths = value["files"]
+            if (not isinstance(paths, list) or not all(isinstance(p, str) for p in paths)
+                    or paths != sorted(set(paths)) or f"{name}.vel" not in paths):
+                raise ValueError(f"Invalid provider file list: {name}")
+            item["files"] = paths
+        entries[name] = item
+    return entries
 
 
-def install(app, directory, discover):
-    installed = read(app)
-    pool = {key: {} for key in installed}
+def sources(directory, discover):
     paths = sorted(directory.glob("*/vela-web.json")) if discover else [directory / "vela-web.json"]
     if directory.is_symlink() or not paths or len(paths) > 128:
         raise ValueError("Use a local directory with 1 to 128 providers")
     for path in paths:
         if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
             raise ValueError("Expected a regular provider manifest")
-        item = manifest(json.loads(path.read_text()))
+        yield manifest(json.loads(path.read_text())), path.parent
+
+
+def files(root, name):
+    if not (root / f"{name}.vel").is_file():
+        raise ValueError(f"Provider module missing: {name}")
+    result = {}
+    for pattern in ("*.vel", "views/*.html", "lang/*.json", "migrations/*.sql"):
+        if (root / pattern).parent.is_symlink():
+            raise ValueError("Linked provider directory")
+        for source in sorted(root.glob(pattern)):
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("Provider files must be regular local paths")
+            path = str(source.relative_to(root))
+            if path == "providers.vel" or not path.isprintable():
+                raise ValueError(f"Invalid provider file: {path!r}")
+            result[path] = source.read_bytes()
+    return result
+
+
+def metadata(chosen):
+    return registry(chosen).encode(), (json.dumps(list(chosen.values()), indent=2) + "\n").encode()
+
+
+def install(app, directory, discover, pinned=None):
+    installed = read(app)
+    pool = {key: {} for key in installed}
+    for item, root in sources(directory, discover):
         name, value = item["provider"], item["version"]
+        if pinned is not None and (name not in pinned or manifest(pinned[name]) != item):
+            continue
         candidates = pool.setdefault(name, {})
         if name in installed or value in candidates:
             raise ValueError(f"Provider already exists: {name} {value}")
-        candidates[value] = (item, path.parent)
+        candidates[value] = (item, root)
+    if pinned is not None and pool.keys() != pinned.keys():
+        raise ValueError("Missing locked provider version")
+    if installed and not (app / updates.PROVIDERS).exists():
+        raise ValueError("Reinstall legacy providers in a clean app to create providers.lock")
     if len(pool) > 128:
         raise ValueError("Too many providers")
     chosen = solve(pool, installed, [8192])
@@ -127,40 +172,28 @@ def install(app, directory, discover):
     if index.is_symlink() or index.read_text() != registry(installed):
         raise ValueError("Refusing to overwrite custom providers.vel")
     plan = {}
+    latest = max((path.name for path in (app / "migrations").glob("*.sql")), default="")
     for key, item in chosen.items():
         if key in installed:
             continue
         root = pool[key][item["version"]][1]
-        if not (root / f"{key}.vel").is_file():
-            raise ValueError(f"Provider module missing: {key}")
-        for pattern in ("*.vel", "views/*.html", "lang/*.json", "migrations/*.sql"):
-            for source in root.glob(pattern):
-                dest = app / source.relative_to(root)
-                if (source.is_symlink() or source.parent.is_symlink() or not source.is_file()
-                        or dest.parent.is_symlink()):
-                    raise ValueError("Provider files and directories must be regular local paths")
-                if dest.exists() or dest.is_symlink() or dest in plan:
-                    raise ValueError(f"Destination already exists: {dest}")
-                plan[dest] = source
-    copied = []
-    with TemporaryDirectory(dir=app) as tmp:
-        lock, code = Path(tmp) / "lock", Path(tmp) / "code"
-        lock.write_text(json.dumps(list(chosen.values()), indent=2) + "\n")
-        code.write_text(registry(chosen))
-        try:
-            for dest, source in plan.items():
-                dest.parent.mkdir(exist_ok=True)
-                with dest.open("xb") as file:
-                    copied.append(dest)
-                    file.write(source.read_bytes())
-            code.replace(index)
-            try:
-                lock.replace(app / "providers.json")
-            except BaseException:
-                index.write_text(registry(installed))
-                raise
-        except BaseException:
-            for file in copied:
-                file.unlink()
-            raise
-    print("Registered " + ", ".join(key for key in chosen if key not in installed))
+        package = files(root, key)
+        # Reproduce older locks exactly when restoring a legacy app.
+        if pinned is None or "files" in pinned[key]:
+            item["files"] = sorted(package)
+        for path, data in package.items():
+            dest = app / path
+            if dest.parent.is_symlink() or dest.exists() or dest.is_symlink() or dest in plan:
+                raise ValueError(f"Destination already exists or is linked: {dest}")
+            if path.startswith("migrations/") and dest.name <= latest:
+                raise ValueError(f"Provider migrations are append-only: {path}")
+            plan[dest] = data
+    code, manifest_data = metadata(chosen)
+    old, checksums = updates.provider_lock(app, plan, code, manifest_data)
+    changes = {str(dest.relative_to(app)): (None, data) for dest, data in plan.items()}
+    changes["providers.vel"] = (registry(installed).encode(), code)
+    changes["providers.json"] = (updates.content(app, "providers.json"), manifest_data)
+    changes[updates.PROVIDERS] = (old, checksums)
+    updates.publish(app, changes)
+    if pinned is None:
+        print("Registered " + ", ".join(key for key in chosen if key not in installed))

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>API reference · Vela Web</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#141311;background:#fffcf8;font:16px/1.5 system-ui,sans-serif}
+header{background:#ff581d}main,nav{max-width:1160px;margin:auto;padding:21px 5%}nav{font-weight:600}
+h1{font-size:clamp(2.5rem,5vw,5rem);letter-spacing:-.06em;line-height:1;font-weight:550;margin:36px 0}
+form{display:flex;gap:12px}input,select{min-width:0;background:#fff;border:1px solid #999;font:inherit;border-radius:8px;padding:12px}
+input{flex:1}details{border-top:1px solid #dedbd6}summary{cursor:pointer;display:flex;gap:12px;padding:18px 0;align-items:center;flex-wrap:wrap}
+summary b{font:600 14px monospace;width:5em;color:#ac3105}summary code{overflow-wrap:anywhere;font-size:16px}summary span{margin-left:auto;color:#675e55;overflow-wrap:anywhere}
+pre{overflow:auto;background:#171615;color:#fff4ea;padding:20px;border-radius:9px;line-height:1.55}
+</style></head>
+<body><header><nav>Vela Web / OpenAPI 3.1</nav></header><main><h1>API reference</h1>
+<form role="search"><input type="search" aria-label="Filter operations" placeholder="Search paths, names and schemas">
+<select aria-label="HTTP method"><option value="">All methods</option></select></form>
+<p role="status"></p>
+<!-- operations -->
+</main><script>
+const items = Array.from(document.querySelectorAll('details'))
+const query = document.querySelector('input'), method = document.querySelector('select')
+for (const value of new Set(items.map(item => item.dataset.method))) method.add(new Option(value,value))
+function filter() {
+  let total = 0
+  for (const item of items) {
+    item.hidden = (method.value && method.value !== item.dataset.method) ||
+      !item.textContent.toLowerCase().includes(query.value.trim().toLowerCase())
+    if (!item.hidden) total++
+  }
+  document.querySelector('[role=status]').textContent = total + (total === 1 ? ' operation' : ' operations')
+}
+document.querySelector('form').onsubmit = event => event.preventDefault()
+query.oninput = method.onchange = filter
+filter()
+</script></body></html>

@@ -1,0 +1,178 @@
+import auth
+import json
+import router
+import services
+import teamLedger
+import template
+import validate
+import view
+import web
+
+fn validId(value: string) -> bool {
+    return validate.number(value, 1, 9223372036854775807)
+}
+
+// SQLite returns integer cents. Keep the display exact at every amount.
+fn euros(cents: string) -> Result {
+    if !validate.number(cents, 0, 9223372036854775807) { return failure("Invalid total") }
+    if cents.len == 1 { return success("€0.0" + cents) }
+    if cents.len == 2 { return success("€0." + cents) }
+    split = cents.len - 2
+    return success("€" + slice(cents, 0, split)? + "." + slice(cents, split, cents.len)?)
+}
+
+fn render(name: string, token: string, data: string) -> Result {
+    fields = "{\"csrf\":" + json.quote(token) + ",\"data\":" + data
+    if name == "team" {
+        team = json.raw(data, "team")?
+        open = euros(json.get(team, "open_cents")?)?
+        paid = euros(json.get(team, "paid_cents")?)?
+        fields = fields + ",\"open\":" + json.quote(open) + ",\"paid\":" + json.quote(paid)
+    }
+    return template.view(name, fields + "}")
+}
+
+fn page(data: Result, name: string, browser: bool) -> web.Response {
+    if !data.ok { return web.error(503, "Team records unavailable") }
+    if data.value == "" { return web.error(404, "Team not found") }
+    if !browser { return web.data(200, data.value) }
+    token = auth.csrf()
+    if token == "" { return web.error(503, "Session unavailable") }
+    html = render(name, token, data.value)
+    if !html.ok { return web.error(500, "Could not render teams") }
+    return web.html(200, view.page("Teams", html.value))
+}
+
+fn saved(result: Result, status: u64, team: string) -> web.Response {
+    if !result.ok { return web.error(503, "Could not update team records") }
+    if result.value == "[]" { return web.error(409, "This action is no longer available") }
+    row = json.at(result.value, 0)
+    if !row.ok { return web.error(500, "Missing update result") }
+    if contains(web.header("content-type"), "application/x-www-form-urlencoded") {
+        if team == "" {
+            created = json.get(row.value, "id")
+            if created.ok { return web.redirect("/teams/" + created.value) }
+            return web.redirect("/teams")
+        }
+        return web.redirect("/teams/" + team)
+    }
+    return web.data(status, row.value)
+}
+
+fn billing(request: web.Request, r: router.Router, user: string, team: string, action: string) -> web.Response {
+    if action == "issue" {
+        label = web.required(request.body, "label", 120)
+        if !label.ok { return web.error(422, label.error) }
+        cents = json.get(request.body, "cents")
+        if !cents.ok || !validate.number(cents.value, 1, 100000000) {
+            return web.error(422, "Enter a whole number of cents from 1 to 100000000")
+        }
+        return saved(teamLedger.issue(request.database, user, team, label.value, cents.value), 201, team)
+    }
+    invoice = router.param(r, "invoice")
+    status = json.getString(request.body, "status")
+    if !validId(invoice) || !status.ok || (status.value != "paid" && status.value != "void") {
+        return web.error(422, "Choose an invoice and mark it paid or void")
+    }
+    return saved(teamLedger.closeInvoice(request.database, user, team, invoice, status.value), 200, team)
+}
+
+fn change(request: web.Request, r: router.Router, user: string, action: string) -> web.Response {
+    team = router.param(r, "team")
+    if !validId(team) { return web.error(404, "Team not found") }
+    db = request.database
+    if action == "accept" {
+        invite = router.param(r, "invite")
+        if !validId(invite) { return web.error(422, "Invalid invitation") }
+        return saved(teamLedger.accept(db, user, team, invite), 200, team)
+    }
+    role = teamLedger.role(db, user, team)
+    if !role.ok { return web.error(503, "Membership unavailable") }
+    if role.value == "" { return web.error(404, "Team not found") }
+    if action == "issue" || action == "close" {
+        if role.value != "admin" && role.value != "owner" {
+            return web.error(403, "Only owners and admins can update invoices")
+        }
+        return billing(request, r, user, team, action)
+    }
+    if role.value != "owner" { return web.error(403, "Only the owner can change membership") }
+    if action == "invite" {
+        target = json.get(request.body, "user_id")
+        if !target.ok || !validId(target.value) { return web.error(422, "Enter an account number") }
+        if auth.authCanInvite(target.value, auth.submitted(request)) == 0 {
+            if auth.authUnavailable() == 1 { return web.error(503, "Account service unavailable") }
+            return web.error(409, "Check the account number and existing invitations")
+        }
+        return saved(teamLedger.invite(db, user, team, target.value), 201, team)
+    }
+    if action == "cancel" {
+        invite = router.param(r, "invite")
+        if !validId(invite) { return web.error(422, "Invalid invitation") }
+        return saved(teamLedger.cancel(db, user, team, invite), 200, team)
+    }
+    member = router.param(r, "member")
+    choice = json.getString(request.body, "role")
+    if !validId(member) || !choice.ok ||
+        (choice.value != "admin" && choice.value != "member" && choice.value != "remove") {
+        return web.error(422, "Choose admin, member or remove")
+    }
+    return saved(teamLedger.member(db, user, team, member, choice.value), 200, team)
+}
+
+fn routes(request: web.Request, user: string) -> web.Response {
+    r = router.start(request)
+    r = router.get(r, "/teams")
+    if r.matched { return page(teamLedger.dashboard(request.database, user), "teams", true) }
+    r = router.get(r, "/api/teams")
+    if r.matched { return page(teamLedger.dashboard(request.database, user), "teams", false) }
+    r = router.post(r, "/api/teams")
+    if r.matched {
+        name = web.required(request.body, "name", 80)
+        if !name.ok { return web.error(422, name.error) }
+        return saved(teamLedger.create(request.database, user, name.value), 201, "")
+    }
+    r = router.get(r, "/teams/{team}")
+    if !r.matched { r = router.get(r, "/api/teams/{team}") }
+    if r.matched {
+        id = router.param(r, "team")
+        if !validId(id) { return web.error(404, "Team not found") }
+        return page(teamLedger.detail(request.database, user, id), "team", router.group(request.path, "/teams"))
+    }
+    r = router.post(r, "/api/teams/{team}/invitations")
+    if r.matched { return change(request, r, user, "invite") }
+    r = router.post(r, "/api/teams/{team}/invitations/{invite}/accept")
+    if r.matched { return change(request, r, user, "accept") }
+    r = router.post(r, "/api/teams/{team}/invitations/{invite}/cancel")
+    if r.matched { return change(request, r, user, "cancel") }
+    r = router.post(r, "/api/teams/{team}/members/{member}")
+    if r.matched { return change(request, r, user, "member") }
+    r = router.post(r, "/api/teams/{team}/invoices")
+    if r.matched { return change(request, r, user, "issue") }
+    r = router.post(r, "/api/teams/{team}/invoices/{invoice}")
+    if r.matched { return change(request, r, user, "close") }
+    return router.unmatched(r)
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    if request.method == "--routes" { return routes(request, "") }
+    web.setHeader("Cache-Control", "private, no-store")
+    identity = auth.user()
+    if auth.authUnavailable() == 1 { return web.error(503, "Account service unavailable") }
+    if !identity.ok || auth.authHasAuthorization() == 1 {
+        if router.group(request.path, "/teams") { return web.redirect("/account") }
+        return web.error(401, "Sign in with a browser session")
+    }
+    user = json.get(identity.value, "id")
+    if !user.ok || !validId(user.value) { return web.error(403, "Invalid account") }
+    if request.method == "POST" {
+        if !auth.verify(request) { return web.error(403, "Invalid CSRF token") }
+        if services.distributed() { return web.error(503, "Teams needs the local queue") }
+    }
+    response = routes(request, user.value)
+    if response.status >= 400 && contains(web.header("content-type"), "application/x-www-form-urlencoded") {
+        problem = json.getString(response.body, "error")
+        return web.html(response.status, view.page("Teams", "<h1>Review your change</h1><p>" +
+            escapeHtml(problem.value) + "</p><a href='/teams'>Back to teams</a>"))
+    }
+    return response
+}

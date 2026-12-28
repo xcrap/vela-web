@@ -1,0 +1,32 @@
+// A localized view over the same recent notes as the notebook home page.
+import json
+import i18n
+import model
+import template
+import validate
+import web
+
+fn page(database: string, locale: string) -> Result {
+    rows = model.recent(database)?
+    n = 0
+    row = json.at(rows, n)
+    while row.ok {
+        n = n + 1
+        row = json.at(rows, n)
+    }
+    data = "{\"locale\":" + json.quote(locale) +
+        ",\"title\":" + json.quote(i18n.translate(locale, "board.title")?) +
+        ",\"intro\":" + json.quote(i18n.translate(locale, "board.description")?) +
+        ",\"count\":" + json.quote(i18n.plural(locale, "notes", n)?) +
+        ",\"rows\":" + rows + "}"
+    return template.view("summary", data)
+}
+
+fn show(request: web.Request, locale: string) -> web.Response {
+    fields = validate.check("{\"locale\":" + json.quote(locale) + "}")
+    rules = validate.choice(fields, "locale", "[\"en\",\"pt\"]")
+    if rules.first != "" { return web.data(422, validate.errors(rules)) }
+    html = page(request.database, locale)
+    if !html.ok { return web.error(500, "Could not render summary") }
+    return web.html(200, html.value)
+}

@@ -41,16 +41,16 @@ NSData *VASalt(void) {
 }
 
 // Reserve an attempt atomically before doing expensive work outside the lock.
-NSUInteger VAReserve(sqlite3 *db, NSString *email, const char *token) {
+NSUInteger VAReserve(VAStore *db, NSString *email, const char *token) {
     NSArray *session = VASession(db);
     if (!session) return 500;
     if (!VAVerified(session, token)) return 403;
-    NSNumber *now = @(time(NULL));
+    NSNumber *now = @(db->now);
     if (!VAQuery(db, "DELETE FROM auth_attempts WHERE expires <= ?", @[now])) return 500;
     if (!VAQuery(db, "INSERT INTO auth_attempts(email, attempts, expires) VALUES(?,1,?) "
-                     "ON CONFLICT(email) DO UPDATE SET attempts=attempts+1 WHERE attempts < ?",
+                     "ON CONFLICT(email) DO UPDATE SET attempts=auth_attempts.attempts+1 WHERE auth_attempts.attempts < ?",
                  @[email, @(now.longLongValue + Window), @(MaxAttempts)])) return 500;
-    return sqlite3_changes(db) == 1 ? 200 : 429;
+    return db->changes == 1 ? 200 : 429;
 }
 
 uint64_t vx_ext_authLogin(const char *address, const char *password, const char *token, uint64_t create) {
@@ -58,7 +58,7 @@ uint64_t vx_ext_authLogin(const char *address, const char *password, const char 
     if (!email || strlen(password) > 1024 || (create && !VAValidPassword(password))) return 422;
 
     __block NSArray *account = nil;
-    NSNumber *status = VATransaction(^id(sqlite3 *db) {
+    NSNumber *status = VATransaction(^id(VAStore *db) {
         NSUInteger code = VAReserve(db, email, token);
         if (code != 200) return @(code);
         account = VAQuery(db, "SELECT id, salt, password_hash, rounds FROM auth_users WHERE email=?", @[email]);
@@ -77,20 +77,23 @@ uint64_t vx_ext_authLogin(const char *address, const char *password, const char 
         return 401;
 
     NSString *issued = VARandomToken();
-    status = VATransaction(^id(sqlite3 *db) {
+    status = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (!VAVerified(session, token)) return @403;
         NSNumber *uid;
         if (create) {
-            if (!VAQuery(db, "INSERT INTO auth_users(email,salt,password_hash,rounds) VALUES(?,?,?,?) "
-                              "ON CONFLICT(email) DO NOTHING", @[email, salt, hash, @(rounds)])) return nil;
-            if (sqlite3_changes(db) != 1) return @409;
-            uid = @(sqlite3_last_insert_rowid(db));
+            NSArray *added = VAQuery(db, "INSERT INTO auth_users(email,salt,password_hash,rounds) VALUES(?,?,?,?) "
+                                         "ON CONFLICT(email) DO NOTHING RETURNING id", @[email, salt, hash, @(rounds)]);
+            if (!added) return nil;
+            if (!added.count) return @409;
+            uid = added[0];
         } else {
             // A concurrent password change or account deletion revokes this attempt.
             uid = account[0];
-            NSArray *current = VAQuery(db, "SELECT 1 FROM auth_users WHERE id=? AND email=? AND password_hash=?",
+            NSArray *current = VAQuery(db, db->postgres ?
+                                       "SELECT 1 FROM auth_users WHERE id=? AND email=? AND password_hash=? FOR UPDATE" :
+                                       "SELECT 1 FROM auth_users WHERE id=? AND email=? AND password_hash=?",
                                        @[uid, email, hash]);
             if (!current) return nil;
             if (!current.count) return @401;
@@ -109,7 +112,7 @@ uint64_t vx_ext_authLogin(const char *address, const char *password, const char 
 NSUInteger VACheckPassword(const char *password, const char *csrf, NSData **sessionID) {
     if (!*password || strlen(password) > 1024) return 422;
     __block NSArray *account, *session;
-    NSNumber *status = VATransaction(^id(sqlite3 *db) {
+    NSNumber *status = VATransaction(^id(VAStore *db) {
         session = VASession(db);
         if (!VAVerified(session, csrf)) return @403;
         if (session[2] == NSNull.null) return @401;
@@ -124,7 +127,7 @@ NSUInteger VACheckPassword(const char *password, const char *csrf, NSData **sess
     if (!hash || [account[1] length] != hash.length) return 500;
     if (timingsafe_bcmp(hash.bytes, [account[1] bytes], hash.length)) return 401;
     NSString *key = [@"password:" stringByAppendingString:[session[2] stringValue]];
-    id cleared = VATransaction(^id(sqlite3 *db) {
+    id cleared = VATransaction(^id(VAStore *db) {
         return VAQuery(db, "DELETE FROM auth_attempts WHERE email=?", @[key]);
     });
     if (!cleared) return 500;

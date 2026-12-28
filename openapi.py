@@ -5,7 +5,7 @@ import re
 import subprocess
 
 
-def describe(app, program):
+def describe(app, program, *, portable=False):
     source = app / "config/openapi.json"
     config = json.loads(source.read_text()) if source.exists() else {}
     if not isinstance(config, dict):
@@ -19,7 +19,8 @@ def describe(app, program):
             doc[key] = config[key]
     result = subprocess.run([program, "--routes"], cwd=app, text=True, stdout=subprocess.PIPE, check=True)
     names, shapes = set(), {}
-    for line in ["GET\t/up", *result.stdout.splitlines()]:
+    system = [] if portable else ["GET\t/up"]
+    for line in [*system, *result.stdout.splitlines()]:
         method, _, path = line.partition("\t")
         if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD") or not path.startswith("/"):
             raise ValueError(f"Invalid route listing: {line}")
@@ -62,8 +63,8 @@ def describe(app, program):
     return doc
 
 
-def write(app, program, path):
-    text = json.dumps(describe(app, program), ensure_ascii=False, indent=2) + "\n"
+def write(app, program, path, *, portable=False):
+    text = json.dumps(describe(app, program, portable=portable), ensure_ascii=False, indent=2) + "\n"
     if path:
         with path.open("x") as output:
             output.write(text)

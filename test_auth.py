@@ -169,6 +169,16 @@ class AuthHarness(unittest.TestCase):
 
 
 class Authentication(AuthHarness):
+    def test_shared_auth_never_falls_back_to_local_users(self):
+        session = self.register()
+        for url in ("", "postgresql://", str(self.database)):
+            self.start_worker(dict(self.environment(), VELA_AUTH_DATABASE_URL=url, VELA_WORKERS="1"))
+            self.assertFalse(self.request(503, "/auth/csrf")[0])
+            self.request(503, "/auth/me", session[0])
+            self.request(503, "/auth/logout", *session, {})
+        self.start_worker(self.environment())
+        self.assertEqual(self.request(200, "/auth/me", session[0])[1], IDENTITY)
+
     def test_registration_login_rotation_and_logout(self):
         self.assertFalse(self.request(401, "/auth/me")[0])
         guest, token = self.session()

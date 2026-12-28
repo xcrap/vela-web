@@ -29,6 +29,9 @@ id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read,
         int flags = SQLITE_OPEN_READWRITE;
         if ([sql.uppercaseString hasPrefix:@"CREATE TABLE "]) flags |= SQLITE_OPEN_CREATE;
         rc = sqlite3_open_v2(connection.database.fileSystemRepresentation, &db, flags, NULL);
+        // A misspelled quoted column must fail, even in an UPDATE or DELETE
+        // filter. SQLite's legacy double-quoted strings can match every row.
+        if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, NULL);
         if (rc == SQLITE_OK) {
             sqlite3_busy_timeout(db, 2000);
             rc = sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);

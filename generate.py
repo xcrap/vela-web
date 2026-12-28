@@ -124,19 +124,36 @@ Supply a JSON payload with recipient and message strings.'''),
 
 
 def add_commands(subparsers):
-    for kind in STARTERS:
+    for kind in (*STARTERS, "resource"):
         command = subparsers.add_parser("make:" + kind, help=f"generate a {kind} starter")
         command.set_defaults(generator=True)
         command.add_argument("app", type=Path, nargs="?", default=Path.cwd())
         command.add_argument("name", help="lowercase snake_case, e.g. field_notes")
 
 
+# Reserve names already declared by the starter and by application migrations.
+# Never run migrations or open the live database during code generation.
+OBJECT = re.compile(
+    r"\bCREATE\s+(?:VIRTUAL\s+)?(?:TABLE|VIEW|(?:UNIQUE\s+)?INDEX)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?:main\s*\.\s*)?"
+    r'(?:"(\w+)"|`(\w+)`|\[(\w+)\]|(\w+))', re.IGNORECASE | re.ASCII)
+COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'", re.DOTALL)
+
+
 def migration_path(folder, name):
+    if folder.is_symlink():
+        raise ValueError(f"Refusing a linked directory: {folder}")
     files = sorted(folder.glob("*.sql"))
     if not files:
         return folder / f"001_{name}.sql"
     if any(re.fullmatch(r"[0-9]+_" + name, path.stem) for path in files):
         raise ValueError(f"A migration for {name} already exists")
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected a regular migration file: {path}")
+        sql = COMMENTS.sub(" ", path.read_text(encoding="utf-8"))
+        if any(name == match[match.lastindex].lower() for match in OBJECT.finditer(sql)):
+            raise ValueError(f"Schema name {name} already exists in {path.name}")
     last = files[-1].name
     prefix = last.partition("_")[0]
     if prefix.isascii() and prefix.isdecimal():
@@ -152,6 +169,11 @@ def run(args, app):
     if len(name) > 48 or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", name) or name.startswith("sqlite_"):
         raise ValueError("Expected a lowercase snake_case name of up to 48 characters, without paths or sqlite_")
     kind = args.command.split(":")[1]
+    if kind == "resource":
+        import resources
+        migration = migration_path(app / "migrations", name)
+        resources.create(app, name, migration, Template(MIGRATION).substitute(name=name))
+        return
     filename, content, hint = STARTERS[kind]
     values = {"name": name, "title": name.replace("_", " ").capitalize()}
     path = app / Template(filename).substitute(values)

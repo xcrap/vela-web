@@ -1,0 +1,41 @@
+// Source-only generation. The CLI supplies the checked operation inventory.
+import json
+
+fn reference(item: string) -> Result {
+    method = json.getString(item, "method")?
+    path = escapeHtml(json.getString(item, "path")?)
+    name = escapeHtml(json.getString(item, "name")?)
+    summary = escapeHtml(json.getString(item, "summary")?)
+    contract = escapeHtml(json.getString(item, "contract")?)
+    return success("<details data-method='" + method + "'><summary><b>" + method +
+        "</b><code>" + path + "</code><span>" + name + "</span></summary><p>" + summary +
+        "</p><pre>" + contract + "</pre></details>\n")
+}
+
+fn client(item: string) -> Result {
+    name = json.getString(item, "name")?
+    path = json.quote(json.getString(item, "path")?)
+    method = json.getString(item, "method")?
+    signature = "fn call_" + name + "(origin: string, params: string"
+    argText = "\"\""
+    if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+        signature = signature + ", body: string"
+        argText = "body"
+    }
+    return success(signature + ") -> Result<http.Request> {\n    return dispatch(origin, \"" +
+        method + "\", " + path + ", params, " + argText + ")\n}\n")
+}
+
+fn main() {
+    items = readFile(arg(1))?
+    mode = arg(2)
+
+    i = 0
+    item = json.at(items, i)
+    while item.ok {
+        if mode == "vela" { print(client(item.value)?) }
+        else { print(reference(item.value)?) }
+        i = i + 1
+        item = json.at(items, i)
+    }
+}

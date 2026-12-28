@@ -11,17 +11,25 @@
 @property(assign) void *handle;
 @property(copy) void (^releaseHandle)(void);
 @property BOOL postgres, mysql, fresh, failed;
+// Private Postgres callers can bind binary values and receive ordered columns.
+@property BOOL typedRows;
 @property unsigned depth;
 @property uint64_t statements;
+@property(strong) NSMutableDictionary *lookups;
 @property(strong) NSMutableSet<NSString *> *observed;
 @property(strong) NSMutableArray<NSDictionary *> *events;
 - (void)close;
 - (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read error:(NSString **)error;
+- (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read lookup:(NSString *)model error:(NSString **)error;
 - (BOOL)transaction:(NSString *)operation error:(NSString **)error;
 @end
 
 VWConnection *vwConnect(NSString *database, NSString **error);
 void VWDatabaseReset(void);
+NSDictionary *VWDatabaseStats(void);
+void vwResetStats(void);
+void vwRecordQuery(VWConnection *connection, BOOL read, BOOL failed, uint64_t elapsed,
+                   NSString *model, NSString *sql);
 vx_result vwDatabaseResult(id value, NSString *error);
 
 typedef id VWDriver(VWConnection *connection, NSString *sql, NSArray *values, BOOL read, NSString **error);
@@ -55,5 +63,5 @@ id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutabl
             NSMutableArray *values, NSString *token, uint64_t size, NSString **error);
 id vwWatch(VWConnection *connection, NSString *op, NSString *model, NSString **error);
 id vwMutation(VWConnection *connection, NSString *op, NSString *model, id fields, NSArray *filters, id result);
-NSArray *vwRelation(NSString *definition, BOOL mysql);
+NSArray *vwPivot(NSString *definition);
 NSArray *vwLoad(VWConnection *connection, NSArray *rows, NSString *name, NSArray *relation, NSString **error);

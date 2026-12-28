@@ -16,6 +16,7 @@ import development
 import release
 import services
 from build import compile_app
+import snapshots
 from migrations import migrate
 
 HERE = Path(__file__).resolve().parent
@@ -25,16 +26,34 @@ PACKAGED = HERE.name == "runtime" and (HERE.parent / "release.json").is_file()
 
 def arguments():
     parser = argparse.ArgumentParser(prog="vela web", description=__doc__,
-        epilog=None if PACKAGED else "For Linux-compatible projects use vela web --portable --help.")
+        epilog=None if PACKAGED else "For Linux-compatible projects use vela web --portable --help or vela web deploy:plan --help.")
     commands = parser.add_subparsers(dest="command", required=True)
+    snapshots.register(commands)
     if not PACKAGED:
         import frontend
+        import api_tools
+        import suite
+        api_tools.add_commands(commands)
+        suite.add_commands(commands)
         import generate
         new = commands.add_parser("new", aliases=["scaffold"], help="create a notes app in a new directory")
         new.add_argument("app", type=Path)
         new.add_argument("--frontend", choices=frontend.CLIENTS)
-        new.add_argument("--typed", action="store_true", help="add typed dependency injection for Vela 0.5")
+        new.add_argument("--teams", action="store_true", help="add team management and an invoice ledger")
+        new.add_argument("--typed", action="store_true", help="add checked dependency injection")
         generate.add_commands(commands)
+        upgrade = commands.add_parser("upgrade", help="preview changes to a locked framework scaffold")
+        upgrade.add_argument("app", type=Path)
+        upgrade.add_argument("--apply", action="store_true")
+        for task in ("verify", "restore", "update"):
+            command = commands.add_parser("package:" + task, help=task + " locked provider files")
+            command.add_argument("app", type=Path)
+            if task in ("restore", "update"):
+                command.add_argument("directory", type=Path)
+            if task == "update":
+                command.add_argument("--apply", action="store_true", help="apply the reviewed package changes")
+    import switch
+    switch.add_commands(commands)
     deployment.add_commands(commands)
     dbtools.add_commands(commands, packaged=PACKAGED)
     development.add_commands(commands, packaged=PACKAGED)
@@ -60,11 +79,13 @@ def arguments():
         if name == "build":
             command.add_argument("-o", "--output", type=Path, required=True)
         if name == "serve":
+            command.add_argument("--inspect", action="store_true", help="enable local /__vela inspection")
             command.add_argument("--port", type=int, default=8000, help="use 0 for a free port")
     return parser.parse_args()
 
 
-def scaffold(app, typed=False):
+def scaffold(app, typed=False, *, quiet=False):
+    import updates
     example = HERE / "starter"
     if app.exists() or app.is_symlink():
         raise ValueError(f"Destination already exists: {app}")
@@ -92,16 +113,27 @@ def scaffold(app, typed=False):
     if request.method != "--routes" { web.send(middleware.after(response)) }""",
                             "    pipeline.serve(request, middleware.before, dispatch, middleware.after)")
         main.write_text("import feed\nimport pipeline\n" + code)
-    print(f"Created {app}")
+    (app / updates.LOCK).write_bytes(updates.encode(updates.snapshot(app, typed)))
+    if not quiet:
+        print(f"Created {app}")
 
 
 def main():
     args = arguments()
+    if snapshots.dispatch(args):
+        return
     if args.command in ("new", "scaffold"):
         scaffold(args.app.absolute(), args.typed)
+        if args.teams:
+            import teams
+            teams.install(args.app.absolute())
         if args.frontend:
             import frontend
             frontend.install(args.app.absolute(), args.frontend)
+        return
+    if args.command in ("deploy:switch", "deploy:rollback"):
+        import switch
+        switch.run(args)
         return
     if args.command == "package:new":
         development.new_provider(args.directory.absolute())
@@ -129,6 +161,19 @@ def main():
             return
     if (not bundled and not (app / "main.vel").is_file()) or not (app / "migrations").is_dir():
         raise ValueError(f"Expected main.vel and migrations/ in {app}")
+    if args.command == "package:update":
+        import provider_update
+        provider_update.run(app, args.directory.absolute(), args.apply)
+        return
+    if args.command in ("package:verify", "package:restore", "upgrade"):
+        import updates
+        if args.command == "upgrade":
+            updates.upgrade(app, scaffold, args.apply)
+        elif args.command == "package:restore":
+            updates.restore(app, args.directory.absolute())
+        else:
+            print(f"Verified {len(updates.verify(app))} files")
+        return
     if args.command in ("package:add", "package:discover", "package:list"):
         import providers
         if args.command == "package:list":
@@ -175,6 +220,9 @@ def main():
             development.call(args, app, app / "server", database)
             return
     if args.command in ("serve", "dev"):
+        if args.inspect:
+            os.environ["VELA_WEB_INSPECT"] = "1"
+            os.environ.setdefault("VELA_LOG_LEVEL", "info")
         if not 0 <= args.port <= 65535:
             raise ValueError("Port must be between 0 and 65535")
         migrate(app, database, check=True)
@@ -193,6 +241,12 @@ def main():
             print("External notes table ready")
         elif args.command == "queue:work":
             services.run(args, app, database, program)
+        elif args.command == "suite":
+            import suite
+            suite.run(args, app, program)
+        elif args.command in ("api:docs", "api:client"):
+            import api_tools
+            api_tools.run(args, app, program)
         elif args.command == "openapi":
             import openapi
             openapi.write(app, program, args.output)
@@ -217,10 +271,10 @@ def portable_mode():
     if sys.argv[1:2] == ["--portable"]:
         del sys.argv[1]
         return True
-    if sys.platform == "linux" or "--concurrent" in sys.argv[2:]:
+    if sys.platform == "linux" or "--concurrent" in sys.argv[2:] or sys.argv[1:2] == ["deploy:plan"]:
         return True
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    if command not in ("build", "serve", "test", "migrate", "routes"):
+    if command not in ("build", "serve", "test", "migrate", "routes", "api:docs", "api:client", "openapi"):
         return False
     if command in ("serve", "test") and "--native" in sys.argv[2:]:
         return True
@@ -229,7 +283,7 @@ def portable_mode():
     # Find the project even when options precede it. Consume option values
     # here, leaving validation and help to the selected CLI.
     probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    probe.add_argument("-o", "--output", "--workers", "--port", "--sysroot", "--storage")
+    probe.add_argument("--handler-timeout-ms", "-o", "--output", "--workers", "--port", "--sysroot", "--storage")
     probe.add_argument("app", nargs="?", type=Path, default=Path.cwd())
     try:
         options, _ = probe.parse_known_args(sys.argv[2:])
@@ -245,7 +299,8 @@ if __name__ == "__main__":
             from portable import main
         main()
     except KeyboardInterrupt:
-        pass
+        if any(command in snapshots.COMMANDS for command in sys.argv[1:3]):
+            sys.exit(130)
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except (OSError, ValueError, sqlite3.Error) as error:

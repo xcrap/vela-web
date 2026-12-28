@@ -124,7 +124,7 @@ vx_result vx_ext_ormLink(const char *database, const char *table, const char *ke
         NSString *error;
         VWConnection *db = vwConnect(@(database), &error);
         id result = db ? operation(db, vwIdentifier(@(table), db.mysql), positive(@(key)),
-                                   vwRelation(@(definition), db.mysql), @(op), vwParse(@(keys)), &error) : nil;
+                                   vwPivot(@(definition)), @(op), vwParse(@(keys)), &error) : nil;
         return vwDatabaseResult(result, error);
     }
 }

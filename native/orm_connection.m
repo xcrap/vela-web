@@ -21,10 +21,16 @@ static NSString *const key = @"vela.orm.connection";
 }
 
 - (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read error:(NSString **)error {
+    return [self query:sql values:values read:read lookup:nil error:error];
+}
+
+- (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read lookup:(NSString *)model error:(NSString **)error {
     if (_failed) return vwDatabaseError(error, @"Roll back the failed transaction first");
     if (values.count > 128) return vwDatabaseError(error, @"Too many bound values");
     _statements++;
+    uint64_t start = _typedRows ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
     id result = [self send:sql values:values read:read error:error];
+    if (!_typedRows) vwRecordQuery(self, read, !result, clock_gettime_nsec_np(CLOCK_MONOTONIC) - start, model, sql);
     if (!result) {
         // Do not replay a failed write. Probe the session before the next
         // independent statement, preserving SQLite in-memory tables.
@@ -102,6 +108,7 @@ VWConnection *vwConnect(NSString *database, NSString **error) {
 }
 
 void VWDatabaseReset(void) {
+    vwResetStats();
     NSMutableDictionary *worker = NSThread.currentThread.threadDictionary;
     VWConnection *connection = worker[key];
     if (connection.depth || connection.failed) {
@@ -113,6 +120,7 @@ void VWDatabaseReset(void) {
         connection.fresh = YES;
         connection.events = nil;
         connection.observed = nil;
+        connection.lookups = nil;
         connection.statements = 0;
     }
 }

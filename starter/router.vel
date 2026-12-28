@@ -1,6 +1,8 @@
 import json
 import web
 
+extern fn inspectRoute(pattern: string)
+
 struct Router {
     method: string
     path: string
@@ -56,6 +58,7 @@ fn route(router: Router, method: string, pattern: string) -> Router {
     match = capture(pattern, router.path)
     next.matched = match.ok && router.method == method
     if next.matched {
+        inspectRoute(pattern)
         next.params = match.value
     } else if match.ok {
         if next.allow != "" { next.allow = next.allow + ", " }

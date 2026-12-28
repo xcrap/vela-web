@@ -1,0 +1,32 @@
+// Queue both requests before waiting. A wait drives all active transfers.
+// Keep an HTTP error status separate from a failed transport.
+import http
+
+struct Pair {
+    ok: bool
+    first: string
+    second: string
+    error: string
+}
+
+fn unavailable(message: string) -> Pair {
+    return Pair(false, "", "", message)
+}
+
+fn cancel(id: string, reason: string) -> Pair {
+    stopped = http.cancel(id)
+    if !stopped.ok { return unavailable(reason + " (" + stopped.error + ")") }
+    return unavailable(reason)
+}
+
+fn fetch(first: http.Request, second: http.Request) -> Pair {
+    a = http.submit(first)
+    if !a.ok { return unavailable(a.error) }
+    b = http.submit(second)
+    if !b.ok { return cancel(a.value, b.error) }
+    left = http.wait(a.value)
+    if !left.ok { return cancel(b.value, left.error) }
+    right = http.wait(b.value)
+    if !right.ok { return unavailable(right.error) }
+    return Pair(true, left.value, right.value, "")
+}

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Request inspector · Vela Web</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#171513;background:#fffcf8;font:16px/1.5 system-ui,sans-serif}
+header{background:#ff581d}nav,main{max-width:1260px;margin:auto;padding:20px 5%}
+nav{display:flex;align-items:center;gap:24px}a{color:inherit}nav b{margin-right:auto}
+h1{font-size:clamp(2.5rem,5vw,5rem);font-weight:550;letter-spacing:-.065em;line-height:1;margin:42px 0 18px}
+p{color:#5d5753}section{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font:14px/1.6 ui-monospace,monospace}
+td,th{padding:14px 12px 14px 0;border-bottom:1px solid #dedbd6;vertical-align:top}th{white-space:nowrap;font-weight:500;color:#675e55}
+code{overflow-wrap:anywhere;white-space:pre-wrap}summary{cursor:pointer}mark{background:#ffd9c6;color:#872c0b;padding:3px 6px}
+small{display:block;color:#61584f;max-width:42ch;overflow-wrap:anywhere}.error{color:#b03206}details{max-width:42ch}
+</style></head>
+<body><header><nav><b>Vela Web</b><a href="/">App</a><a href="/__vela?format=json">JSON</a><a href="/__vela">Refresh</a></nav></header>
+<main><h1>Request inspector</h1><p>Last 50 requests on this server. {{#jobs}}Local queue · {{pending}} total · {{failed}} failed.{{/jobs}}</p>
+<section tabindex="0" aria-label="Recent requests"><table><thead><tr><th>Request</th><th>Status</th><th>Time</th><th>ORM queries</th><th>Diagnostics</th></tr></thead>
+<tbody>{{#requests}}<tr><td>{{method}} {{route}}<small>{{id}}</small></td>
+<td class="{{?error}}error{{/error}}">{{status}}</td><td>{{ms}} ms</td><td>{{queries}}<small>{{db_us}} µs</small></td>
+<td>{{outcome}}<small>{{log}}</small>{{?warnings}}<details><summary><mark>{{warnings}} possible N+1</mark></summary><code>{{shape}}</code></details>{{/warnings}}</td></tr>{{/requests}}
+{{^requests}}<tr><td colspan="5">Visit an application route, then refresh this page.</td></tr>{{/requests}}</tbody></table></section>
+</main></body></html>

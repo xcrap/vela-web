@@ -1,6 +1,6 @@
 # Running a release
 
-The supported topology is **one Apple Silicon Mac, one application account and one trusted HTTPS proxy**. The proxy and app share a private Unix socket. The public listener belongs to the proxy. The HTTP supervisor and application workers are native ARM64 executables. The release includes the Python management commands for migrations, scheduling and queues. Use macOS with /usr/bin/python3 (3.9 or newer) available. Install the same optional database client libraries on build and target machines.
+The full starter’s reference deployment uses **one Apple Silicon Mac, one application account and one trusted HTTPS proxy**. For the portable or concurrent Linux ARM64 server see [Linux deployment plans](../PORTABLE.md#gnulinux-arm64-deployment-plan). The proxy and app share a private Unix socket. The public listener belongs to the proxy. The HTTP supervisor and application workers are native ARM64 executables. The release includes the Python management commands for migrations, scheduling and queues. Use macOS with /usr/bin/python3 (3.9 or newer) available. Install the same optional database client libraries on build and target machines.
 
 ## Prepare a directory
 
@@ -25,7 +25,7 @@ Generate the key **once per application**. Protect and back up the same 32-byte 
 
 To rotate keys, generate a fresh private file. Pass it as `--key-file` and repeat `--previous-key-file OLD_PATH` for old keys in `start` or `service:plan`. Migrate stored encrypted data before retiring the old keys. See [account key rotation](auth.md) for what is rewrapped automatically. Production app cookies and encrypted strings require libsodium.
 
-The local SQLite database, sessions, outbox, queues and uploads share `--storage`. Use an absolute, private 0700 directory and an owner-only 0600 database. Migrate each deployment before starting it. Older installations may need a permissions change by their owner. Keep public assets and mutable state separate. To use PostgreSQL, MySQL or MariaDB for application data, configure `VELA_DATABASE_URL` and follow the [database guide](database.md). The bundle supports `db:status`, `db:migrate`, `db:rollback`, `db:seed` and the starter's `db:setup`. Generate and check typed models in the source app.
+By default the local SQLite database, sessions, outbox, queues and uploads share `--storage`. Configure [PostgreSQL authentication](auth.md#shared-authentication) to share accounts, sessions and rate limits across independent processes on different hosts. Use the same keys on every host and test failover. The [Teams ledger](teams.md#implementation-and-limits), local mail and private uploads still require local state. Do not mount SQLite over a network filesystem. Use an absolute, private 0700 directory and an owner-only 0600 database. Migrate each deployment before starting it. Older installations may need a permissions change by their owner. Keep public assets and mutable state separate. To use PostgreSQL, MySQL or MariaDB for application data, configure `VELA_DATABASE_URL` and follow the [database guide](database.md). The bundle supports `db:status`, `db:migrate`, `db:rollback`, `db:seed` and the starter's `db:setup`. Generate and check typed models in the source app.
 
 ## Serve behind HTTPS
 
@@ -52,6 +52,34 @@ The command writes files only. Review them before installing through your servic
 
 Keep the endpoint's Host and overwrite X-Forwarded-For with the transport peer. The generated plan expects a direct TLS connection to Caddy. Adding another proxy changes these assumptions. The listener checks the exact host and HTTPS protocol and rejects a different browser Origin. The starter uses Secure session cookies, HSTS and generic server errors. Notes stay publicly readable. Writes require an authenticated account and signup defaults to closed. Set `VELA_REGISTRATION=1` only when public registration is intended. Review [accounts and recovery](auth.md) before enabling real users.
 
+## Switch between running releases
+
+A stable socket link lets Caddy use a new listener without changing its own configuration. Choose a separate socket and launchd service label for each release. The active link and its `.previous` link must live in a private directory owned by the app account. Use the same HTTPS origin on both servers.
+
+Generate a plan with `--active` for the proxy and `--socket` for the actual listener. Start the first listener before selecting it. From the first release directory, with the `app.sock` listener above already running, use
+
+```sh
+active="$base/run/active.sock"
+./web service:plan --origin "$origin" --socket "$socket" --active "$active" \
+  --storage "$base/state" --key-file "$base/key" \
+  --label org.example.notes.v1 -o "$base/blue"
+./web deploy:switch --origin "$origin" --active "$active" --target "$socket"
+```
+
+Review the new Caddyfile and use the stable link in the proxy configuration. Prepare the second bundle in `$base/v2`. Keep the existing listener running. Apply only migrations that both releases can read and write. Start the candidate from that bundle in another terminal or service, with the same storage, key and origin, using `--socket "$base/run/next.sock"`. Avoid duplicate schedulers.
+
+```sh
+./web deploy:switch --origin "$origin" --active "$active" --target "$base/run/next.sock"
+```
+
+The command probes `/up` and `/ready` before and after replacing the link atomically. A failed second check restores the old selection. The checks use the private socket. Also verify the actual HTTPS origin and an authenticated workflow. New upstream connections follow the new link. Existing requests and WebSockets stay with their original listener. Leave that process running until connections drain and the rollback window ends. To return to the preceding healthy listener use
+
+```sh
+./web deploy:rollback --origin "$origin" --active "$active"
+```
+
+These commands manage the proxy destination only. They leave schema, service lifetimes, files and jobs unchanged. A rollback requires the previous process to remain healthy and compatible with the current data. For incompatible migrations use a planned maintenance window and a tested [restore](snapshots.md).
+
 ## Worker lifecycle
 
 | Setting | Default | Range |
@@ -74,7 +102,7 @@ The supervisor handles HTTP parsing, WebSockets and response framing. Each worke
 
 Run `./web queue:work --watch --storage "$base/state"` and `./web schedule:work --storage "$base/state"` as separate supervised processes when needed. Delivery workers are opt-in. Configure and run `mail:work --watch` for each authorized channel. See [delivery and retry behavior](services.md). Monitor retries, uncertain deliveries, disk usage and error rates. Keep the number of scheduler instances deliberate.
 
-For an upgrade, stop writes, allow jobs to settle and back up the SQLite database consistently with its uploads, external database and key. Test a restore into an isolated location. Build a new directory, apply migrations once, update service paths, restart workers and verify both health probes and a representative authenticated request. Keep the old bundle. Switch back only when the schema is compatible, otherwise restore a tested backup. Numbered local SQL migrations are forward-only.
+For an upgrade, stop writes, allow jobs to settle and back up the SQLite database consistently with its uploads, external database and key. Use [db:snapshot, db:verify and db:restore](snapshots.md) to rehearse restoring SQLite into an isolated location. Back up files, secrets and external services separately. Build a new directory, apply migrations once, update service paths, restart workers and verify both health probes and a representative authenticated request. Keep the old bundle. Switch back only when the schema is compatible, otherwise restore a tested backup. Numbered local SQL migrations are forward-only.
 
 ## Distributed tracing
 

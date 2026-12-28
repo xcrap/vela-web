@@ -1,0 +1,93 @@
+import json
+import services
+import sqlite
+
+// The final SELECT uses the same connection as the write. SQLite restores
+// last_insert_rowid() after the notification triggers run.
+fn create(db: string, user: string, name: string) -> Result {
+    return sqlite.batch(db, "INSERT INTO teams(owner_id,name) VALUES(?,?); " +
+        "SELECT last_insert_rowid() AS id WHERE changes()=1", user, name)
+}
+
+fn role(db: string, user: string, team: string) -> Result {
+    rows = sqlite.query(db, "SELECT role FROM team_roles WHERE team_id=? AND user_id=?", team, user)?
+    if rows == "[]" { return success("") }
+    return json.getString(json.at(rows, 0)?, "role")
+}
+
+// Repeat authorization inside each write so a concurrent role change wins.
+fn invite(db: string, user: string, team: string, target: string) -> Result {
+    return sqlite.batch(db, "BEGIN IMMEDIATE; DELETE FROM team_invites WHERE expires<=unixepoch(); " +
+        "INSERT INTO team_invites(team_id,user_id,expires) SELECT id,?3,unixepoch()+86400 FROM teams " +
+        "WHERE id=?1 AND owner_id=?2 AND NOT EXISTS " +
+        "(SELECT 1 FROM team_roles WHERE team_id=?1 AND user_id=?3) " +
+        "AND (SELECT count(*) FROM team_roles WHERE team_id=?1) + " +
+        "(SELECT count(*) FROM team_invites WHERE team_id=?1)<50 " +
+        "ON CONFLICT(team_id,user_id) DO NOTHING; COMMIT; " +
+        "SELECT last_insert_rowid() AS id WHERE changes()=1", team, user, target)
+}
+
+fn accept(db: string, user: string, team: string, invitation: string) -> Result {
+    return sqlite.batch(db, "INSERT INTO team_members(team_id,user_id,role) " +
+        "SELECT team_id,user_id,'member' FROM team_invites WHERE team_id=? AND user_id=? AND id=? " +
+        "AND expires>unixepoch(); SELECT 'member' AS role WHERE changes()=1", team, user, invitation)
+}
+
+fn cancel(db: string, user: string, team: string, invitation: string) -> Result {
+    return sqlite.batch(db, "DELETE FROM team_invites WHERE team_id=?1 AND id=?3 AND " +
+        "EXISTS (SELECT 1 FROM teams WHERE id=?1 AND owner_id=?2); " +
+        "SELECT 1 AS revoked WHERE changes()=1", team, user, invitation)
+}
+
+fn member(db: string, user: string, team: string, target: string, role: string) -> Result {
+    owner = " WHERE team_id=?1 AND user_id=?3 AND EXISTS (SELECT 1 FROM teams WHERE id=?1 AND owner_id=?2)"
+    if role == "remove" {
+        return sqlite.batch(db, "DELETE FROM team_members" + owner +
+            "; SELECT 1 AS removed WHERE changes()=1", team, user, target)
+    }
+    return sqlite.batch(db, "UPDATE team_members SET role=?4" + owner +
+        " AND role<>?4; SELECT 1 AS updated WHERE changes()=1", team, user, target, role)
+}
+
+fn issue(db: string, user: string, team: string, label: string, cents: string) -> Result {
+    return sqlite.batch(db, "INSERT INTO team_invoices(team_id,issued_by,label,cents) " +
+        "SELECT team_id,user_id,?3,?4 FROM team_roles WHERE team_id=?1 AND user_id=?2 " +
+        "AND role IN ('owner','admin'); SELECT last_insert_rowid() AS id WHERE changes()=1",
+        team, user, label, cents)
+}
+
+fn closeInvoice(db: string, user: string, team: string, invoice: string, status: string) -> Result {
+    return sqlite.batch(db, "UPDATE team_invoices SET status=?4,closed_by=?2,closed_at=unixepoch() " +
+        "WHERE team_id=?1 AND id=?3 AND status='open' AND EXISTS (SELECT 1 FROM team_roles " +
+        "WHERE team_id=?1 AND user_id=?2 AND role IN ('owner','admin')); " +
+        "SELECT 1 AS updated WHERE changes()=1", team, user, invoice, status)
+}
+
+fn dashboard(db: string, user: string) -> Result {
+    teams = sqlite.query(db, "SELECT t.id,t.name,r.role FROM teams t JOIN team_roles r ON r.team_id=t.id " +
+        "WHERE r.user_id=? ORDER BY t.id DESC LIMIT 100", user)?
+    invites = sqlite.query(db, "SELECT i.id,i.team_id,t.name FROM team_invites i JOIN teams t ON t.id=i.team_id " +
+        "WHERE i.user_id=? AND i.expires>unixepoch() ORDER BY i.id DESC LIMIT 100", user)?
+    inbox = services.notifications(db, "teams:" + user)?
+    return success("{\"user_id\":" + user + ",\"teams\":" + teams + ",\"invites\":" + invites + ",\"inbox\":" + inbox + "}")
+}
+
+fn detail(db: string, user: string, team: string) -> Result {
+    totals = sqlite.query(db, "SELECT t.id,t.name,r.role, " +
+        "coalesce(sum(i.cents) FILTER (WHERE i.status='open'),0) AS open_cents," +
+        "coalesce(sum(i.cents) FILTER (WHERE i.status='paid'),0) AS paid_cents " +
+        "FROM teams t JOIN team_roles r ON t.id=r.team_id LEFT JOIN team_invoices i ON i.team_id=t.id " +
+        "WHERE t.id=? AND r.user_id=? GROUP BY t.id", team, user)?
+    if totals == "[]" { return success("") }
+    invoices = sqlite.query(db, "SELECT i.id,i.team_id,i.label,i.cents,i.status,i.issued_by,i.closed_by," +
+        "printf('%d.%02d',i.cents/100,i.cents%100) AS amount, " +
+        "i.status='open' AND r.role IN ('owner','admin') AS editable " +
+        "FROM team_invoices i JOIN team_roles r ON i.team_id=r.team_id " +
+        "WHERE i.team_id=? AND r.user_id=? ORDER BY i.id DESC LIMIT 100", team, user)?
+    members = sqlite.query(db, "SELECT m.team_id,m.user_id,m.role FROM team_members m " +
+        "JOIN teams t ON t.id=m.team_id WHERE t.id=? AND t.owner_id=? ORDER BY m.user_id", team, user)?
+    invites = sqlite.query(db, "SELECT i.id,i.user_id,i.team_id FROM team_invites i JOIN teams t ON t.id=i.team_id " +
+        "WHERE t.id=? AND t.owner_id=? AND i.expires>unixepoch() ORDER BY i.id", team, user)?
+    return success("{\"team\":" + json.at(totals, 0)? + ",\"members\":" + members +
+        ",\"invites\":" + invites + ",\"invoices\":" + invoices + "}")
+}

@@ -33,13 +33,18 @@ class Notebook(unittest.TestCase):
                               ("serve", ["--port", "0", "--workers=33"])]:
             with self.subTest(command=command):
                 self.assertIn("1..32", self.cli(command, *args, options_first=True, error=True))
+        for duration in ("0", "300001"):
+            self.assertIn("1..300000", self.cli("serve", "--handler-timeout-ms", duration,
+                                               options_first=True, error=True))
         output = self.app.parent / "server"
         output.write_bytes(b"keep")
         self.assertIn("unrelated", self.cli("build", "-o", output, options_first=True, error=True))
         self.assertEqual(output.read_bytes(), b"keep")
 
     def test_scaffold_and_build(self):
-        self.assertIn("GET\t/notes/{id}", self.cli("routes"))
+        routes = self.cli("routes")
+        self.assertIn("GET\t/notes/{id}", routes)
+        self.assertIn("GET\t/summary/{locale}", routes)
         self.assertIn("12 HTTP tests passed", self.cli("test", "--workers", "4"))
         self.assertFalse((self.app / "storage/app.sqlite3").exists())
         self.assertIn("1..32", self.cli("test", "--workers", "33", error=True))
@@ -62,7 +67,7 @@ class Notebook(unittest.TestCase):
 
     def test_concurrent_requests_and_policy(self):
         self.cli("migrate")
-        cmd = [VELA, "web", "serve", self.app, "--workers", "4", "--port", "0"]
+        cmd = [VELA, "web", "serve", self.app, "--workers", "4", "--port", "0", "--handler-timeout-ms", "5000"]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as server:
             try:
                 with selectors.DefaultSelector() as selector:
@@ -85,6 +90,16 @@ class Notebook(unittest.TestCase):
                 form = {"Content-Type": "application/x-www-form-urlencoded"}
                 self.assertEqual(self.request("/notes", "POST", b"title=Faial", **form)[0], 303)
                 self.assertIn(b"Faial", self.request("/api/notes")[1])
+                self.assertEqual(self.request("/summary/invalid")[0], 422)
+                self.assertIn(b"3 notes", self.request("/summary/en")[1])
+                self.assertEqual(self.request("/api/notes", "POST", b'{"title":"<b>{{count}}</b>"}', **json)[0], 201)
+                status, page = self.request("/summary/pt")
+                self.assertEqual(status, 200)
+                self.assertIn(b"Notas de campo", page)
+                self.assertIn(b"4 notas", page)
+                self.assertIn(b'lang="pt" aria-current="page"', page)
+                self.assertIn(b"&lt;b&gt;{{count}}&lt;/b&gt;", page)
+                self.assertNotIn(b"<b>{{count}}</b>", page)
             finally:
                 server.terminate()
                 server.wait(timeout=8)

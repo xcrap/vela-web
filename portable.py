@@ -9,8 +9,10 @@ import sys
 import tempfile
 
 import portable_checks as checks
+import portable_plan
 import pool
 import worker
+import snapshots
 from migrations import migrate
 from portable_transport import local_server
 
@@ -21,6 +23,13 @@ ROOT = HERE.parents[1]
 def arguments():
     parser = argparse.ArgumentParser(prog="vela web", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    snapshots.register(commands)
+    portable_plan.add_command(commands)
+    import api_tools
+    api_tools.add_commands(commands)
+    schema = commands.add_parser("openapi", help="describe the compiled route list")
+    schema.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+    schema.add_argument("-o", "--output", type=Path)
     new = commands.add_parser("new", aliases=["scaffold"], help="create a notes app in a new directory")
     new.add_argument("app", type=Path)
     new.add_argument("--concurrent", action="store_true", help="use http.run for this app")
@@ -41,10 +50,12 @@ def arguments():
         if name in ("test", "serve"):
             mode = command.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true", help="use supervised native processes")
-            mode.add_argument("--concurrent", action="store_true", help="use http.run in one process")
+            mode.add_argument("--concurrent", action="store_true", help="use http.run with isolated handlers")
             command.add_argument("--workers", type=int, help="1..16 processes or 1..32 concurrent handlers")
         if name == "serve":
             command.add_argument("--port", type=int, default=8000, help="use 0 for a free port")
+            command.add_argument("--handler-timeout-ms", type=int,
+                                 help="native/concurrent handler deadline in milliseconds (default 5000)")
     args = parser.parse_args()
     if args.command == "build":
         if args.sysroot and not args.target:
@@ -63,6 +74,13 @@ def arguments():
                 parser.error("--concurrent requires 1..32 workers")
         elif not args.native or not 1 <= args.workers <= pool.MAX_WORKERS:
             parser.error(f"--workers requires --native and a count in 1..{pool.MAX_WORKERS} or --concurrent")
+    if args.command == "serve":
+        if args.handler_timeout_ms is None:
+            args.handler_timeout_ms = 5000
+        elif not (args.native or args.concurrent):
+            parser.error("--handler-timeout-ms requires --native or --concurrent")
+        elif not 1 <= args.handler_timeout_ms <= 300000:
+            parser.error("--handler-timeout-ms requires 1..300000 milliseconds")
     return args
 
 
@@ -76,14 +94,35 @@ def scaffold(app, concurrent=False):
     (app / "migrations").mkdir()
     for source in (example / "migrations").glob("*.sql"):
         shutil.copyfile(source, app / "migrations" / source.name)
+    starter = HERE / "starter"
+    for module in ("template", "fields", "validate", "i18n"):
+        shutil.copyfile(starter / f"{module}.vel", app / f"{module}.vel")
+    (app / "lang").mkdir()
+    for catalog in (starter / "lang").glob("*.json"):
+        shutil.copyfile(catalog, app / "lang" / catalog.name)
+    (app / "views").mkdir()
+    shutil.copyfile(HERE / "concurrent/summary.html", app / "views/summary.html")
+    shutil.copyfile(HERE / "concurrent/summary.vel", app / "summary.vel")
+    # Keep the matched notebook fixture unchanged. Only new projects get
+    # the additional route and template resources.
+    entry = app / "main.vel"
+    route = '''    r = router.get(r, "/summary/{locale}")
+    if r.matched { return summary.show(request, router.param(r, "locale")) }
+
+'''
+    fallback = "    return router.unmatched(r)"
+    entry.write_text("import summary\n" + entry.read_text().replace(fallback, route + fallback))
     (app / ".vela-portable").touch()
     if concurrent:
+        shutil.copyfile(HERE / "concurrent/parallel.vel", app / "parallel.vel")
         (app / ".vela-concurrent").touch()
     print(f"Created {app}")
 
 
 def main():
     args = arguments()
+    if snapshots.dispatch(args):
+        return
     if args.command in ("new", "scaffold"):
         scaffold(args.app.absolute(), args.concurrent)
         return
@@ -102,6 +141,9 @@ def main():
     scratch = ROOT / ".build"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="web-", dir=scratch) as work:
+        if args.command == "deploy:plan":
+            portable_plan.build(args, app, Path(work))
+            return
         if args.command == "build":
             worker.build_linked(app, Path(work), args.sysroot, args.o, concurrent=args.concurrent)
             return
@@ -112,12 +154,18 @@ def main():
                 checks.run(app, program, Path(work) / "test.sqlite3", native=True,
                            workers=args.workers, concurrent=args.concurrent)
             else:
-                worker.serve(app, program, args.port, database,
-                             workers=args.workers, concurrent=args.concurrent)
+                worker.serve(app, program, args.port, database, workers=args.workers,
+                             concurrent=args.concurrent, handler_timeout_ms=args.handler_timeout_ms)
             return
         subprocess.run([ROOT / "vela", "build", app / "main.vel", "-o", program],
                        stdout=subprocess.DEVNULL, check=True)
-        if args.command == "routes":
+        if args.command in ("api:docs", "api:client"):
+            import api_tools
+            api_tools.run(args, app, program, portable=True)
+        elif args.command == "openapi":
+            import openapi
+            openapi.write(app, program, args.output, portable=True)
+        elif args.command == "routes":
             subprocess.run([program, "--routes"], cwd=app, check=True)
         elif args.command == "test":
             checks.run(app, program, Path(work) / "test.sqlite3")

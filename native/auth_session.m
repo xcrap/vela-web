@@ -3,7 +3,7 @@
 const char *vx_ext_authCsrf(void) {
     if (VAHasAuthorization()) return VWText(nil);
     __block NSString *issued = nil;
-    NSString *csrf = VATransaction(^id(sqlite3 *db) {
+    NSString *csrf = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (session.count) return session[1];
@@ -16,14 +16,14 @@ const char *vx_ext_authCsrf(void) {
 }
 
 uint64_t vx_ext_authVerify(const char *token) {
-    NSNumber *ok = VATransaction(^id(sqlite3 *db) {
+    NSNumber *ok = VATransaction(^id(VAStore *db) {
         return @(VAVerified(VASession(db), token));
     });
     return ok.boolValue;
 }
 
 uint64_t vx_ext_authLogout(const char *token) {
-    NSNumber *status = VATransaction(^id(sqlite3 *db) {
+    NSNumber *status = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (!VAVerified(session, token)) return @403;
@@ -34,7 +34,7 @@ uint64_t vx_ext_authLogout(const char *token) {
 }
 
 const char *vx_ext_authIdentity(void) {
-    NSString *text = VATransaction(^id(sqlite3 *db) {
+    NSString *text = VATransaction(^id(VAStore *db) {
         NSNumber *uid = VAUserID(db, nil);
         if (!uid) return nil;
         NSArray *user = VAQuery(db, "SELECT email FROM auth_users WHERE id=?", @[uid]);
@@ -47,7 +47,7 @@ const char *vx_ext_authIdentity(void) {
 }
 
 uint64_t vx_ext_authAllows(const char *permission) {
-    NSNumber *allowed = VATransaction(^id(sqlite3 *db) {
+    NSNumber *allowed = VATransaction(^id(VAStore *db) {
         NSNumber *uid = VAUserID(db, @(permission));
         if (!uid) return nil;
         NSArray *grant = VAQuery(db, "SELECT 1 FROM auth_permissions p JOIN auth_users u ON p.user_id=u.id "
@@ -58,7 +58,7 @@ uint64_t vx_ext_authAllows(const char *permission) {
 }
 
 const char *vx_ext_authGet(const char *name) {
-    NSString *encoded = VATransaction(^id(sqlite3 *db) {
+    NSString *encoded = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session.count) return nil;
         NSArray *row = VAQuery(db, "SELECT value FROM auth_values WHERE token_hash=? AND name=?",
@@ -71,7 +71,7 @@ const char *vx_ext_authGet(const char *name) {
 uint64_t vx_ext_authSet(const char *name, const char *encoded) {
     if (VAHasAuthorization() || !name[0] || strlen(name) > 128 || strlen(encoded) > 4096) return 0;
     __block NSString *issued = nil;
-    id result = VATransaction(^id(sqlite3 *db) {
+    id result = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (!session.count) {
@@ -83,7 +83,8 @@ uint64_t vx_ext_authSet(const char *name, const char *encoded) {
         }
         if (!*encoded)
             return VAQuery(db, "DELETE FROM auth_values WHERE token_hash=? AND name=?", @[session[0], @(name)]);
-        return VAQuery(db, "INSERT OR REPLACE INTO auth_values(token_hash,name,value) VALUES(?,?,?)",
+        return VAQuery(db, "INSERT INTO auth_values(token_hash,name,value) VALUES(?,?,?) "
+                           "ON CONFLICT(token_hash,name) DO UPDATE SET value=excluded.value,flash=0",
                        @[session[0], @(name), @(encoded)]);
     });
     if (result && issued) VASetCookie(issued);
@@ -94,7 +95,7 @@ uint64_t vx_ext_authFlash(const char *name, const char *encoded, uint64_t mode) 
     if (VAHasAuthorization() || (!*name && mode != 4) || strlen(name) > 128 ||
         strlen(encoded) > 4096 || mode < 1 || mode > 4) return 0;
     __block NSString *issued = nil;
-    id result = VATransaction(^id(sqlite3 *db) {
+    id result = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (!session.count) {
@@ -106,9 +107,10 @@ uint64_t vx_ext_authFlash(const char *name, const char *encoded, uint64_t mode) 
         if (mode == 3 || mode == 4) {
             if (!VAQuery(db, "UPDATE auth_values SET flash=1 WHERE token_hash=? AND flash>0 AND (? OR name=?)",
                          @[session[0], @(mode == 4), @(name)])) return nil;
-            return @(sqlite3_changes(db) > 0);
+            return @(db->changes > 0);
         }
-        return VAQuery(db, "INSERT OR REPLACE INTO auth_values(token_hash,name,value,flash) VALUES(?,?,?,?)",
+        return VAQuery(db, "INSERT INTO auth_values(token_hash,name,value,flash) VALUES(?,?,?,?) "
+                           "ON CONFLICT(token_hash,name) DO UPDATE SET value=excluded.value,flash=excluded.flash",
                        @[session[0], @(name), @(encoded), @(mode)]) ? @YES : nil;
     });
     if (issued && [result boolValue]) VASetCookie(issued);
@@ -116,7 +118,7 @@ uint64_t vx_ext_authFlash(const char *name, const char *encoded, uint64_t mode) 
 }
 
 const char *vx_ext_authPull(const char *name) {
-    NSString *encoded = VATransaction(^id(sqlite3 *db) {
+    NSString *encoded = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session.count) return nil;
         NSArray *row = VAQuery(db, "SELECT value FROM auth_values WHERE token_hash=? AND name=?",
@@ -127,4 +129,16 @@ const char *vx_ext_authPull(const char *name) {
         return row[0];
     });
     return VWText(encoded);
+}
+
+// An invitation must never target a number that could be assigned to a
+// future account. Require the inviting browser's active session and CSRF.
+uint64_t vx_ext_authCanInvite(const char *target, const char *csrf) {
+    NSNumber *exists = VATransaction(^id(VAStore *db) {
+        NSArray *session = VASession(db);
+        if (!VAVerified(session, csrf) || session[2] == NSNull.null) return @NO;
+        NSArray *account = VAQuery(db, "SELECT 1 FROM auth_users WHERE id=?", @[@(target)]);
+        return account ? @(account.count == 1) : nil;
+    });
+    return exists.boolValue;
 }

@@ -5,30 +5,32 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
 static int listener = -1;
-static unsigned port;
+static unsigned port, handler_timeout;
 static web_request current = {.fd = -1};
 
-static int64_t now_ms(void) {
+int64_t web_now_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-int64_t web_deadline(void) { return now_ms() + 5000; }
-bool web_before(int64_t deadline) { return now_ms() < deadline; }
+int64_t web_deadline(void) { return web_now_ms() + 5000; }
+bool web_before(int64_t deadline) { return web_now_ms() < deadline; }
 
 bool web_ready(int fd, short events, int64_t deadline) {
     struct pollfd p = {fd, events, 0};
     for (;;) {
-        int64_t remaining = deadline - now_ms();
+        int64_t remaining = deadline - web_now_ms();
         if (remaining <= 0) return false;
         int n = poll(&p, 1, (int)remaining);
         if (n < 0 && errno == EINTR) continue;
@@ -41,13 +43,22 @@ static _Noreturn void fatal(const char *operation) {
     exit(1);
 }
 
+// Supervised native mode owns one client per process. Let the supervisor
+// replace a blocked handler, even if it is stuck outside the Vela runtime.
+static void handler_timer(unsigned ms) {
+    if (!handler_timeout) return;
+    struct itimerval timer = {.it_value = {ms / 1000, (ms % 1000) * 1000}};
+    if (setitimer(ITIMER_REAL, &timer, NULL)) fatal("handler timer");
+}
+
 void vx_ext_startServer(const char *number) {
     if (listener == -1 && !strncmp(number, "fd:", 3)) {
-        listener = web_inherit(number + 3, &port);
+        listener = web_inherit(number + 3, &port, &handler_timeout);
         if (listener < 0) {
             fputs("Invalid inherited HTTP listener or supervisor channel\n", stderr);
             exit(1);
         }
+        if (handler_timeout && signal(SIGALRM, SIG_DFL) == SIG_ERR) fatal("SIGALRM");
         return;
     }
     if (listener != -1 || !*number || strlen(number) > 5 ||
@@ -107,7 +118,10 @@ uint64_t vx_ext_nextRequest(void) {
         }
         current.fd = fd;
         int status = web_read_request(&current, port);
-        if (!status) return 1;
+        if (!status) {
+            handler_timer(handler_timeout);
+            return 1;
+        }
         if (status > 0) web_error(&current, status);
         finish();
     }
@@ -127,6 +141,7 @@ const char *vx_ext_body(void) { return retain(current.body); }
 
 void vx_ext_reply(uint64_t status, const char *format, const char *allow, const char *body) {
     if (current.fd == -1) return;
+    handler_timer(0);
     web_response(&current, status, format, allow, body);
     finish();
 }

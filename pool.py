@@ -1,4 +1,5 @@
 """One loopback listener shared by a bounded set of native processes."""
+from bisect import insort
 from contextlib import contextmanager
 import selectors
 import socket
@@ -23,7 +24,8 @@ def stop(processes):
 
 
 class Pool:
-    def __init__(self, app, program, database, listener, selector):
+    def __init__(self, app, program, database, listener, selector, handler_timeout_ms):
+        self.handler_timeout_ms = handler_timeout_ms
         self.app, self.program, self.database = app, program, database
         self.listener, self.selector = listener, selector
         self.server_address = listener.getsockname()
@@ -41,6 +43,8 @@ class Pool:
             with child:
                 handles = (self.listener.fileno(), child.fileno())
                 descriptor = "fd:%d:%d" % handles
+                if self.handler_timeout_ms is not None:
+                    descriptor += f":{self.handler_timeout_ms}"
                 proc = subprocess.Popen([self.program, descriptor, self.database], cwd=self.app,
                                         pass_fds=handles, stdin=subprocess.DEVNULL,
                                         start_new_session=True)
@@ -51,6 +55,9 @@ class Pool:
             self.selector.register(parent, selectors.EVENT_READ)
         except BaseException:
             parent.close()
+            proc = self.children.pop(parent, None)
+            if proc:
+                stop([proc])
             raise
 
     def check(self):
@@ -61,33 +68,41 @@ class Pool:
     def supervise(self):
         """Development mode only. Tests and measurements fail on any exit."""
         print("Serving http://%s:%d/" % self.server_address, flush=True)
-        restarts = []
+        failures, replacements = [], []
         while True:
-            for key, _ in self.selector.select():
+            # Back off crash loops without sleeping on the control channels
+            # or tearing down healthy workers and their in-flight requests.
+            wait = max(0, replacements[0] - time.monotonic()) if replacements else None
+            for key, _ in self.selector.select(wait):
                 sock = key.fileobj
                 self.selector.unregister(sock)
                 sock.close()
-                proc = self.children[sock]
+                proc = self.children.pop(sock)
                 stop([proc])
-                del self.children[sock]
                 now = time.monotonic()
-                restarts = [t for t in restarts if now - t < 10]
-                if len(restarts) >= 3:
-                    raise ValueError("Native worker restart limit exceeded")
-                restarts.append(now)
+                failures = [t for t in failures[-6:] if now - t < 10]
+                delay = 0 if len(failures) < 3 else .125 * 2 ** (len(failures) - 3)
+                failures.append(now)
+                insort(replacements, now + delay)
                 print(f"Replacing native worker after exit {proc.returncode}", file=sys.stderr)
-                self.start()
+            while replacements and replacements[0] <= time.monotonic():
+                replacements.pop(0)
+                try:
+                    self.start()
+                except (ValueError, OSError) as exc:
+                    print(f"Native replacement failed, retrying in one second ({exc})", file=sys.stderr)
+                    insort(replacements, time.monotonic() + 1)
 
 
 @contextmanager
-def running(app, program, database, workers, port=0):
-    if not 2 <= workers <= MAX_WORKERS:
-        raise ValueError(f"Expected 2..{MAX_WORKERS} workers for a pool")
+def running(app, program, database, workers, port=0, handler_timeout_ms=None):
+    if not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"Expected 1..{MAX_WORKERS} workers for a pool")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, selectors.DefaultSelector() as selector:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         listener.listen(32)
-        pool = Pool(app, program, database, listener, selector)
+        pool = Pool(app, program, database, listener, selector, handler_timeout_ms)
         try:
             for _ in range(workers):
                 pool.start()

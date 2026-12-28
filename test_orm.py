@@ -18,6 +18,7 @@ from checks import request
 from transport import local_server
 from test_orm_schema import verify_tools
 from test_orm_relations import verify_relations
+from test_orm_graph import verify_graph
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -98,6 +99,30 @@ fn queries(db: string) -> Result {
 
 fn handle(req: web.Request) -> Result {
     db = req.database
+    if req.path == "/stats" { return orm.stats() }
+    if req.path == "/saturated" {
+        orm.schema(db, "CREATE TABLE IF NOT EXISTS lookups (id INTEGER PRIMARY KEY)")?
+        q = orm.where(orm.table(db, "lookups"), "id", "private-value")
+        for i in 1..66 { orm.all(orm.page(q, 1, i))? }
+        for i in 0..2 { orm.all(orm.page(q, 1, 1))? }
+        orm.schema(":memory:", "CREATE TABLE lookups (id INTEGER PRIMARY KEY)")?
+        orm.all(orm.page(orm.where(orm.table(":memory:", "lookups"), "id", "1"), 1, 1))?
+        return orm.stats()
+    }
+    if req.path == "/queries" {
+        orm.begin(db)?
+        orm.all(orm.table(db, "events"))?
+        for i in 0..4 {
+            orm.find(db, "events", text(i))?
+            if i == 1 && orm.nPlusOne()? != "[]" { return failure("Premature warning") }
+        }
+        orm.rollback(db)?
+        reject(orm.find(db, "missing", "private-value"))
+        reject(orm.all(orm.table(db, "bad table")))
+        if orm.queryCount() != 6 { return failure("Incorrect query count") }
+        if orm.nPlusOne()? == "[]" { return failure("Missing warning") }
+        return orm.stats()
+    }
     orm.schema(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY)")?
     if req.path == "/watch" {
         orm.observe(db, "events")?
@@ -149,6 +174,16 @@ fn main() {
     print(children)
     print(orm.belongsTo(db, "authors", "author_id", json.at(children, 0)?)?)
     articles = orm.table(db, "articles")
+    if arg(3) == "sqlite" {
+        // SQLite's legacy quoting can treat a typo as a constant on every row.
+        typo = orm.whereNotNull(articles, "titel")
+        reject(orm.update(typo, "{\"title\":\"Changed\"}"))
+        reject(orm.delete(typo))
+        reject(orm.select(articles, "id,titel"))
+        if orm.count(articles)? != "3" || orm.exists(orm.where(articles, "title", "Changed"))? != "false" {
+            fail("Misspelled column changed articles")
+        }
+    }
     print(orm.belongsTo(db, "authors", "author_id", orm.first(orm.whereNull(articles, "author_id"))?)?)
     print(orm.find(db, "articles", "999")?)
     print(orm.all(orm.page(orm.orderBy(articles, "id", true), 2, 1))?)
@@ -217,6 +252,7 @@ class Models(unittest.TestCase):
                                   one, [{"id": 1, "points": 1.5}], 1, 2])
 
         verify_relations(self, env)
+        verify_graph(self, env)
         verify_tools(self, database)
         if server:
             self.verify_notebook(database)
@@ -263,6 +299,35 @@ class Models(unittest.TestCase):
                 response, text = request(address, {}, "GET", path)
                 self.assertEqual(response.status, 200)
                 self.assertEqual(text, expected)
+
+    def test_request_query_stats(self):
+        env = dict(self.env, VELA_WORKERS="1")
+        with patch.dict(os.environ, env, clear=True), local_server(self.base, self.exe, self.base / "stats.db") as address:
+            def get(path):
+                reply, body = request(address, {}, "GET", path)
+                self.assertEqual(reply.status, 200, body)
+                self.assertNotIn("private-value", body)
+                self.assertNotIn("stats.db", body)
+                return json.loads(body)
+
+            empty = {"count": 0, "reads": 0, "writes": 0, "failed": 0, "elapsed_us": 0,
+                     "n_plus_one": 0, "warnings": [], "truncated": False}
+            self.assertEqual(get("/stats"), empty)
+            self.assertEqual(get("/abandon"), 1)
+            self.assertEqual(get("/stats"), empty)
+            stats = get("/queries")
+            self.assertEqual([stats[k] for k in ("count", "reads", "writes", "failed", "n_plus_one")],
+                             [6, 6, 0, 1, 1])
+            warning, = stats["warnings"]
+            self.assertEqual([warning[k] for k in ("driver", "table", "count")], ["sqlite", "events", 4])
+            self.assertIn('"id" = ?', warning["shape"])
+            self.assertGreaterEqual(stats["elapsed_us"], warning["elapsed_us"])
+            self.assertEqual(get("/stats"), empty)
+            stats = get("/saturated")
+            self.assertEqual((stats["reads"], stats["writes"], stats["count"]), (68, 2, 70))
+            self.assertTrue(stats["truncated"])
+            self.assertEqual(stats["warnings"][0]["count"], 3)
+            self.assertEqual(get("/stats"), empty)
 
     def test_sqlite(self):
         self.verify_database(self.base / "isolated.sqlite3")

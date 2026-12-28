@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import selectors
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -81,6 +82,37 @@ class Release(unittest.TestCase):
             self.assertEqual(reply.status, status, body[:180])
             return reply.headers, body
 
+    def test_select_and_restore(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        import switch
+
+        first = self.path
+        second = first.with_name("second.sock")
+        active = first.with_name("active.sock")
+        args = Namespace(origin="https://notes.test", active=active, target=first, command="deploy:switch")
+        args_cli = ["--active", active, "--origin", args.origin]
+        with self.serving():
+            self.cli("deploy:switch", *args_cli, "--target", first)
+            self.assertEqual(active.resolve(), first)
+            self.cli("deploy:switch", *args_cli, "--target", second, ok=False)
+            self.assertEqual(active.resolve(), first)
+            self.start[self.start.index(first)] = second
+            with self.serving():
+                self.cli("deploy:switch", *args_cli, "--target", second)
+                self.assertEqual(active.resolve(), second)
+                self.cli("deploy:rollback", *args_cli)
+                self.assertEqual(active.resolve(), first)
+                args.target = second
+                with patch("switch.probe", side_effect=[None, ValueError("unhealthy")]):
+                    with self.assertRaisesRegex(ValueError, "unhealthy"):
+                        switch.run(args)
+                self.assertEqual(active.resolve(), first)
+                self.assertEqual(active.with_name("active.sock.previous").resolve(), second)
+                self.path = active
+                self.get("/ready", 200)
+                self.path = first
+
     def test_release_secrets_manifest_and_permissions(self):
         self.assertFalse((self.release / "storage").exists())
         self.assertFalse(list(self.release.glob("*.vel")))
@@ -108,6 +140,11 @@ class Release(unittest.TestCase):
             self.get("/ready", 200)
             self.get("/auth/register", 403, method="POST")
             self.get("/api/notes", 401, method="POST")
+            with closing(sqlite3.connect(self.storage / "app.sqlite3")) as db, db:
+                self.assertEqual(db.execute("UPDATE _vx_limits SET hits=60 WHERE hits=2").rowcount, 1)
+            for verb in ("PUT", "PATCH", "DELETE", "POST"):
+                limited, _ = self.get("/api/notes", 429, method=verb)
+                self.assertIn("Retry-After", limited)
             headers, body = self.get("/?private=confidential", 200, **{"X-Request-ID": "confidential"})
             self.assertIn("Sign in", body)
             self.assertRegex(headers["Set-Cookie"], r"^__Host-.*; Secure$")
@@ -145,13 +182,16 @@ class Release(unittest.TestCase):
                         "-nodes", "-x509", "-days", "1", "-keyout", key, "-out", cert],
                        check=True, capture_output=True)
         proxyfile = self.base / "Caddyfile"
-        site = caddy_proxy(origin, self.path)
+        active = self.path.with_name("active.sock")
+        route = ["--active", active, "--origin", origin]
+        site = caddy_proxy(origin, active)
         site = site.replace("    reverse_proxy", f"    bind 127.0.0.1\n    tls {cert} {key}\n    reverse_proxy")
         proxyfile.write_text("{\n admin off\n auto_https off\n skip_install_trust\n}\n" + site)
         env = dict(self.env, HOME=str(self.base), XDG_DATA_HOME=str(self.base), XDG_CONFIG_HOME=str(self.base))
         with self.serving(origin), subprocess.Popen([CADDY, "run", "--config", proxyfile], cwd=self.base,
                                                    env=env, stderr=subprocess.PIPE, text=True) as proxy:
             try:
+                self.cli("deploy:switch", *route, "--target", self.path)
                 ctx = ssl.create_default_context(cafile=str(cert))
                 for _ in range(100):
                     if proxy.poll() is not None:
@@ -162,10 +202,34 @@ class Release(unittest.TestCase):
                             reply = client.getresponse()
                             self.assertEqual(reply.status, 200, reply.read()[:100])
                             self.assertIn("Secure", reply.headers["Set-Cookie"])
-                        return
+                        break
                     except ConnectionRefusedError:
                         time.sleep(0.05)
-                self.fail("TLS proxy did not start")
+                else:
+                    self.fail("TLS proxy did not start")
+
+                # Distinct synthetic rows make it possible to tell which listener
+                # Caddy connected to without relying on process logs or timing.
+                other, state = self.path.with_name("next.sock"), self.base / "other"
+                self.cli("migrate", self.release, "--storage", state)
+                with closing(sqlite3.connect(state / "app.sqlite3")) as db, db:
+                    db.execute("INSERT INTO notes(title) VALUES('From second listener')")
+                self.start[self.start.index(self.path)] = other
+                self.start[self.start.index(self.storage)] = state
+
+                def newest():
+                    with closing(HTTPSConnection("localhost", port, context=ctx, timeout=5)) as client:
+                        client.request("GET", "/api/notes")
+                        reply = client.getresponse()
+                        self.assertEqual(reply.status, 200)
+                        return json.loads(reply.read())[0]["title"]
+
+                first = newest()
+                with self.serving(origin):
+                    self.cli("deploy:switch", *route, "--target", other)
+                    self.assertEqual(newest(), "From second listener")
+                    self.cli("deploy:rollback", *route)
+                    self.assertEqual(newest(), first)
             finally:
                 proxy.terminate()
                 proxy.wait(timeout=15)
@@ -203,10 +267,21 @@ class Release(unittest.TestCase):
         self.assertIn("GET\t/ready", run("routes"))
         self.assertIn("pending", run("db:status", "--storage", self.storage))
         self.assertIn("No pending", run("migrate", "--storage", self.storage))
+        backup = self.storage / "backup.sqlite3"
+        restored = self.storage / "restored.sqlite3"
+        run("db:snapshot", self.storage / "app.sqlite3", "-o", backup)
+        run("db:restore", backup, "-o", restored)
+        self.assertIn("OK", run("db:verify", restored))
         self.assertEqual(len(json.loads(run("call", "notes:list", "--storage", self.storage))), 2)
         run("service:plan", "--origin", "https://notes.test", "--socket", self.path, "--key-file", self.key,
             "--storage", self.storage, "--output", plan)
         self.assertIn(str(self.path), (plan / "Caddyfile").read_text())
+        active = self.path.with_name("active.sock")
+        alternate = self.base / "alternate"
+        run("service:plan", "--origin", "https://notes.test", "--socket", self.path, "--active", active,
+            "--key-file", self.key, "--storage", self.storage, "--output", alternate)
+        self.assertIn(str(active), (alternate / "Caddyfile").read_text())
+        self.assertIn(str(self.path), next(alternate.glob("*.web.plist")).read_text())
         self.assertEqual(len(list(plan.glob("*.plist"))), 3)
         for file in plan.glob("*.plist"):
             self.assertNotIn(self.key.read_text().strip(), file.read_text())

@@ -225,7 +225,13 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
         [sql appendFormat:@" LIMIT %llu OFFSET %llu", first ? 1ULL : size, (page-1)*size];
         if (lock && (postgres || mysql)) [sql appendString:@" FOR UPDATE"];
     }
-    id result = [connection query:sql values:values read:read error:error];
+    // Per-row lookups have a bound filter. A bulk IN or a paginated scan
+    // already retrieves a set, and should not produce a lazy-load warning.
+    BOOL lookup = read && !lock && values.count && page <= 1;
+    for (NSArray *pair in pairs) {
+        if ([pair[1] isEqual:@"IN"]) lookup = NO;
+    }
+    id result = [connection query:sql values:values read:read lookup:lookup ? model : nil error:error];
     if (!result) return nil;
     if (first) return [result firstObject] ?: NSNull.null;
     if (exists) return [result count] ? @YES : @NO;

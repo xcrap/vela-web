@@ -1,0 +1,56 @@
+<small><a href="/teams">Teams</a> / #{{data.team.id}} · {{data.team.role}}</small>
+<h1>{{data.team.name}}</h1>
+<h2>Invoices</h2>
+<p>Open <b>{{open}}</b> · Paid <b>{{paid}}</b></p>
+<p>Local EUR ledger. Marking an invoice paid records a payment without moving money.</p>
+<form class="files" method="post" action="/api/teams/{{data.team.id}}/invoices">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  {{#data.invoices}}
+  <div class="row" style="flex-wrap:wrap">
+    <span><small>#{{id}} · {{status}}</small><br>{{label}}</span>
+    <b>€{{amount}}</b>
+    {{?editable}}
+    <button class="link" name="status" value="paid" formaction="/api/teams/{{team_id}}/invoices/{{id}}">Mark paid</button>
+    <button class="link" name="status" value="void" formaction="/api/teams/{{team_id}}/invoices/{{id}}">Void</button>
+    {{/editable}}
+  </div>
+  {{/data.invoices}}
+  {{^data.invoices}}<p>No invoices issued yet.</p>{{/data.invoices}}
+</form>
+{{^data.team.role=member}}
+<h2>Issue an invoice</h2>
+<form class="login" method="post" action="/api/teams/{{data.team.id}}/invoices">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="label">Description</label><input id="label" name="label" maxlength="120" required>
+  <label for="cents">Amount in euro cents</label>
+  <input id="cents" name="cents" type="number" min="1" max="100000000" step="1" required>
+  <p>Enter 1250 for €12.50.</p>
+  <button>Issue invoice</button>
+</form>
+{{/data.team.role}}
+{{?data.team.role=owner}}
+<h2>Team access</h2>
+<p>Invite an account as a member. Only admins and the owner can manage invoices.</p>
+<label for="user_id">Account number</label>
+<form method="post" action="/api/teams/{{data.team.id}}/invitations">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <input id="user_id" name="user_id" inputmode="numeric" pattern="[1-9][0-9]*" required>
+  <button>Invite for 24 hours</button>
+</form>
+<form class="files" method="post" action="/api/teams/{{data.team.id}}/invitations">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  {{#data.invites}}
+  <div class="row"><span>Account #{{user_id}} · Invited</span>
+    <button class="link" formaction="/api/teams/{{team_id}}/invitations/{{id}}/cancel">Cancel</button>
+  </div>
+  {{/data.invites}}
+  {{#data.members}}
+  <div class="row" style="flex-wrap:wrap"><span>Account #{{user_id}} · {{role}}</span>
+    {{?role=member}}<button class="link" name="role" value="admin" formaction="/api/teams/{{team_id}}/members/{{user_id}}">Make admin</button>{{/role}}
+    {{?role=admin}}<button class="link" name="role" value="member" formaction="/api/teams/{{team_id}}/members/{{user_id}}">Make member</button>{{/role}}
+    <button class="link" name="role" value="remove" formaction="/api/teams/{{team_id}}/members/{{user_id}}">Remove</button>
+  </div>
+  {{/data.members}}
+</form>
+{{/data.team.role}}
+<footer><a href="/teams">All teams</a><a href="/account">My private files</a></footer>

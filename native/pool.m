@@ -1,4 +1,5 @@
 #import "broker.h"
+#import "inspect.h"
 #include <arpa/inet.h>
 #include <crt_externs.h>
 #include <fcntl.h>
@@ -106,6 +107,7 @@ int VWWorkerMain(void) {
             NSMutableDictionary *reply = [@{@"status":@(r.status), @"format":r.format,
                 @"body":r.payload, @"headers":r.outgoing} mutableCopy];
             if (r.state[@"events"]) reply[@"events"] = r.state[@"events"];
+            if (r.state[@"sql"]) reply[@"sql"] = r.state[@"sql"];
             if (r.binary) reply[@"binary"] = r.binary;
             if (!put(control, reply, 0)) return 1;
         } @catch (NSException *exception) {
@@ -202,12 +204,23 @@ static int exchange(Worker *w, VWRequest *r, uint64_t deadline) {
     for (;;) @autoreleasepool {
         NSDictionary *reply = get(w->fd, deadline);
         if (!reply) return 500;
+        if (reply[@"history"] || reply[@"route"]) {
+            if (!VWInspect()) return 500;
+            if (reply[@"route"]) r.state[@"route"] = reply[@"route"];
+            NSDictionary *snapshot = reply[@"history"] ? @{@"items":VWRecentRequests()} : @{};
+            if (!put(w->fd, snapshot, deadline)) return 500;
+            continue;
+        }
         if (reply[@"log"]) {
             NSString *line = reply[@"log"];
             BOOL valid = [line isKindOfClass:NSString.class] && VWUTF8(line).length <= 4096 &&
                 [line rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound &&
                 [[NSJSONSerialization JSONObjectWithData:VWUTF8(line) options:0 error:NULL]
                     isKindOfClass:NSDictionary.class];
+            if (valid && VWInspect()) {
+                NSDictionary *log = [NSJSONSerialization JSONObjectWithData:VWUTF8(line) options:0 error:NULL];
+                r.state[@"lastLog"] = [NSString stringWithFormat:@"%@ · %@", log[@"level"], log[@"event"]];
+            }
             BOOL sent = valid && fprintf(stderr, "%s\n", line.UTF8String) >= 0;
             if (!put(w->fd, @{@"ok":@(sent)}, deadline)) return 500;
             continue;
@@ -227,6 +240,7 @@ static int exchange(Worker *w, VWRequest *r, uint64_t deadline) {
             if (!put(w->fd, @{@"count":@(count)}, deadline)) return 500;
             continue;
         }
+        if (reply[@"sql"]) r.state[@"sql"] = reply[@"sql"];
         if (r.state[@"committed"]) {
             if (![reply[@"format"] isEqual:@"stream"] || !VWStreamFinish(r, deadline)) return 500;
             if (reply[@"events"]) r.state[@"events"] = reply[@"events"];
@@ -254,13 +268,22 @@ int VWDispatch(VWRequest *request) {
     @try {
         error = exchange(w, request, deadline);
         if (error && now() >= deadline) error = 504;
-        return error;
+        if (error && VWInspect()) {
+            request.state[@"outcome"] = error == 504 ? @"Timed out" :
+                error == 503 ? @"Unavailable" : @"Worker failure";
+        }
     } @finally {
         // Never replay a failed request. A write might already have committed.
         if (error || ++w->served >= lifetime) retire(w);
         @synchronized (lock) { w->busy = NO; }
         dispatch_semaphore_signal(available);
     }
+    if (!error && [request.format isEqual:@"defer"]) {
+        error = VWDeferred(request, deadline);
+        if (error && VWInspect()) request.state[@"outcome"] = error == 504 ? @"Job timed out" :
+            error == 503 ? @"Job slots full" : @"Job failed";
+    }
+    return error;
 }
 
 vx_result vx_ext_taskBatch(const char *text, uint64_t ms) {

@@ -60,6 +60,18 @@ class Generators(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout)
         return result.stdout if ok else result.stderr
 
+    def test_existing_schema_names_are_reserved(self):
+        self.app = self.base / "Teams"
+        self.cli("new", "--teams")
+        script = self.app / "migrations/008_custom.sql"
+        script.write_text('CREATE VIEW IF NOT EXISTS main."Summaries" AS SELECT id FROM notes;')
+        before = {p: p.read_bytes() for p in self.app.rglob("*") if p.is_file()}
+        for name in ("auth_users", "team_invoices", "summaries"):
+            for command in ("make:resource", "make:migration"):
+                self.assertIn("already exists", self.cli(command, name, ok=False))
+        self.assertEqual(before, {p: p.read_bytes() for p in self.app.rglob("*") if p.is_file()})
+        self.assertFalse((self.app / "storage").exists())
+
     def test_scaffold_extensions(self):
         original = {p: p.read_bytes() for p in self.app.rglob("*") if p.is_file()}
         self.cli("migrate")

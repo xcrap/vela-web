@@ -1,0 +1,58 @@
+import auth
+import json
+import orm
+import routes
+import validate
+import web
+
+// The scaffold uses one table per resource. Always supply a trusted table name.
+fn handle(action: routes.Action, table: string) -> web.Response {
+    request = web.Request(action.method, action.path, action.body, action.database)
+    user = auth.user()
+    if !user.ok { return web.error(401, "Sign in required") }
+    if request.method != "GET" && !auth.authenticated(request) { return web.error(403, "Invalid CSRF token") }
+    if !auth.allows(table + ".manage") { return web.error(403, "Permission required") }
+    query = orm.table(action.database, table)
+    if request.method == "GET" && action.params == "{}" {
+        rows = orm.select(orm.page(orm.orderBy(query, "id", true), 1, 50), "id,title")
+        if !rows.ok { return web.error(503, "Read failed") }
+        return web.data(200, rows.value)
+    }
+    values = ""
+    if request.method != "GET" && request.method != "DELETE" {
+        field = web.required(request.body, "title", 120)
+        if !field.ok { return web.error(422, field.error) }
+        values = "{\"title\":" + json.quote(field.value) + "}"
+    }
+    if request.method == "POST" {
+        saved = orm.insert(action.database, table, values)
+        if !saved.ok { return web.error(503, "Create failed") }
+        return web.data(201, values)
+    }
+    id = routes.param(action, "id")
+    if !validate.number(id, 1, 9223372036854775807) { return web.error(404, "Record not found") }
+    if request.method == "GET" {
+        row = orm.select(orm.where(query, "id", id), "id,title")
+        if !row.ok { return web.error(503, "Read failed") }
+        first = json.at(row.value, 0)
+        if !first.ok { return web.error(404, "Record not found") }
+        return web.data(200, first.value)
+    }
+    target = orm.where(query, "id", id)
+    changed = failure("invalid operation")
+    if request.method == "DELETE" { changed = orm.delete(target) }
+    else { changed = orm.update(target, values) }
+    if !changed.ok { return web.error(503, "Write failed") }
+    if changed.value == "0" { return web.error(404, "Record not found") }
+    return web.noContent()
+}
+
+fn resource(group: routes.Group, path: string, handler: fn(routes.Action) -> web.Response) -> routes.Group {
+    next = routes.get(group, path, handler)
+    next = routes.post(next, path, handler)
+    item = path + "/{id}"
+    next = routes.get(next, item, handler)
+    next = routes.patch(next, item, handler)
+    next = routes.put(next, item, handler)
+    return routes.delete(next, item, handler)
+}

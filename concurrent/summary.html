@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="{{locale}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · Vela</title>
+  <style>
+    body { max-width: 720px; margin: auto; padding: 2rem 1.5rem; background: #faf9f3; color: #193e3c; font: 17px/1.5 system-ui, sans-serif }
+    nav, .count, small { font: 600 13px ui-monospace, monospace; text-transform: uppercase; letter-spacing: .07em }
+    nav, li a { display: flex; align-items: baseline; gap: 1.2rem }
+    nav { padding-bottom: 1.6rem; border-bottom: 2px solid }
+    nav a:first-child, span { margin-right: auto }
+    a { color: inherit; text-decoration: none }
+    a:hover, [aria-current] { text-decoration: underline; text-underline-offset: .3em }
+    [aria-current] { color: #a63e17 }
+    h1 { font: normal clamp(2.5rem, 8vw, 4.5rem)/1.07 Georgia, serif; margin: 3rem 0 1rem }
+    .count { margin-top: 3rem }
+    ul { list-style: none; padding: 0; border-bottom: 2px solid }
+    li a { padding: 1rem 0; border-top: 1px solid #c5d0ca; overflow-wrap: anywhere }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">Vela</a>
+    <a href="/summary/en" lang="en"{{?locale=en}} aria-current="page"{{/locale}}>English</a>
+    <a href="/summary/pt" lang="pt"{{?locale=pt}} aria-current="page"{{/locale}}>Português</a>
+  </nav>
+  <main>
+    <h1>{{title}}</h1>
+    <p>{{intro}}</p>
+    <p class="count">{{count}}</p>
+    <ul>
+      {{#rows}}<li><a href="/notes/{{id}}"><small>#{{id}}</small><span>{{title}}</span><b aria-hidden="true">↗</b></a></li>{{/rows}}
+    </ul>
+  </main>
+</body>
+</html>

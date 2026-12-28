@@ -177,7 +177,7 @@ fn main() {
     def test_templates_and_validation(self):
         app = self.work / "views-test"
         app.mkdir()
-        for name in ("template.vel", "validate.vel"):
+        for name in ("template.vel", "fields.vel", "validate.vel"):
             shutil.copyfile(self.app / name, app / name)
         (app / "main.vel").write_text(r'''import template
 import validate

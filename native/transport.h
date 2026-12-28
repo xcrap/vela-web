@@ -26,6 +26,7 @@ BOOL VWStartPool(void);
 void VWStopPool(void);
 int VWWorkerMain(void);
 int VWDispatch(VWRequest *request);
+int VWDeferred(VWRequest *request, uint64_t deadline);
 int VWCallHandler(VWRequest *request);
 uint64_t VWPublish(NSString *channel, NSString *message);
 uint64_t VWBroadcast(NSString *channel, NSString *message);

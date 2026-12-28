@@ -18,6 +18,8 @@ extern fn authSendCode(email: string, csrf: string, reset: u64) -> u64
 extern fn authConfirmCode(code: string, password: string, csrf: string, reset: u64) -> u64
 extern fn authFlash(key: string, encoded: string, mode: u64) -> u64
 extern fn authPull(key: string) -> string
+extern fn authUnavailable() -> u64
+extern fn authCanInvite(account: string, csrf: string) -> u64
 extern fn authGet(key: string) -> string
 extern fn authSet(key: string, encoded: string) -> u64
 
@@ -202,6 +204,12 @@ fn challenge(request: web.Request) -> web.Response {
 }
 
 fn dispatch(request: web.Request) -> web.Response {
+    response = handleAuth(request)
+    if authUnavailable() == 1 { return web.error(503, "Account service unavailable") }
+    return response
+}
+
+fn handleAuth(request: web.Request) -> web.Response {
     if request.method == "--routes" {
         authFactors.dispatch(request)
         authProviders.dispatch(request)

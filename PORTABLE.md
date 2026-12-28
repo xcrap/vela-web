@@ -35,6 +35,7 @@ curl http://127.0.0.1:8000/api/notes
 | `GET /notes/{id}` | Render one note or return 404 for an unknown ID |
 | `GET /api/notes` | Return the 20 most recent notes as a JSON array |
 | `POST /api/notes` | Save a title and return it as JSON with 201 |
+| `GET /summary/{locale}` | In a new scaffold, show the recent notes in English or Portuguese |
 
 [main.vel](example/main.vel) declares routes in order. The first matching method and path wins. The same declarations power `web routes`. [router.vel](example/router.vel) captures one nonempty path segment per named parameter. Use distinct names inside braces. Paths are case sensitive and trailing slashes matter. The adapter decodes percent escapes once and ignores the query string. HEAD uses GET without sending the body. A method mismatch on a known path returns 405 with an Allow header.
 
@@ -50,7 +51,19 @@ if r.matched {
 
 [controller.vel](example/controller.vel) checks the ID and uses [web.required](example/web.vel) to validate a single-line title of up to 120 UTF-8 bytes. Missing, blank or invalid values return 422. [model.vel](example/model.vel) binds values to SQL placeholders. [view.vel](example/view.vel) escapes text with `escapeHtml`. Only pass trusted markup to `web.html`. Use `json.quote` for strings in JSON responses. Check the `.ok` field of a `Result` before using its value, or propagate errors with `?` from a function returning `Result`.
 
+## Templates and languages
+
+New portable projects include a [summary controller](concurrent/summary.vel), [template](concurrent/summary.html) and language catalogs. Try `/summary/en` and `/summary/pt`. The minimal [example](example/) keeps the original notebook routes for matched comparisons.
+
+- Use [validate](starter/validate.vel) to collect field errors. The summary checks the locale against allowed choices before selecting a catalog.
+- [i18n](starter/i18n.vel) reads `lang/LOCALE.json`, falls back to English and supports exact counts and plural forms. The count on this screen covers the displayed notes.
+- [template](starter/template.vel) reads `views/NAME.html`. Use `{{title}}` for an escaped field, `{{#rows}}…{{/rows}}` for a list and `{{>partial}}` for an include. Dotted names use [fields](starter/fields.vel). Templates are trusted markup. Keep user text in ordinary HTML text or quoted attributes, and validate URLs separately.
+
+Run a standalone binary from the project directory so its views and catalogs resolve. The CLI and deployment starter set this directory automatically.
+
 ## Migrations and tests
+
+Use [SQLite snapshots and recovery](docs/snapshots.md) to back up, verify and restore the local database. The portable CLI accepts `db:snapshot`, `db:verify` and `db:restore` with the same file arguments as the full framework.
 
 Add numbered UTF-8 SQL files under [migrations/](example/migrations/). The migration command applies pending files in filename order, in one transaction, and records their names and checksums in `_migrations`. Leave transaction control to the runner. Append new files when changing the schema. Editing, removing or reordering applied files stops migration. The local database lives in `storage/app.sqlite3`. Serving requires an up-to-date database.
 
@@ -77,11 +90,67 @@ Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [
 ./vela web serve .build/parallel-notes --workers 4 --port 0
 ```
 
-The scaffold keeps `.vela-portable` and `.vela-concurrent` markers. An existing portable app can opt in for a single command with `--concurrent` on `test`, `serve` or `build`. Use `--native` on `serve` or `test` for the process pool. A compiled concurrent server accepts the port, the migrated database path and an optional worker count. For example, run `.build/parallel-server 0 "$PWD/.build/parallel-notes/storage/app.sqlite3" 4`. Migration SQL and the database remain separate files.
+The scaffold keeps `.vela-portable` and `.vela-concurrent` markers. An existing portable app can opt in for a single command with `--concurrent` on `test`, `serve` or `build`. Use `--native` on `serve` or `test` for the HTTP/1 process pool. A compiled concurrent server accepts `PORT DATABASE [WORKERS [HANDLER_TIMEOUT_MS]]`. For example, run this from the repository root after the build above.
 
-The [Vela handler](concurrent/server.vel) passes validated requests directly to `main.dispatch`. One process runs up to 32 simultaneous handlers, four by default. This is a loopback development listener with plain HTTP/1 and HTTP/2 prior knowledge. The HTTP transport buffers bodies before Web applies its 16 KiB application limit. The [validation bridge](concurrent/bridge.c) reuses the native Host, Origin, method, content, form and JSON checks. An uncaught trap or `fail()` stops the entire process. Return a checked error for recoverable failures. The macOS account and deployment adapters remain separate.
+```sh
+(cd .build/parallel-notes && ../parallel-server 0 "$PWD/storage/app.sqlite3" 4 5000)
+```
 
-Run `python3 packages/vela-web/concurrent/test_cli.py` for scaffold, build, isolation, parallel request and validation checks.
+The HTTP process owns the listener, all connections and asynchronous HTTP/1 and HTTP/2 transport. The [Vela wrapper](concurrent/server.vel) validates requests and sends each to one of 1–32 reusable application processes, four by default. Each calls `main.dispatch` once. The [supervisor](concurrent/handlers.c) uses private, length-bounded channels. Request bodies are limited to 16 KiB, with a 64 KiB transport buffering ceiling. The [bridge](concurrent/bridge.c) applies the native Host, Origin, method, content, form and JSON checks. Responses are buffered up to 16 MiB.
+
+| Event | Result |
+| --- | --- |
+| Handler calls `fail()`, traps or exits during dispatch | Generic 500 for that request |
+| Handler exceeds its deadline | Process terminated and a 504 returned |
+| Replacement unavailable | 503 for that request |
+| SIGINT or SIGTERM to the HTTP process | Stop admitting requests and drain active requests |
+| Abrupt HTTP process loss | A separate control pipe causes application processes to exit |
+
+Use `serve --handler-timeout-ms 8000` to change the deadline from the 5000 ms default, within 1–300000 ms. It starts at the application call and covers channel I/O and any necessary replacement. Network reads, admission and response writes have separate [transport limits](../vela-http/CONCURRENT.md#limits-and-shutdown). One failed worker is discarded. Its next request starts a replacement. Other workers and other HTTP/2 streams continue. The supervisor never replays requests. A write may have committed before a crash, timeout or disconnect. Use application-level idempotency before retrying.
+
+HTTP sessions, pending transfers and direct listeners are released at the end of each invocation. A process can retain other native state. Process separation protects against application exits and traps. It provides no sandbox against malicious code and cannot recover a fatal error in the HTTP process itself. Use trusted applications, protect diagnostic logs and keep the listener on loopback.
+
+### Concurrent upstream calls
+
+Concurrent scaffolds include [parallel.vel](concurrent/parallel.vel). Import `parallel` and `http`. Supply trusted provider addresses with explicit timeouts shorter than your handler deadline. Both HTTP transfers are submitted before waiting. A wait advances both transfers, and failed setup cancels any outstanding request. Inspect each HTTP status separately from transport errors.
+
+```vela
+a = http.request("GET", firstURL)
+b = http.request("GET", secondURL)
+a.options = http.options(500, 2000, 0, 0, 0)
+b.options = a.options
+pair = parallel.fetch(a, b)
+if !pair.ok { return web.error(502, "Provider unavailable") }
+left = http.response(pair.first)
+right = http.response(pair.second)
+if left.status != 200 || right.status != 200 { return web.error(502, "Provider rejected request") }
+return web.html(200, escapeHtml(left.body) + escapeHtml(right.body))
+```
+
+Each call occupies a worker until it returns. Use the async HTTP client inside these handlers. The fork-based [reactor job pool](../../docs/jobs.md) requires a single-threaded parent and is unsuitable for a process with a supervisor watcher thread.
+
+### GNU/Linux ARM64 deployment plan
+
+Generate a directory for review. On Apple Silicon supply the [ARM64 sysroot and Rust target](../../docs/linux.md). On a native GNU/Linux ARM64 host omit `--sysroot`.
+
+```sh
+./vela web deploy:plan .build/parallel-notes -o .build/notes-linux \
+  --sysroot /path/to/arm64-sysroot --workers 4 --port 8000 --handler-timeout-ms 5000
+```
+
+The destination must be new. This command builds the isolated server and writes `plan.json`, regular project files from `migrations/*.sql`, `views/*.html` and `lang/*.json`, migration tools, checksums, a systemd unit, a Dockerfile and a target-specific runbook. Local app storage and environment files stay outside the bundle. Review the copied files, including SQL seed data. No service is installed, started or published by generation.
+
+The target runs as an unprivileged user on a fixed port in 1024–65535 and keeps SQLite outside the bundle. Startup automatically applies pending migrations. Back up existing state before upgrading. The [generated runbook](concurrent/linux/README.md) explains the loopback and proxy constraints. A local proxy must share the network namespace. A published bridge port cannot reach this loopback listener. Public Host and Origin values are rejected.
+
+### Verification
+
+```sh
+python3 packages/vela-web/concurrent/test_cli.py
+python3 packages/vela-web/concurrent/test_isolation.py
+python3 packages/vela-web/concurrent/test_plan.py
+```
+
+The isolation suite exercises crashes after committed writes, deadlines, large replies, upstream overlap, session cleanup and shutdown. Its HTTP/2 check sends requests on two streams of one TCP socket, verifies the failure on one stream and only then lets the other complete. The deployment test cross-builds on Apple Silicon when `VELA_LINUX_SYSROOT` points to the GNU ARM64 sysroot. On native GNU/Linux ARM64 it builds directly.
 
 ## Native process pool
 
@@ -96,4 +165,4 @@ With llhttp installed, run these from the repository root.
 ./vela web serve .build/notes --native --port 0 --workers 4
 ```
 
-Native mode serves one request at a time by default. Pass `--workers 2` through `--workers 16` to `serve` or `test` for concurrent handling on one loopback address. Each worker has independent memory and shares the SQLite database. The development supervisor replaces failed workers up to three times in ten seconds. Tests fail on any worker exit. See [limits and shutdown](native/README.md) and [matched comparison](bench/README.md).
+Native mode serves one request at a time by default. Pass `--workers 2` through `--workers 16` to `serve` or `test` for concurrent handling on one loopback address. Each worker has independent memory and shares the SQLite database. The development supervisor replaces failed workers even at a count of one. Repeated failures trigger a bounded delay. A crashed or timed-out native handler drops its connection. Configure the five-second default with `serve --native --handler-timeout-ms 5000`. Tests fail on any native worker exit. See [limits and shutdown](native/README.md) and [matched comparison](bench/README.md).

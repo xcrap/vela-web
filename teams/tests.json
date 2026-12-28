@@ -1,0 +1,18 @@
+[
+  {"method":"GET","path":"/api/teams","status":401},
+  {"method":"POST","path":"/auth/register","status":201,"csrf":true,
+    "body":{"email":"owner@example.test","password":"one synthetic team account"}},
+  {"method":"POST","path":"/api/teams","status":403,"body":{"name":"Mapping"}},
+  {"method":"POST","path":"/api/teams","status":201,"csrf":true,
+    "body":{"name":"Mapping <east>"},"save":{"team":"id"}},
+  {"method":"GET","path":"/teams/{{team}}","status":200,"contains":"Mapping &lt;east&gt;"},
+  {"method":"POST","path":"/api/teams/{{team}}/invoices","status":422,"csrf":true,
+    "body":{"label":"Survey","cents":12.5}},
+  {"method":"POST","path":"/api/teams/{{team}}/invoices","status":201,"csrf":true,
+    "body":{"label":"Survey","cents":1250},"save":{"invoice":"id"}},
+  {"method":"POST","path":"/api/teams/{{team}}/invoices/{{invoice}}","status":200,"csrf":true,
+    "body":{"status":"paid"}},
+  {"method":"GET","path":"/api/teams/{{team}}","status":200,
+    "jsonPath":{"team.paid_cents":1250,"team.open_cents":0,"team.role":"owner"}},
+  {"method":"POST","path":"/auth/logout","status":200,"csrf":true}
+]

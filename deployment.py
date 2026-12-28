@@ -11,6 +11,7 @@ def add_commands(commands):
     service.add_argument("app", type=Path, nargs="?", default=Path.cwd())
     service.add_argument("--socket", type=Path, required=True)
     service.add_argument("--origin", required=True)
+    service.add_argument("--active", type=Path, help="stable private socket link used by the proxy during cutovers")
     service.add_argument("--storage", type=Path, required=True)
     service.add_argument("--key-file", type=Path, required=True)
     service.add_argument("--previous-key-file", type=Path, action="append", default=[])
@@ -40,6 +41,12 @@ def plan(args, app):
     if args.output.exists() or args.output.is_symlink():
         raise ValueError(f"Destination already exists: {args.output}")
     socket, key, storage = args.socket.absolute(), args.key_file.absolute(), args.storage.absolute()
+    caddy = proxy(args.origin, socket)
+    if args.active:
+        active = args.active.absolute()
+        if active == socket or active.with_name(active.name + ".previous") == socket:
+            raise ValueError("Choose distinct paths for the listener and proxy link")
+        caddy = proxy(args.origin, active)
     services = {
         "web": ["start", "--origin", args.origin, "--socket", str(socket), "--key-file", str(key)],
         "queue": ["queue:work", "--watch"],
@@ -50,7 +57,7 @@ def plan(args, app):
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         stage = Path(tmp) / "plan"
         stage.mkdir(mode=0o700)
-        (stage / "Caddyfile").write_text(proxy(args.origin, socket))
+        (stage / "Caddyfile").write_text(caddy)
         for name, command in services.items():
             label = args.label + "." + name
             config = {

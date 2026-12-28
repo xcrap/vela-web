@@ -12,7 +12,8 @@ typedef struct {
     bool head;
 } web_request;
 
-int web_inherit(const char *spec, unsigned *port);
+bool web_watch_supervisor(int control);
+int web_inherit(const char *spec, unsigned *port, unsigned *timeout_ms);
 int web_parse_headers(web_request *request, const char *data, size_t size, unsigned port,
                       size_t *length, bool *form);
 bool web_valid_response(uint64_t status, const char *format, const char *allow, const char *body);
@@ -23,6 +24,7 @@ bool web_valid_json(const char *text, bool object);
 void web_error(web_request *request, int status);
 void web_response(web_request *request, uint64_t status, const char *format,
                   const char *allow, const char *body);
+int64_t web_now_ms(void);
 int64_t web_deadline(void);
 bool web_before(int64_t deadline);
 bool web_ready(int fd, short events, int64_t deadline);

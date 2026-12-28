@@ -1,21 +1,21 @@
 #import "auth_store.h"
 
-NSNumber *VAFinishLogin(sqlite3 *db, NSNumber *uid, NSString *issued) {
+NSNumber *VAFinishLogin(VAStore *db, NSNumber *uid, NSString *issued) {
     NSArray *factor = VAQuery(db, "SELECT 1 FROM auth_factors WHERE user_id=?", @[uid]);
     if (!factor || !VAReplace(db, issued, factor.count ? nil : uid, VARandomToken())) return nil;
     if (!factor.count) return @200;
-    if (!VAQuery(db, "DELETE FROM auth_challenges WHERE expires<=?", @[@(time(NULL))])) return nil;
+    if (!VAQuery(db, "DELETE FROM auth_challenges WHERE expires<=?", @[@(db->now)])) return nil;
     return VAQuery(db, "INSERT INTO auth_challenges(session,user_id,expires) VALUES(?,?,?)",
-                   @[VADigest(issued), uid, @(time(NULL) + 300)]) ? @202 : nil;
+                   @[VADigest(issued), uid, @(db->now + 300)]) ? @202 : nil;
 }
 
-static NSString *statusJSON(sqlite3 *db, NSNumber *uid) {
+static NSString *statusJSON(VAStore *db, NSNumber *uid) {
     NSArray *row = VAQuery(db, "SELECT EXISTS(SELECT 1 FROM auth_factors WHERE user_id=?), "
                               "count(*) FROM auth_recoveries WHERE user_id=?", @[uid, uid]);
     return row.count ? VAJSON(@{@"enabled":@([row[0] boolValue]), @"remaining":row[1]}) : nil;
 }
 
-static NSString *enroll(sqlite3 *db, NSArray *session, NSData *seed, NSString **email) {
+static NSString *enroll(VAStore *db, NSArray *session, NSData *seed, NSString **email) {
     NSNumber *uid = session[2];
     NSArray *row = VAQuery(db, "SELECT email FROM auth_users WHERE id=? AND NOT EXISTS "
                               "(SELECT 1 FROM auth_factors WHERE user_id=?)", @[uid, uid]);
@@ -23,13 +23,14 @@ static NSString *enroll(sqlite3 *db, NSArray *session, NSData *seed, NSString **
     if (!row.count) return @"409";
     NSData *wrapped = VAWrapSeed(uid, seed);
     if (!wrapped) return @"503";
-    if (!VAQuery(db, "INSERT OR REPLACE INTO auth_enrollments(session,wrapped,expires) VALUES(?,?,?)",
-                 @[session[0], wrapped, @(time(NULL) + 600)])) return nil;
+    if (!VAQuery(db, "INSERT INTO auth_enrollments(session,wrapped,expires) VALUES(?,?,?) "
+                     "ON CONFLICT(session) DO UPDATE SET wrapped=excluded.wrapped,expires=excluded.expires",
+                 @[session[0], wrapped, @(db->now + 600)])) return nil;
     *email = row[0];
     return @"200";
 }
 
-static NSString *recoveryCodes(sqlite3 *db, NSNumber *uid) {
+static NSString *recoveryCodes(VAStore *db, NSNumber *uid) {
     if (!VAQuery(db, "DELETE FROM auth_recoveries WHERE user_id=?", @[uid])) return nil;
     NSMutableArray *codes = [NSMutableArray array];
     for (int i = 0; i < 8; ++i) {
@@ -43,17 +44,17 @@ static NSString *recoveryCodes(sqlite3 *db, NSNumber *uid) {
 
 // Account security changes invalidate existing credentials and pending logins.
 // The caller issues the replacement cookie only after commit.
-static BOOL rotate(sqlite3 *db, NSNumber *uid, NSString *issued) {
+static BOOL rotate(VAStore *db, NSNumber *uid, NSString *issued) {
     return VAQuery(db, "DELETE FROM auth_challenges WHERE user_id=?", @[uid]) &&
            VAQuery(db, "DELETE FROM auth_tokens WHERE user_id=?", @[uid]) &&
            VAQuery(db, "DELETE FROM auth_sessions WHERE user_id=?", @[uid]) &&
            VAReplace(db, issued, uid, VARandomToken());
 }
 
-static NSString *confirm(sqlite3 *db, NSArray *session, const char *code, NSString *issued) {
+static NSString *confirm(VAStore *db, NSArray *session, const char *code, NSString *issued) {
     NSNumber *uid = session[2];
     NSArray *row = VAQuery(db, "SELECT wrapped FROM auth_enrollments WHERE session=? AND expires>?",
-                           @[session[0], @(time(NULL))]);
+                           @[session[0], @(db->now)]);
     if (!row) return nil;
     if (!row.count) return @"422";
     NSData *seed = VAUnwrapSeed(uid, row[0]);
@@ -67,13 +68,15 @@ static NSString *confirm(sqlite3 *db, NSArray *session, const char *code, NSStri
 }
 
 // Consumption and the action authorized by it share one write transaction.
-static NSUInteger consume(sqlite3 *db, NSNumber *uid, const char *code) {
+static NSUInteger consume(VAStore *db, NSNumber *uid, const char *code) {
     if (strlen(code) == 32) {
         if (!VAQuery(db, "DELETE FROM auth_recoveries WHERE user_id=? AND digest=?",
                      @[uid, VADigest(@(code))])) return 500;
-        return sqlite3_changes(db) == 1 ? 200 : 422;
+        return db->changes == 1 ? 200 : 422;
     }
-    NSArray *row = VAQuery(db, "SELECT wrapped,last_step FROM auth_factors WHERE user_id=?", @[uid]);
+    NSArray *row = VAQuery(db, db->postgres ?
+        "SELECT wrapped,last_step FROM auth_factors WHERE user_id=? FOR UPDATE" :
+        "SELECT wrapped,last_step FROM auth_factors WHERE user_id=?", @[uid]);
     if (!row) return 500;
     if (!row.count) return 422;
     NSData *seed = VAUnwrapSeed(uid, row[0]);
@@ -98,7 +101,7 @@ const char *vx_ext_authFactor(const char *action, const char *csrf, const char *
     if (setup) arc4random_buf(seed.mutableBytes, seed.length);
     __block NSString *email = nil;
     NSString *issued = VARandomToken();
-    NSString *result = VATransaction(^id(sqlite3 *db) {
+    NSString *result = VATransaction(^id(VAStore *db) {
         NSArray *session = VASession(db);
         if (!session) return nil;
         if (!strcmp(action, "status"))
@@ -106,8 +109,10 @@ const char *vx_ext_authFactor(const char *action, const char *csrf, const char *
         if (!VAVerified(session, csrf) || (proof && ![session[0] isEqual:proof])) return @"403";
         NSNumber *uid = session[2];
         if (challenge) {
-            NSArray *row = VAQuery(db, "SELECT user_id FROM auth_challenges WHERE session=? AND expires>?",
-                                   @[session[0], @(time(NULL))]);
+            NSArray *row = VAQuery(db, db->postgres ?
+                "SELECT user_id FROM auth_challenges JOIN auth_users ON id=user_id "
+                "WHERE session=? AND expires>? FOR UPDATE" :
+                "SELECT user_id FROM auth_challenges WHERE session=? AND expires>?", @[session[0], @(db->now)]);
             if (!row) return nil;
             if (!row.count || (id)uid != NSNull.null) return @"401";
             uid = row[0];
