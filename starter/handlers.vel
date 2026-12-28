@@ -1,0 +1,18 @@
+import json
+import web
+
+// Register async HTTP handlers here. Only the explicit payload and the
+// application database cross the worker boundary.
+fn run(database: string, name: string, input: string) -> Result<web.Response> {
+    if name == "preview" {
+        title = web.required(input, "title", 120)?
+        return success(web.html(200, "<h1>" + escapeHtml(title) + "</h1>"))
+    }
+    return failure("Unknown HTTP handler")
+}
+
+// One response frame per process. The listener validates it before writing.
+fn encode(response: web.Response) -> string {
+    return "{\"status\":" + text(response.status) + ",\"format\":" + json.quote(response.format) +
+        ",\"allow\":" + json.quote(response.allow) + ",\"body\":" + json.quote(response.body) + "}"
+}

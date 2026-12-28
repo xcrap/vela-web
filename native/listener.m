@@ -158,6 +158,7 @@ static int serve(NSString *database, int port, NSString *path) {
     close(listener);
     if (path) removeOwnedSocket(path);
     VWCloseSockets();
+    VWDrainDeferred();
     if (dispatch_group_wait(live, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC))) _exit(1);
     VWStopBroker();
     VWStopPool();
@@ -175,6 +176,11 @@ int vw_server_main(int argc, char **argv) {
             return failed ? 1 : 0;
         }
         if (argc > 1 && !strcmp(argv[1], "--auth-rewrap")) return VARewrapCommand(argc, argv);
+        if (argc == 5 && !strcmp(argv[1], "--handler-stdin")) {
+            if (!VWMatch(@(argv[3]), @"[0-9]{1,2}") || atoi(argv[3]) < 1 || atoi(argv[3]) > 32) return 2;
+            VWEnterResponseHandler((unsigned int)atoi(argv[3]));
+            return VelaMain();
+        }
         if (argc == 2 && !strcmp(argv[1], "--web-worker")) return VWWorkerMain();
         if (argc > 1 && !strcmp(argv[1], "--production")) {
             if (argc != 5 || !production(@(argv[2]), @(argv[3]), @(argv[4]))) return 2;

@@ -40,6 +40,10 @@ The [resource walkthrough](tooling.md) creates an editable Vela controller, a SQ
 
 Open the HTML file locally to search operations and expand request and response schemas. Generated clients use caller-supplied credentials. Keep internal endpoint descriptions private.
 
+## Distribute a provider
+
+Use `package:index CATALOG -o DIRECTORY` to [publish a static HTTPS catalog](providers.md#publish-an-https-catalog). Search with `package:search URL --sha256 DIGEST`. The [install walkthrough](registry.md) covers selecting a provider, verifying its lock offline, testing imported Vela code and restoring a missing module. Use `package:update APP URL --sha256 DIGEST` to preview a new snapshot before applying it.
+
 ## Generate a typed service
 
 ```sh
@@ -74,6 +78,8 @@ Review the generated SQL, register the route in `main.vel` and register the job 
 Visit `/__vela` for [request inspection](tooling.md#inspect-a-request). The inspector is opt-in and disabled in production. `dev` watches sibling Vela files. A failed build leaves the last successful version running. Use `serve` to compile once. Pass `--port 0` to pick an available loopback port. To stop the server, press Ctrl-C.
 
 ## Test and update
+
+The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, `--lcov OUT`, repeated `--source-file FILE` filters, `--min-lines PERCENT` and `--min-branches PERCENT`.
 
 ```sh
 ./vela web suite "$app" --jobs 2 --coverage .build/catalog-coverage.json

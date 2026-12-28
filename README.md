@@ -49,19 +49,20 @@ The checked-in [framework starter](starter/) runs in place too. From `packages/v
 | [Web CLI](docs/commands.md) | Common source, testing and deployment commands |
 | [Running a release](docs/deployment.md) | Build, migration, TLS proxy, supervision, health, error isolation and recovery |
 | [Resources and tools](docs/tooling.md) | Checked route handlers, generated controllers, local inspector, API reference and clients, framework upgrades |
-| [Providers and services](docs/providers.md) | Typed service injection, service lifetimes, local dependencies, locked file hashes, restoration and update plans |
+| [Providers and services](docs/providers.md) | Typed service injection, service lifetimes, pinned HTTPS catalogs, locked file hashes and update plans |
+| [Install a remote package](docs/registry.md) | Add the reading time module from the public catalog, verify its lock and test a route |
 | [Teams](docs/teams.md) | Owner, admin and member roles, invitations, invoices, jobs and private uploads |
 | [SQLite recovery](docs/snapshots.md) | Consistent snapshots, integrity checks and restoration to a fresh path |
-| [Application development](docs/development.md) | Package discovery, typed callbacks, OpenAPI, request scope, commands and concurrent tasks |
+| [Application development](docs/development.md) | Package discovery, typed callbacks, OpenAPI, request scope, commands and cancellable async HTTP handlers |
 | [Frontend starters](docs/frontend.md) | Inertia with React, Vue or Svelte, server rendering, deferred props and translation catalogs |
-| [Testing](docs/testing.md) | Parallel HTTP fixtures, named sessions, database checks, uploads, browser actions, route coverage and CI |
+| [Testing](docs/testing.md) | Parallel HTTP fixtures, named sessions, database checks, uploads, browser actions, route and source coverage, LCOV and CI |
 | [Dates and strings](docs/utilities.md) | Formatting, time zones, test clocks, deterministic lottery draws, Unicode and identifiers |
 | [Logging](docs/logging.md) | Application events, levels, request context and redaction |
 | [HTTP and views](docs/http.md) | Wildcards, nested resources, middleware, query parameters, cookies, validation rules, escaped templates, uploads, streamed responses and WebSockets |
 | [Accounts](docs/auth.md) | Browser sessions, CSRF, permissions, API tokens, throttling, authenticator apps, linked social accounts, recovery, signed URLs and encryption |
 | [Models and databases](docs/database.md) | Queries, relationship filters, atomic upserts, pagination and choosing SQLite, PostgreSQL, MySQL or MariaDB |
 | [Cloud files](docs/cloud.md) | Signed S3-compatible multipart uploads and bounded downloads |
-| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis, SMTP, Slack, SMS, the HTTPS client, streamed AI responses and provider failover |
+| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis, SMTP, Resend, Postmark, Slack, SMS, the HTTPS client, streamed AI responses and provider failover |
 
 A new project contains editable sibling modules. For example, put the following inside `dispatch` in [main.vel](starter/main.vel) before the final `routes.finish` call.
 

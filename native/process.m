@@ -1,6 +1,8 @@
 #import "transport.h"
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include "web_spawn.h"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,7 +14,19 @@ static BOOL validText(id text) {
         strlen([text UTF8String]) == [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
-static NSDictionary *plan(id item, NSString *database, NSDictionary *programs) {
+static BOOL responseChild;
+
+void VWEnterResponseHandler(unsigned int seconds) {
+    responseChild = YES;
+    // Keep an orphan bounded even if its supervisor dies without cleanup.
+    sigset_t alarms;
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    if (signal(SIGALRM, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &alarms, NULL)) _exit(1);
+    alarm(seconds);
+}
+
+static NSDictionary *plan(id item, NSString *database, NSDictionary *programs, unsigned int handlerSeconds) {
     if (![item isKindOfClass:NSDictionary.class]) return nil;
     NSString *name = item[@"name"], *input = item[@"input"] ?: @"";
     if (!validText(name) || !VWMatch(name, @"[A-Za-z0-9._-]{1,80}") ||
@@ -22,11 +36,14 @@ static NSDictionary *plan(id item, NSString *database, NSDictionary *programs) {
         if (!node || *node != '/' || access(node, X_OK) || access("ssr/render.mjs", R_OK)) return nil;
         return @{@"args":@[@(node), @"ssr/render.mjs"], @"input":input};
     }
-    if ([item[@"kind"] isEqual:@"job"] && database.length) {
+    BOOL handler = handlerSeconds && [item[@"kind"] isEqual:@"handler"];
+    if ((handler || [item[@"kind"] isEqual:@"job"]) && database.length) {
         char path[PATH_MAX];
         uint32_t size = sizeof path;
         if (VWExecutablePath(path, size)) return nil;
-        return @{@"args":@[@(path), @"--job-stdin", name, @"", database], @"input":input, @"job":@YES};
+        NSString *mode = handler ? @"--handler-stdin" : @"--job-stdin";
+        NSString *limit = handler ? @(handlerSeconds).stringValue : @"";
+        return @{@"args":@[@(path), mode, name, limit, database], @"input":input, @"job":@YES};
     }
     if (![item[@"kind"] isEqual:@"process"]) return nil;
     NSArray *args = programs[name];
@@ -36,7 +53,7 @@ static NSDictionary *plan(id item, NSString *database, NSDictionary *programs) {
     return @{@"args":args, @"input":input};
 }
 
-static pid_t startProcess(NSDictionary *item, int pipes[3][2]) {
+static pid_t startProcess(NSDictionary *item, int pipes[3][2], BOOL (^shouldStop)(void)) {
     NSArray *args = item[@"args"];
     char *argv[33] = {0};
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = (char *)[args[i] UTF8String];
@@ -56,7 +73,8 @@ static pid_t startProcess(NSDictionary *item, int pipes[3][2]) {
 #ifdef __linux__
     if (!error) error = posix_spawn_file_actions_addclosefrom_np(&files, 3);
 #endif
-    if (!error) error = posix_spawn(&pid, argv[0], &files, &attrs, argv, item[@"job"] ? VWEnvironment : env);
+    if (!error && !shouldStop())
+        error = posix_spawn(&pid, argv[0], &files, &attrs, argv, item[@"job"] ? VWEnvironment : env);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&files);
     return error ? -1 : pid;
@@ -67,7 +85,8 @@ static void finishPipe(struct pollfd *p) {
     p->fd = -1;
 }
 
-static NSDictionary *runProcess(NSDictionary *item, uint64_t deadline) {
+static NSDictionary *runProcess(NSDictionary *item, uint64_t deadline, BOOL (^cancelled)(void)) {
+    if (cancelled && cancelled()) return nil;
     int pipes[3][2];
     for (int i = 0; i < 3; i++) {
         if (pipe(pipes[i])) {
@@ -75,7 +94,18 @@ static NSDictionary *runProcess(NSDictionary *item, uint64_t deadline) {
             return nil;
         }
     }
-    pid_t pid = startProcess(item, pipes);
+    // Planning, pipe setup and spawn actions can consume the remaining budget.
+    __block BOOL expired = NO;
+    pid_t pid = startProcess(item, pipes, ^BOOL{
+        if (cancelled && cancelled()) return YES;
+        expired = clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline;
+        return expired;
+    });
+    if (pid < 0) {
+        for (int i = 0; i < 3; i++) { close(pipes[i][0]); close(pipes[i][1]); }
+        if (expired) return @{@"status":@(-1), @"stdout":@"", @"stderr":@"", @"timeout":@YES};
+        return nil;
+    }
     struct pollfd p[3];
     for (int i = 0; i < 3; i++) {
         close(pipes[i][i != 0]);
@@ -86,11 +116,12 @@ static NSDictionary *runProcess(NSDictionary *item, uint64_t deadline) {
     NSMutableData *out = [NSMutableData data], *err = [NSMutableData data];
     NSUInteger offset = 0;
     int status = 0;
-    BOOL timedOut = NO, failed = pid < 0;
+    BOOL timedOut = NO, failed = NO;
     while (!failed) {
         if (offset == input.length) finishPipe(p);
         uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (now >= deadline) { timedOut = YES; break; }
+        if (cancelled && cancelled()) { failed = YES; break; }
         if (p[1].fd < 0 && p[2].fd < 0) {
             pid_t done = waitpid(pid, &status, WNOHANG);
             if (done == pid) { pid = -1; break; }
@@ -129,7 +160,18 @@ static NSDictionary *runProcess(NSDictionary *item, uint64_t deadline) {
     return @{@"status":@(code), @"stdout":output, @"stderr":error, @"timeout":@(timedOut)};
 }
 
+NSDictionary *VWRunDeferredTask(NSDictionary *task, NSString *database, uint64_t deadline,
+                                BOOL (^cancelled)(void)) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (now >= deadline) return @{@"timeout":@YES};
+    unsigned int watchdog = 2 + (unsigned int)((deadline - now) / NSEC_PER_SEC);
+    NSDictionary *item = plan(task, database, nil, watchdog);
+    return item ? runProcess(item, deadline, cancelled) : nil;
+}
+
 NSDictionary *VWRunBatch(NSArray *items, NSString *database, uint64_t deadline) {
+    // A nested batch would escape the parent handler's process group.
+    if (responseChild) return @{@"error":@"Async response handlers cannot start a process batch"};
     NSDictionary *bad = @{@"error":@"Invalid task or unavailable command"};
     if (![items isKindOfClass:NSArray.class] || !items.count || items.count > 4) return bad;
     NSData *data = [NSData dataWithContentsOfFile:@"config/processes.json"];
@@ -137,14 +179,14 @@ NSDictionary *VWRunBatch(NSArray *items, NSString *database, uint64_t deadline) 
     if (programs && ![programs isKindOfClass:NSDictionary.class]) return bad;
     NSMutableArray *plans = [NSMutableArray array], *results = [NSMutableArray array];
     for (id value in items) {
-        NSDictionary *item = plan(value, database, programs);
+        NSDictionary *item = plan(value, database, programs, 0);
         if (!item) return bad;
         [plans addObject:item];
         [results addObject:NSNull.null];
     }
     dispatch_apply(plans.count, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t i) {
         @autoreleasepool {
-            NSDictionary *result = runProcess(plans[i], deadline);
+            NSDictionary *result = runProcess(plans[i], deadline, nil);
             if (result) @synchronized (results) { results[i] = result; }
         }
     });

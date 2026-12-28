@@ -2,9 +2,14 @@ import httpClient
 import json
 
 // Application-selected names only. HTTPS origins and credentials stay in the host.
+// Groq, Mistral and DeepSeek share the Chat Completions protocol with openai.
+fn compatible(provider: string) -> bool {
+    return provider == "openai" || provider == "groq" || provider == "mistral" || provider == "deepseek"
+}
+
 fn valid(provider: string, model: string) -> bool {
     if model == "" || model.len > 128 { return false }
-    if provider == "openai" || provider == "anthropic" { return true }
+    if compatible(provider) || provider == "anthropic" { return true }
     if provider != "gemini" { return false }
     for i in 0..model.len {
         c = model[i]
@@ -14,29 +19,116 @@ fn valid(provider: string, model: string) -> bool {
     return true
 }
 
-fn request(provider: string, model: string, input: string, stream: bool) -> Result {
-    if !valid(provider, model) { return failure("invalid AI provider or model") }
-    profile = provider
-    path = "/chat/completions"
-    body = ""
-    if provider == "gemini" {
-        path = "/models/" + model + ":generateContent"
-        if stream { path = "/models/" + model + ":streamGenerateContent?alt=sse" }
-        body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":" + json.quote(input) + "}]}]}"
-    } else {
-        body = "{\"model\":" + json.quote(model) + ",\"messages\":[{\"role\":\"user\",\"content\":" + json.quote(input) + "}]"
-        if provider == "anthropic" {
-            path = "/messages"
-            body = body + ",\"max_tokens\":4096"
-        } else {
-            profile = "ai"
-        }
-        if stream { body = body + ",\"stream\":true" }
-        body = body + "}"
+// Each provider name selects its own native profile, base, key and CA.
+fn profile(provider: string) -> string {
+    if provider == "openai" { return "ai" }
+    return provider
+}
+
+fn whole(digits: string, limit: u64) -> bool {
+    if digits == "" || digits.len > 6 || digits[0] == '0' { return false }
+    value = 0
+    for c in digits {
+        if c < '0' || c > '9' { return false }
+        value = value * 10 + c - '0'
     }
+    return value <= limit
+}
+
+// Plain decimals only, such as 0, 0.7 or 1.25, up to the provider ceiling.
+fn temperature(raw: string, ceiling: u64) -> bool {
+    if raw == "" || raw.len > 6 || raw[0] < '0' || raw[0] > '0' + ceiling { return false }
+    units = raw[0] - '0'
+    if raw.len == 1 { return true }
+    if raw.len < 3 || raw[1] != '.' { return false }
+    for i in 2..raw.len {
+        c = raw[i]
+        if c < '0' || c > '9' || (units == ceiling && c != '0') { return false }
+    }
+    return true
+}
+
+// Optional response controls {"maxTokens":1-65536,"temperature":0-2}. Empty
+// text keeps provider defaults. Return provider-specific JSON fields only.
+fn controls(provider: string, options: string) -> Result {
+    fields = stringVector()
+    if options == "" {
+        if provider == "anthropic" { return success("\"max_tokens\":4096") }
+        return success("")
+    }
+    parsed = json.parse(options)
+    if options.len > 1024 || !parsed.ok || options[0] != '{' {
+        return failure("expected a JSON object of AI response controls")
+    }
+    keys = dict()
+    json.index(options, mut keys)?
+    for i in 0..keys.len {
+        key = keyAt(keys, i)
+        if key != "maxTokens" && key != "temperature" { return failure("unknown AI response control") }
+    }
+    tokens = json.raw(options, "maxTokens")
+    if tokens.ok {
+        if !whole(tokens.value, 65536) { return failure("expected maxTokens from 1 to 65536") }
+        field = "\"max_tokens\":"
+        if provider == "openai" || provider == "groq" { field = "\"max_completion_tokens\":" }
+        if provider == "gemini" { field = "\"maxOutputTokens\":" }
+        push(mut fields, field + tokens.value)
+    } else if provider == "anthropic" {
+        push(mut fields, "\"max_tokens\":4096")
+    }
+    heat = json.raw(options, "temperature")
+    if heat.ok {
+        ceiling = 2
+        if provider == "anthropic" { ceiling = 1 }
+        if !temperature(heat.value, ceiling) { return failure("expected temperature from 0 to " + text(ceiling)) }
+        push(mut fields, "\"temperature\":" + heat.value)
+    }
+    return success(joinText(fields, ","))
+}
+
+// A nonempty schema asks for one JSON object. Callers validate it first.
+fn payload(provider: string, model: string, input: string, stream: bool, options: string, schema: string) -> Result {
+    extra = controls(provider, options)?
+    if provider == "gemini" {
+        config = extra
+        if schema != "" {
+            if config != "" { config = config + "," }
+            config = config + "\"responseMimeType\":\"application/json\",\"responseJsonSchema\":" + schema
+        }
+        data = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":" + json.quote(input) + "}]}]"
+        if config != "" { data = data + ",\"generationConfig\":{" + config + "}" }
+        return success(data + "}")
+    }
+    data = "{\"model\":" + json.quote(model) + ",\"messages\":[{\"role\":\"user\",\"content\":" + json.quote(input) + "}]"
+    if extra != "" { data = data + "," + extra }
+    if schema != "" {
+        if provider == "anthropic" || provider == "deepseek" {
+            return failure("structured output is unavailable for " + provider)
+        }
+        data = data + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\"," +
+            "\"strict\":true,\"schema\":" + schema + "}}"
+    }
+    if stream { data = data + ",\"stream\":true" }
+    return success(data + "}")
+}
+
+fn route(provider: string, model: string, stream: bool) -> string {
+    if provider == "anthropic" { return "/messages" }
+    if provider != "gemini" { return "/chat/completions" }
+    if stream { return "/models/" + model + ":streamGenerateContent?alt=sse" }
+    return "/models/" + model + ":generateContent"
+}
+
+fn send(provider: string, path: string, data: string, stream: bool) -> Result {
     headers = "{\"Content-Type\":\"application/json\"}"
-    if stream { return httpClient.clientEvents(profile, "POST", path, headers, body, 30) }
-    return httpClient.clientRequest(profile, "POST", path, headers, body, 30)
+    if stream { return httpClient.clientEvents(profile(provider), "POST", path, headers, data, 30) }
+    return httpClient.clientRequest(profile(provider), "POST", path, headers, data, 30)
+}
+
+fn request(provider: string, model: string, input: string, stream: bool, options: string) -> Result {
+    if !valid(provider, model) { return failure("invalid AI provider or model") }
+    data = payload(provider, model, input, stream, options, "")?
+    return send(provider, route(provider, model, stream), data, stream)
 }
 
 fn parts(list: string, gemini: bool) -> Result {
@@ -66,6 +158,7 @@ fn parts(list: string, gemini: bool) -> Result {
     return failure("invalid AI content")
 }
 
+// Reasoning fields such as DeepSeek reasoning_content are never returned.
 fn textOf(provider: string, reply: string) -> Result {
     if provider == "anthropic" {
         if json.getString(reply, "stop_reason")? != "end_turn" { return failure("incomplete chat response") }
@@ -83,9 +176,10 @@ fn textOf(provider: string, reply: string) -> Result {
     return json.getString(json.raw(choice, "message")?, "content")
 }
 
-fn temporary(status: u64) -> bool {
+// Groq returns 498 when its flex tier is at capacity.
+fn temporary(provider: string, status: u64) -> bool {
     return status == 408 || status == 429 || status == 500 || status == 502 ||
-        status == 503 || status == 504 || status == 529
+        status == 503 || status == 504 || status == 529 || (provider == "groq" && status == 498)
 }
 
 struct Chunk {
@@ -100,7 +194,10 @@ fn begins(field: Result, byte: u64) -> bool {
 
 // A final usage-only event has an empty choices array. A normal choice can
 // contain role metadata, a text fragment, a stop reason, or a combination.
+// An error event ends the stream even after partial text.
 fn openChunk(event: string, stopped: bool) -> Result<Chunk> {
+    streamError = json.raw(event, "error")
+    if streamError.ok { return failure("AI stream error") }
     choices = json.raw(event, "choices")?
     if choices[0] != '[' { return failure("invalid AI stream") }
     choice = json.select(choices, "", 0, false, false, true)

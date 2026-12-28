@@ -116,7 +116,9 @@ static NSURL *endpoint(NSString *root, NSString *path) {
     return url;
 }
 
-static BOOL headers(NSMutableURLRequest *request, const char *text) {
+// AI profiles accept only a Content-Type field, so application code cannot add
+// another provider's credential header to a request.
+static BOOL headers(NSMutableURLRequest *request, const char *text, BOOL ai) {
     NSData *bytes = [NSData dataWithBytes:text length:vx_len(text)];
     NSDictionary *fields = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
     if (![fields isKindOfClass:NSDictionary.class] || fields.count > 32) return NO;
@@ -125,6 +127,7 @@ static BOOL headers(NSMutableURLRequest *request, const char *text) {
     for (NSString *key in fields) {
         NSString *value = fields[key];
         if (![value isKindOfClass:NSString.class] || !key.length || [reserved containsObject:key.lowercaseString] ||
+            (ai && ![key.lowercaseString isEqual:@"content-type"]) ||
             [key rangeOfString:@"[^a-zA-Z0-9-]" options:NSRegularExpressionSearch].location != NSNotFound ||
             [value rangeOfString:@"[^ -~]" options:NSRegularExpressionSearch].location != NSNotFound) return NO;
         [request setValue:value forHTTPHeaderField:key];
@@ -174,37 +177,50 @@ static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeou
 
 #endif
 
+// Each profile has its own base, credential and CA variables. Groq, Mistral and
+// DeepSeek use the OpenAI-compatible protocol but never read VELA_AI_* settings.
+static NSString *settings(const char *profile) {
+    NSString *name = @(profile);
+    return name ? @{@"http":@"VELA_HTTP", @"ai":@"VELA_AI", @"anthropic":@"VELA_ANTHROPIC",
+                    @"gemini":@"VELA_GEMINI", @"groq":@"VELA_GROQ", @"mistral":@"VELA_MISTRAL",
+                    @"deepseek":@"VELA_DEEPSEEK"}[name] : nil;
+}
+
+// Fixed operation paths per provider. Embeddings use VELA_AI or Gemini only.
+static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
+    if ([prefix isEqual:@"VELA_ANTHROPIC"]) return !strcmp(path, "/messages");
+    if ([prefix isEqual:@"VELA_GEMINI"])
+        return VWMatch(@(path), [@"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:" stringByAppendingString:
+                       stream ? @"streamGenerateContent[?]alt=sse" : @"(?:generateContent|embedContent)"]);
+    return !strcmp(path, "/chat/completions") || (!stream && [prefix isEqual:@"VELA_AI"] && !strcmp(path, "/embeddings"));
+}
+
 static vx_result perform(const char *profile, const char *method, const char *path, const char *fields,
                          const char *body, uint64_t seconds, BOOL stream, NSString *traceparent) {
     @autoreleasepool {
-        BOOL anthropic = !strcmp(profile, "anthropic"), gemini = !strcmp(profile, "gemini");
-        BOOL ai = !strcmp(profile, "ai") || anthropic || gemini;
-        if (!ai && strcmp(profile, "http")) return vx_error("unknown HTTP client");
-        NSString *prefix = anthropic ? @"VELA_ANTHROPIC" : gemini ? @"VELA_GEMINI" : ai ? @"VELA_AI" : @"VELA_HTTP";
+        NSString *prefix = settings(profile);
+        if (!prefix) return vx_error("unknown HTTP client");
+        BOOL ai = ![prefix isEqual:@"VELA_HTTP"];
+        BOOL anthropic = [prefix isEqual:@"VELA_ANTHROPIC"], gemini = [prefix isEqual:@"VELA_GEMINI"];
         if (!seconds || seconds > 120 || vx_len(path) > 8192 || vx_len(fields) > 16384 ||
             vx_len(body) > 1048576) return vx_error("invalid HTTP size or timeout");
         NSDictionary *env = NSProcessInfo.processInfo.environment;
         NSString *kind = ai ? @"ai" : @"http";
         BOOL fake = VWIsFake(kind);
-        NSURL *url = endpoint(fake ? @"https://fixture.invalid" : env[[prefix stringByAppendingString:@"_BASE"]], @(path));
+        NSString *base = fake ? @"https://fixture.invalid" : env[[prefix stringByAppendingString:@"_BASE"]];
+        if (!base.length) return vx_error([NSString stringWithFormat:@"set %@_BASE", prefix].UTF8String);
+        NSURL *url = endpoint(base, @(path));
         if (!url || vx_len(path) != strlen(path))
             return vx_error("expected an HTTPS base URL and a safe relative path");
         NSString *verb = @(method);
         if (![@[@"GET",@"POST",@"PUT",@"PATCH",@"DELETE",@"HEAD"] containsObject:verb] ||
             (([verb isEqual:@"GET"] || [verb isEqual:@"HEAD"]) && vx_len(body))) return vx_error("invalid HTTP method or body");
-        // Each provider has its own credential, origin and fixed operation paths.
-        if (ai) {
-            BOOL valid = anthropic ? !strcmp(path, "/messages") :
-                gemini ? VWMatch(@(path), stream ? @"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:streamGenerateContent[?]alt=sse"
-                                                : @"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:generateContent")
-                       : !strcmp(path, "/chat/completions") || (!stream && !strcmp(path, "/embeddings"));
-            if (![verb isEqual:@"POST"] || !valid) return vx_error("invalid AI route");
-        }
+        if (ai && (![verb isEqual:@"POST"] || !aiRoute(prefix, path, stream))) return vx_error("invalid AI route");
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.HTTPMethod = verb;
         request.timeoutInterval = seconds;
         if (vx_len(body)) request.HTTPBody = [NSData dataWithBytes:body length:vx_len(body)];
-        if (!headers(request, fields)) return vx_error("invalid or reserved HTTP header");
+        if (!headers(request, fields, ai)) return vx_error("invalid or reserved HTTP header");
         if (traceparent.length && ![request valueForHTTPHeaderField:@"traceparent"])
             [request setValue:traceparent forHTTPHeaderField:@"traceparent"];
         if (stream) [request setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
@@ -221,8 +237,10 @@ static vx_result perform(const char *profile, const char *method, const char *pa
             return [reader open];
         }
         NSString *key = env[ai ? [prefix stringByAppendingString:@"_KEY"] : @"VELA_HTTP_TOKEN"];
-        if (ai && !key.length) return vx_error(anthropic ? "set VELA_ANTHROPIC_KEY" :
-                                              gemini ? "set VELA_GEMINI_KEY" : "set VELA_AI_KEY");
+        if (ai && !key.length) return vx_error([NSString stringWithFormat:@"set %@_KEY", prefix].UTF8String);
+        // Production resolves a private root independently of the working directory.
+        NSString *ca = env[[prefix stringByAppendingString:@"_CA"]];
+        if (ca.length && VWProduction() && !ca.isAbsolutePath) return vx_error("expected an absolute HTTP CA path");
         if (key.length) {
             if ([key rangeOfString:@"[^!-~]" options:NSRegularExpressionSearch].location != NSNotFound)
                 return vx_error("invalid HTTP credential");
@@ -235,7 +253,7 @@ static vx_result perform(const char *profile, const char *method, const char *pa
                 [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
             }
         }
-        return VWSendHTTP(request, env[[prefix stringByAppendingString:@"_CA"]], seconds, stream);
+        return VWSendHTTP(request, ca, seconds, stream);
     }
 }
 

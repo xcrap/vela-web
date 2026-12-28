@@ -1,15 +1,18 @@
-"""Plan compatible updates from reviewed local providers without executing them."""
+"""Plan compatible updates from reviewed providers without executing them."""
 
 from pathlib import Path
 import unicodedata
 
+import provider_remote
 import providers
 import updates
 
 
 def candidates(directory, installed):
-    manifest = directory / "vela-web.json"
-    discover = not (manifest.exists() or manifest.is_symlink())
+    discover = isinstance(directory, provider_remote.Registry)
+    if not discover:
+        manifest = directory / "vela-web.json"
+        discover = not (manifest.exists() or manifest.is_symlink())
     pool = {key: {} for key in installed}
     originals = {}
     seen = set()
@@ -19,6 +22,11 @@ def candidates(directory, installed):
             if discover:
                 continue
             raise ValueError(f"Provider is not installed: {key}")
+        current_source = installed[key].get("source", {})
+        if current_source.get("index") != item.get("source", {}).get("index"):
+            if discover:
+                continue
+            raise ValueError(f"Cannot change provider source: {key}")
         version = providers.version(value)
         if (key, version) in seen:
             raise ValueError(f"Duplicate provider version: {key} {value}")
@@ -27,13 +35,17 @@ def candidates(directory, installed):
         if version > current:
             pool[key][value] = (item, root)
         elif version == current:
+            if current_source:
+                if item["source"] != current_source or providers.manifest(item) != providers.manifest(installed[key]):
+                    raise ValueError(f"Provider content differs from the locked version: {key}")
+                continue
             if item != providers.manifest(installed[key]):
                 raise ValueError(f"Installed version has different requirements: {key} {value}")
             originals[key] = providers.files(root, key)
         elif not discover:
             raise ValueError(f"Refusing to downgrade {key}")
     if not seen:
-        raise ValueError("No installed providers found in the local catalog")
+        raise ValueError("No installed providers found in the catalog")
     return pool, originals
 
 
@@ -65,7 +77,8 @@ def check_ownership(installed, hashes, originals):
             raise ValueError(f"Provider content differs from the locked version: {key}")
 
 
-def run(app: Path, directory: Path, apply: bool):
+def run(app: Path, directory, apply: bool):
+    migrations = updates.migration_inventory(app)
     lock = updates.content(app, updates.PROVIDERS)
     hashes = updates.verify(app)
     installed = providers.read(app)
@@ -83,7 +96,7 @@ def run(app: Path, directory: Path, apply: bool):
         print("Installed providers are current.")
         return
 
-    latest = max((path.name for path in (app / "migrations").glob("*.sql")), default="")
+    latest = max(migrations, default="")
     plan, changes, paths, report = {}, {}, set(), []
     for key, entry in chosen.items():
         if key in pinned:
@@ -126,6 +139,6 @@ def run(app: Path, directory: Path, apply: bool):
     if not apply:
         print("Preview only. Use --apply to update providers.")
         return
-    updates.publish(app, changes)
+    updates.publish(app, changes, migrations=migrations)
     updates.verify(app)
     print("Updated providers. Review the diff, test the app and check pending migrations.")

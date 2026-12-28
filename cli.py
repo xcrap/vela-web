@@ -49,13 +49,8 @@ def arguments():
         upgrade = commands.add_parser("upgrade", help="preview changes to a locked framework scaffold")
         upgrade.add_argument("app", type=Path)
         upgrade.add_argument("--apply", action="store_true")
-        for task in ("verify", "restore", "update"):
-            command = commands.add_parser("package:" + task, help=task + " locked provider files")
-            command.add_argument("app", type=Path)
-            if task in ("restore", "update"):
-                command.add_argument("directory", type=Path)
-            if task == "update":
-                command.add_argument("--apply", action="store_true", help="apply the reviewed package changes")
+        import provider_commands
+        provider_commands.add_commands(commands)
     import switch
     switch.add_commands(commands)
     deployment.add_commands(commands)
@@ -167,6 +162,10 @@ def main():
     if args.command == "package:new":
         development.new_provider(args.directory.absolute(), args.service, args.lifetime)
         return
+    if args.command in ("package:index", "package:search"):
+        import provider_commands
+        provider_commands.run(args)
+        return
     if args.command == "key:generate":
         release.generate_key(args.path)
         return
@@ -193,26 +192,13 @@ def main():
     if args.command == "auth:rewrap":
         auth_rotate.run(args, app, database, bundled)
         return
-    if args.command == "package:update":
-        import provider_update
-        provider_update.run(app, args.directory.absolute(), args.apply)
-        return
-    if args.command in ("package:verify", "package:restore", "upgrade"):
+    if args.command == "upgrade":
         import updates
-        if args.command == "upgrade":
-            updates.upgrade(app, scaffold, args.apply)
-        elif args.command == "package:restore":
-            updates.restore(app, args.directory.absolute())
-        else:
-            print(f"Verified {len(updates.verify(app))} files")
+        updates.upgrade(app, scaffold, args.apply)
         return
-    if args.command in ("package:add", "package:discover", "package:list"):
-        import providers
-        if args.command == "package:list":
-            for key, value in providers.read(app).items():
-                print(key, value["version"])
-        else:
-            providers.install(app, args.directory.absolute(), args.command == "package:discover")
+    if args.command.startswith("package:"):
+        import provider_commands
+        provider_commands.run(args, app)
         return
     if bundled and args.command == "openapi":
         import openapi
@@ -267,6 +253,10 @@ def main():
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="web-", dir=scratch) as work:
         program = Path(work) / "handler"
+        if args.command == "suite":
+            import suite
+            suite.run(args, app, program)
+            return
         compile_app(app, program)
         if args.command == "call":
             development.call(args, app, program, database)
@@ -275,9 +265,6 @@ def main():
             print("External notes table ready")
         elif args.command == "queue:work":
             services.run(args, app, database, program)
-        elif args.command == "suite":
-            import suite
-            suite.run(args, app, program)
         elif args.command in ("api:docs", "api:client"):
             import api_tools
             api_tools.run(args, app, program)

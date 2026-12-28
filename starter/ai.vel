@@ -82,13 +82,48 @@ fn next(handle: string) -> Result {
 }
 
 fn promptWith(provider: string, model: string, input: string) -> Result {
-    reply = aiProviders.request(provider, model, input, false)?
+    return promptUsing(provider, model, input, "")
+}
+
+// Options hold response controls such as {"maxTokens":512,"temperature":0.2}.
+fn promptUsing(provider: string, model: string, input: string, options: string) -> Result {
+    reply = aiProviders.request(provider, model, input, false, options)?
     return aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)
 }
 
-// Validate the entire ordered list before sending input to any provider.
-// Return the responder alongside the answer for application-level auditing.
+// OpenAI, Groq and Mistral receive a strict json_schema response format.
+// Gemini receives responseJsonSchema. Every answer is checked locally.
+fn structuredWith(provider: string, model: string, input: string, schema: string) -> Result {
+    if !aiProviders.valid(provider, model) { return failure("invalid AI provider or model") }
+    if json.getString(schema, "type")? != "object" { return failure("expected an object schema") }
+    aiValidate(schema)?
+    data = aiProviders.payload(provider, model, input, false, "", schema)?
+    reply = aiProviders.send(provider, aiProviders.route(provider, model, false), data, false)?
+    content = aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)?
+    return aiCheck(schema, json.parse(content)?)
+}
+
+// Gemini uses its native embedContent operation and returns embedding.values.
+fn embedWith(provider: string, model: string, input: string) -> Result {
+    if provider == "openai" { return embed(model, input) }
+    if provider != "gemini" { return failure("embeddings require the openai or gemini provider") }
+    if !aiProviders.valid(provider, model) { return failure("invalid AI provider or model") }
+    data = "{\"model\":" + json.quote("models/" + model) + ",\"content\":{\"parts\":[{\"text\":" +
+        json.quote(input) + "}]}}"
+    reply = aiProviders.send(provider, "/models/" + model + ":embedContent", data, false)?
+    vector = json.raw(json.raw(httpClient.requireSuccess(reply)?, "embedding")?, "values")?
+    firstValue = json.at(vector, 0)
+    if !firstValue.ok { return failure("expected a nonempty AI embedding") }
+    return aiCheck("{\"type\":\"array\",\"items\":{\"type\":\"number\"}}", vector)
+}
+
 fn failover(chain: string, input: string) -> Result {
+    return failoverUsing(chain, input, "")
+}
+
+// Validate the entire ordered list and its controls before sending input to
+// any provider. Return the responder alongside the answer for auditing.
+fn failoverUsing(chain: string, input: string, options: string) -> Result {
     if chain.len > 4096 { return failure("AI provider list too large") }
     schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\"}," +
         "\"model\":{\"type\":\"string\"}},\"required\":[\"provider\",\"model\"],\"additionalProperties\":false}}"
@@ -98,17 +133,19 @@ fn failover(chain: string, input: string) -> Result {
         row = json.at(chain, i)
         if row.ok {
             if i == 4 { return failure("expected one to four AI providers") }
-            if !aiProviders.valid(json.getString(row.value, "provider")?, json.getString(row.value, "model")?) {
+            name = json.getString(row.value, "provider")?
+            if !aiProviders.valid(name, json.getString(row.value, "model")?) {
                 return failure("invalid AI provider or model")
             }
+            aiProviders.controls(name, options)?
             push(mut targets, row.value)
         }
     }
     for i in 0..targets.len {
         provider = json.getString(targets[i], "provider")?
         model = json.getString(targets[i], "model")?
-        reply = aiProviders.request(provider, model, input, false)?
-        if i + 1 == targets.len || !aiProviders.temporary(httpClient.status(reply)) {
+        reply = aiProviders.request(provider, model, input, false, options)?
+        if i + 1 == targets.len || !aiProviders.temporary(provider, httpClient.status(reply)) {
             answer = aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)?
             return success("{\"provider\":" + json.quote(provider) + ",\"model\":" + json.quote(model) +
                 ",\"text\":" + json.quote(answer) + "}")
@@ -118,7 +155,12 @@ fn failover(chain: string, input: string) -> Result {
 }
 
 fn streamTo(provider: string, model: string, input: string, emit: scoped fn(string) -> Result) -> Result {
-    handle = aiProviders.request(provider, model, input, true)?
+    return streamUsing(provider, model, input, "", emit)
+}
+
+fn streamUsing(provider: string, model: string, input: string, options: string,
+               emit: scoped fn(string) -> Result) -> Result {
+    handle = aiProviders.request(provider, model, input, true, options)?
     outcome = aiProviders.consume(provider, handle, emit)
     closed = close(handle)
     if !outcome.ok { return outcome }

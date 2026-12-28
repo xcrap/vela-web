@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 
 import checks
+from build import compile_app
+import source_coverage
 from migrations import migrate
 from services import prepare
 from transport import local_server
@@ -34,6 +36,7 @@ def add_commands(commands):
     suite.add_argument("--jobs", type=int, default=1, choices=range(1, 9), help="parallel files (default 1)")
     suite.add_argument("--coverage", type=Path, metavar="OUT", help="write route coverage to a new JSON file")
     suite.add_argument("--min-coverage", type=percentage, metavar="PERCENT", help="require this route coverage")
+    source_coverage.arguments(suite, percentage)
     suite.add_argument("--browser", action="store_true", help="also run tests/browser/*.json in Chromium")
 
 
@@ -90,7 +93,7 @@ def chromium(app, address, steps, observe, scratch):
         observe(value)
 
 
-def execute(app, program, routes, fixture):
+def execute(app, program, routes, fixture, counters=None):
     path, browser = fixture
     name = str(path.relative_to(app)) if path else "browser smoke"
     hits = Counter()
@@ -108,7 +111,7 @@ def execute(app, program, routes, fixture):
             database = Path(temp) / "app.sqlite3"
             migrate(app, database)
             prepare(database)
-            with local_server(app, program, database, isolated=True) as address:
+            with local_server(app, program, database, isolated=True, counters=counters) as address:
                 if browser:
                     chromium(app, address, cases, observe, database.parent)
                 else:
@@ -122,10 +125,17 @@ def run(args, app, program):
     files = discover(app, args.browser)
     if args.coverage and (args.coverage.exists() or args.coverage.is_symlink()):
         raise ValueError(f"Coverage destination already exists: {args.coverage}")
+    instrumentation = source_coverage.prepare(args, app, program.parent)
+    counters = None
+    if instrumentation:
+        tree, counters, _ = instrumentation
+        compile_app(tree, program, instrumented=True)
+    else:
+        compile_app(app, program)
     routes = inventory(app, program)
     totals, failures, results = Counter(), [], []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for name, count, hits, error in pool.map(lambda f: execute(app, program, routes, f), files):
+        for name, count, hits, error in pool.map(lambda f: execute(app, program, routes, f, counters), files):
             if error is not None:
                 failures.append(f"{name} {error}")
             else:
@@ -145,5 +155,7 @@ def run(args, app, program):
             output.write("\n")
     if args.min_coverage is not None and 100 * covered < args.min_coverage * total:
         failures.append(f"Route coverage {covered}/{total} is below {args.min_coverage}%")
+    if instrumentation:
+        source_coverage.report(args, instrumentation, failures)
     if failures:
         raise ValueError("\n".join(failures))

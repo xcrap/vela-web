@@ -1,4 +1,4 @@
-"""Development tools for source reload and local provider packages."""
+"""Development tools for source reload and provider packages."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -25,14 +25,6 @@ def add_commands(commands, *, packaged=False):
         package.add_argument("directory", type=Path)
         package.add_argument("--service", metavar="TYPE", help="generate a typed service record and factory")
         package.add_argument("--lifetime", choices=("scoped", "singleton", "transient"))
-        install = commands.add_parser("package:add", help="copy a reviewed provider into an app")
-        install.add_argument("app", type=Path)
-        install.add_argument("directory", type=Path)
-        discover = commands.add_parser("package:discover", help="resolve and register local provider directories")
-        discover.add_argument("app", type=Path)
-        discover.add_argument("directory", type=Path)
-        show = commands.add_parser("package:list", help="show provider boot order and versions")
-        show.add_argument("app", type=Path, nargs="?", default=Path.cwd())
     call = commands.add_parser("call", help="invoke a command registered in commands.vel")
     call.add_argument("app", type=Path, nargs="?", default=Path.cwd())
     call.add_argument("name")

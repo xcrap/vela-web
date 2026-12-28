@@ -20,7 +20,7 @@ Review every provider before installation. It contains executable Vela code and 
 
 Commit `providers.lock` alongside `providers.json`. Run `package:verify APP` to check installed content, `package:restore APP DIRECTORY` to restore missing files and `package:update APP DIRECTORY` to preview a local update. See [provider updates](providers.md) for the workflow and [framework upgrades](tooling.md#refresh-an-existing-application) for scaffold changes.
 
-The resolver tries newer compatible local candidates first, pins installed versions and registers dependencies first. Requirements support `*`, exact three-part versions and caret ranges, which pin through the first nonzero part. Cycles, incompatible versions, file collisions, symlinks and edits to the generated registry are rejected. Keep the copied files and registry under version control. The installer does not fetch packages or run scripts. Register an application's routes explicitly.
+The resolver tries newer compatible local candidates first, pins installed versions and registers dependencies first. Requirements support `*`, exact three-part versions and caret ranges, which pin through the first nonzero part. Cycles, incompatible versions, file collisions, symlinks and edits to the generated registry are rejected. Keep the copied files and registry under version control. For a [remote catalog](registry.md), supply an explicit HTTPS URL and a trusted index digest. The installer never runs package scripts. Register an application's routes explicitly.
 
 ## Typed providers and middleware
 
@@ -81,3 +81,53 @@ return tasks.defer("welcome", "{\"recipient\":\"ana\",\"name\":\"Ana\"}", 1500)
 The supervisor releases the HTTP worker, then starts an isolated copy of the application to execute the named [job](../starter/jobs.vel). A successful job returns one JSON document on the original connection. Use a constant job name and a JSON payload of at most 16 KiB. Pass only the data the job needs. The task receives no active browser session. Its deadline is the smaller of the remaining request budget and the chosen timeout of 1–30,000 milliseconds. The supervisor admits 16 deferred jobs at a time. Saturation returns 503, timeout returns 504 and a failed job or invalid JSON returns 500.
 
 The supervisor never replays this work. A write may have committed even if the client lost the response. Use an idempotency key and the durable queue for work that must outlive a request. This mechanism only defers the final response. The portable concurrent starter has a separate [parallel HTTP helper](../PORTABLE.md#concurrent-upstream-calls).
+
+## Asynchronous HTTP handlers
+
+Use `tasks.respond` when a Vela function needs time to build its response and other clients should be able to use the HTTP worker. The listener keeps the connection open. After the route returns, a separate process runs the named handler and returns a [web.Response](../starter/web.vel). This is process-based concurrency. A blocking call in the child occupies one of 16 slots shared with deferred jobs.
+
+Import `tasks` in `main.vel`. In an authorized route, validate the input and select a constant handler name. The starter includes a preview handler. This call leaves the cancellation ticket empty.
+
+```vela
+title = web.required(request.body, "title", 120)
+if !title.ok { return web.error(422, "A title is required") }
+payload = "{\"title\":" + json.quote(title.value) + "}"
+return tasks.respond("preview", payload, "", 3000)
+```
+
+Register additional names inside `run` in [handlers.vel](../starter/handlers.vel). The function receives the database path, handler name and explicit JSON payload. For example, add this branch before the unknown-handler failure.
+
+```vela
+if name == "heading" {
+    title = web.required(input, "title", 120)?
+    return success(web.html(200, "<h2>" + escapeHtml(title) + "</h2>"))
+}
+```
+
+The child inherits the application environment. It has no client socket, request headers, cookies, session or scoped services. Authenticate the caller and authorize each operation before dispatch. Include only the data the handler needs. Set response headers in the original worker. Middleware runs there before the child starts, so it cannot inspect the final body. Keep stdout free for the response. Return HTML, JSON, a local redirect or an empty response. Nested process batches, WebSockets and streaming are unavailable in the child.
+
+### Cancel an active handler
+
+For cancellable work, issue a ticket from a separate authenticated endpoint. Return the token over HTTPS to the authorized caller and send it back in a POST body when starting or cancelling the operation. Enforce the same authorization and browser CSRF checks on all three endpoints. A ticket is a bearer capability. Keep it out of URLs and logs.
+
+```vela
+token = tasks.ticket()
+if !token.ok { return web.error(503, "Unable to issue a ticket") }
+return web.data(201, json.quote(token.value))
+```
+
+Start the operation with `tasks.respond("preview", payload, token, 3000)`, where `token` is the ticket string read from the validated request. To cancel from a second request, use the same token.
+
+```vela
+cancelled = tasks.cancel(token)
+if !cancelled.ok { return web.error(422, "Invalid ticket") }
+return web.data(200, cancelled.value)
+```
+
+A successful cancellation returns the JSON boolean `true`. Cancelling before the handler starts invalidates the ticket. Cancelling an active handler stops its process group, reaps the child and returns 409 on the original connection. A completed, unknown, expired or previously cancelled ticket returns `false`. A ticket can start at most one operation. Route all requests for that ticket to the same supervisor. Each supervisor holds up to 256 tickets. Unclaimed tickets expire after 60 seconds. A restart discards them.
+
+### Limits and failures
+
+The input must be valid JSON of at most 16 KiB. Combined stdout and stderr, including the encoded response, must fit in 64 KiB. Choose a timeout of 1–30,000 milliseconds. The original request deadline still applies. An unavailable or reused ticket returns 409, saturation returns 503, timeout returns 504 and a failed process or malformed response returns 500. A connection reset stops the child when detected. Closing only the sending half of a socket still permits a response.
+
+Cancellation cannot undo a committed write. The listener never retries a handler. Use idempotency keys for writes and the [durable queue](services.md) for work that must outlive the connection. The [integration tests](../test_async_handlers.py) demonstrate independent cancellations, rollback of uncommitted work, fatal errors and recovery with a single ordinary worker.

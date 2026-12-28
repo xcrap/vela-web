@@ -35,7 +35,11 @@ def content(root, name):
     return path.read_bytes()
 
 
-def publish(root, changes):
+def migration_inventory(root):
+    return frozenset(path.name for path in (root / "migrations").glob("*.sql"))
+
+
+def publish(root, changes, *, migrations=None):
     """Replace only files checked in the plan. Restore originals on an I/O failure."""
     with tempfile.TemporaryDirectory(prefix=".update-", dir=root) as tmp:
         staged = []
@@ -45,12 +49,18 @@ def publish(root, changes):
             replacement = Path(tmp) / str(i)
             replacement.write_bytes(after)
             dest = root / name
+            original = None
             if before is not None:
+                # Restore the original inode even if the module is read-only.
+                original = Path(tmp) / f"{i}.old"
+                os.link(dest, original, follow_symlinks=False)
                 replacement.chmod(dest.stat().st_mode & 0o777)
-            staged.append((name, before, replacement))
+            staged.append((name, before, replacement, original))
+        if migrations is not None and migration_inventory(root) != migrations:
+            raise ValueError("Migration inventory changed while planning")
         applied, added_dirs = [], []
         try:
-            for name, before, source in staged:
+            for name, before, source, original in staged:
                 if content(root, name) != before:
                     raise ValueError(f"File changed while applying: {name}")
                 dest = root / name
@@ -64,13 +74,17 @@ def publish(root, changes):
                     os.link(source, dest)
                 else:
                     source.replace(dest)
-                applied.append((dest, before))
+                applied.append((dest, original))
+            if migrations is not None:
+                added = {Path(name).name for name in changes if name.startswith("migrations/")}
+                if migration_inventory(root) != migrations | added:
+                    raise ValueError("Migration inventory changed while applying")
         except BaseException:
             for dest, old in reversed(applied):
                 if old is None:
                     dest.unlink()
                 else:
-                    dest.write_bytes(old)
+                    old.replace(dest)
             for folder in reversed(added_dirs):
                 try:
                     folder.rmdir()
@@ -159,6 +173,7 @@ def verify(app):
 
 def restore(app, directory):
     import providers
+    migrations = migration_inventory(app)
     lock = read_lock(app)
     manifest = content(app, "providers.json")
     if manifest is None or digest(manifest) != lock["providers.json"]:
@@ -177,6 +192,6 @@ def restore(app, directory):
                 changes[name] = (None, content(stage, name))
             elif digest(local) != expected:
                 raise ValueError(f"Refusing to overwrite local changes in {name}")
-        publish(app, changes)
+        publish(app, changes, migrations=migrations)
     verify(app)
     print(f"Restored {len(changes)} files")

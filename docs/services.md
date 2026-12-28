@@ -163,11 +163,11 @@ Calling `services.mail(database, to, subject, body)`, `services.slack(database, 
 
 | Channel | Configuration |
 | --- | --- |
-| `mail` | `VELA_SMTP_HOST`, `VELA_MAIL_FROM`, optional `VELA_SMTP_PORT` (465), `VELA_SMTP_USER` and `VELA_SMTP_PASSWORD` together. Implicit TLS starts immediately. Use one plain ASCII mailbox per address. |
+| `mail` | `VELA_MAIL_FROM` and the providers listed in `VELA_MAIL_PROVIDERS` (default `smtp`). SMTP uses `VELA_SMTP_HOST`, optional `VELA_SMTP_PORT` (465), and `VELA_SMTP_USER` with `VELA_SMTP_PASSWORD`. Implicit TLS starts immediately. Use one plain ASCII mailbox per address. Resend and Postmark are described below. |
 | `slack` | `VELA_SLACK_WEBHOOK` is the full HTTPS incoming webhook URL. Keep the entire URL secret. Messages are sent as text. |
 | `sms` | Set `VELA_SMS_URL` to a full HTTPS endpoint, `VELA_SMS_FROM` and `VELA_SMS_TOKEN`. Default requests use a bearer token and JSON fields `from`, `to`, `body`. Setting `VELA_SMS_ACCOUNT` selects Basic authentication and form fields `From`, `To`, `Body` for a Twilio-compatible Messages endpoint. Use international numbers with a leading plus. |
 
-TLS uses system trust or `VELA_SMTP_CA` and `VELA_NOTIFY_CA` PEM files. The HTTPS workers refuse redirects. An accepted submission confirms relay acceptance only. A timeout after submission or a crashed worker can leave an `uncertain` item. Reconcile with the provider before running `mail:retry APP ID --confirmed`. A confirmed rejection may retry automatically up to three attempts. Inspect `mail:list APP`, requeue a failed item with `mail:retry APP ID`, or submit a specific pending or failed email with `mail:send APP ID`.
+TLS uses system trust or the `VELA_SMTP_CA`, `VELA_NOTIFY_CA`, `VELA_RESEND_CA` and `VELA_POSTMARK_CA` PEM files. The HTTPS workers refuse redirects. An accepted submission confirms relay acceptance only. A timeout after submission or a crashed worker can leave an `uncertain` item. Reconcile with the provider before running `mail:retry APP ID --confirmed`. A confirmed rejection may retry automatically up to three attempts. Inspect `mail:list APP`, requeue a failed item with `mail:retry APP ID`, or submit a specific pending or failed email with `mail:send APP ID`.
 
 Development account codes have state `local` and never leave the outbox. **Anyone with database or local CLI access can read development codes** using `mail:show APP ID`. Keep output out of logs. In production, body inspection is disabled. Production verification and recovery rows stay private across retries. The worker clears private bodies after acceptance or when it finds an expired item after 15 minutes. Protect the database, backups and worker environment.
 
@@ -180,6 +180,34 @@ For a release bundle, point every process at the same migrated storage. Run the 
 ./vela web mail:work "$bundle" --storage "$storage" --channel slack --watch
 ./vela web mail:work "$bundle" --storage "$storage" --channel sms --watch
 ```
+
+### Transactional mail providers
+
+The mail worker can submit plain-text messages through [Resend](https://resend.com/docs/api-reference/emails/send-email) or [Postmark](https://postmarkapp.com/developer/api/email-api). Set `VELA_MAIL_PROVIDERS` to an ordered, comma-separated list of distinct names. Leaving it unset keeps the SMTP-only default. `VELA_MAIL_FROM` must be a sender verified with each provider. Inject credentials from a secret manager.
+
+| Name | Request | Configuration |
+| --- | --- | --- |
+| `smtp` | Implicit TLS SMTP submission | As in the table above |
+| `resend` | `POST` with a bearer key, the outbox envelope as `Idempotency-Key` and tag `vela_outbox` set to the outbox ID | `VELA_RESEND_KEY`, optional `VELA_RESEND_URL` (`https://api.resend.com/emails`), `VELA_RESEND_CA` |
+| `postmark` | `POST` with `X-Postmark-Server-Token`, open and link tracking disabled and metadata `vela_outbox` set to the outbox ID | `VELA_POSTMARK_TOKEN`, optional `VELA_POSTMARK_URL` (`https://api.postmarkapp.com/email`), `VELA_POSTMARK_STREAM` (`outbound`), `VELA_POSTMARK_CA` |
+
+```sh
+export VELA_MAIL_FROM=app@example.test VELA_MAIL_PROVIDERS=resend,postmark
+./vela web mail:work "$bundle" --storage "$storage" --channel mail --watch
+```
+
+The worker checks every listed provider's configuration before it claims a message. Credentials must be printable ASCII without spaces. Endpoints must be HTTPS without embedded credentials or a fragment. Error messages name the variable, never its value.
+
+**Failover happens only before submission.** The worker tries providers in order for every attempt. It moves to the next one only when a DNS, TCP or TLS connection fails, or when an SMTP connection drops before the message is submitted. Once a request has been sent, its outcome is final for that attempt:
+
+| Reply | State |
+| --- | --- |
+| 2xx with the provider's message ID (Resend `id`, Postmark `MessageID` with `ErrorCode` 0) | `sent`. The log names the provider. |
+| 429 | Retried later from the first provider, up to three attempts |
+| Other 3xx or 4xx, such as 401, 422 or a redirect | `failed` |
+| 408, 409, 5xx, a 2xx without a valid ID, a reply over 64 KiB, a timeout or a dropped connection | `uncertain` |
+
+Resend reuses the stable outbox envelope as its idempotency key and returns its first reply to a repeated key for 24 hours. Postmark has no idempotency key. Reconcile an `uncertain` item through the provider's activity log, using the outbox ID tag or metadata, before running `mail:retry APP ID --confirmed`. Providers keep message content under their own retention policies. Private verification and recovery codes leave the host once submitted, just as with SMTP.
 
 ## Outgoing HTTPS and AI
 
@@ -227,15 +255,18 @@ while part != "" {
 
 ### Text providers and failover
 
-The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts and streaming across three provider protocols. Configure only the HTTPS endpoints approved to receive your input. Include the API version prefix in the base URL. Each provider has a separate key and optional private PEM root.
+The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts and streaming for six allowlisted providers across three protocols. Configure only the HTTPS endpoints approved to receive your input. Include the API version prefix in the base URL. Each provider has its own base, key and optional private PEM root. A provider never falls back to another provider's settings. For example, `groq` fails with `set VELA_GROQ_KEY` even when `VELA_AI_KEY` is present. In production, a CA setting must be an absolute path.
 
 | Name | Operation | Base, key and optional trust root |
 | --- | --- | --- |
 | `openai` | OpenAI-compatible Chat Completions | `VELA_AI_BASE`, `VELA_AI_KEY`, `VELA_AI_CA` |
-| `anthropic` | [Messages](https://platform.claude.com/docs/en/api/messages/create), version `2023-06-01`, 4,096 output token limit | `VELA_ANTHROPIC_BASE`, `VELA_ANTHROPIC_KEY`, `VELA_ANTHROPIC_CA` |
-| `gemini` | [generateContent and streamGenerateContent](https://ai.google.dev/api/generate-content) | `VELA_GEMINI_BASE`, `VELA_GEMINI_KEY`, `VELA_GEMINI_CA` |
+| `groq` | [Chat Completions](https://console.groq.com/docs/api-reference#chat-create) through the OpenAI protocol | `VELA_GROQ_BASE`, `VELA_GROQ_KEY`, `VELA_GROQ_CA` |
+| `mistral` | [Chat Completions](https://docs.mistral.ai/api/#tag/chat) through the OpenAI protocol | `VELA_MISTRAL_BASE`, `VELA_MISTRAL_KEY`, `VELA_MISTRAL_CA` |
+| `deepseek` | [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion) through the OpenAI protocol. Reasoning content is never returned. | `VELA_DEEPSEEK_BASE`, `VELA_DEEPSEEK_KEY`, `VELA_DEEPSEEK_CA` |
+| `anthropic` | [Messages](https://platform.claude.com/docs/en/api/messages/create), version `2023-06-01`, 4,096 output token default | `VELA_ANTHROPIC_BASE`, `VELA_ANTHROPIC_KEY`, `VELA_ANTHROPIC_CA` |
+| `gemini` | [generateContent, streamGenerateContent](https://ai.google.dev/api/generate-content) and [embedContent](https://ai.google.dev/api/embeddings) | `VELA_GEMINI_BASE`, `VELA_GEMINI_KEY`, `VELA_GEMINI_CA` |
 
-For example, use `https://api.anthropic.com/v1` for Anthropic or `https://generativelanguage.googleapis.com/v1beta` for Gemini. Choose models available to your deployment. Pass the Gemini model ID without a `models/` prefix. The following example accepts model IDs from trusted application code.
+For example, use `https://api.groq.com/openai/v1`, `https://api.mistral.ai/v1`, `https://api.deepseek.com/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta`. Choose models available to your deployment. Pass the Gemini model ID without a `models/` prefix. Other model IDs, such as Groq's `openai/gpt-oss-20b`, travel only in the JSON body. The native client sends each key only to its own base, as a bearer token, `x-api-key` or `x-goog-api-key`. AI requests accept only a `Content-Type` header, so application code cannot attach another credential. The following example accepts model IDs from trusted application code.
 
 ```vela
 answer = ai.promptWith("anthropic", primaryModel, input)?
@@ -246,7 +277,13 @@ answeringProvider = json.getString(reply, "provider")?
 answerText = json.getString(reply, "text")?
 ```
 
-As in the [Laravel Rust provider guide](https://laravel.com/rust/docs/ai), the application chooses the order. The two calls above are independent examples. `failover` validates 1–4 provider and model pairs in up to 4 KiB of JSON before sending anything. It returns JSON fields `provider`, `model` and `text`. Each attempt has its own 30-second limit. Only HTTP 408, 429, 500, 502, 503, 504 and 529 advance to the next entry. A transport or configuration error, failed authentication, malformed response or incomplete generation stops the chain. Grant access to every fallback deliberately. Each attempted provider can receive the entire prompt and charge for it.
+As in the [Laravel Rust provider guide](https://laravel.com/rust/docs/ai), the application chooses the order. The two calls above are independent examples. `failover` validates 1–4 provider and model pairs in up to 4 KiB of JSON before sending anything. It returns JSON fields `provider`, `model` and `text`. Each attempt has its own 30-second limit. Only HTTP 408, 429, 500, 502, 503, 504 and 529 advance to the next entry, plus 498 from `groq`, which reports that its flex tier is at capacity. A transport or configuration error, failed authentication, malformed response or incomplete generation stops the chain. Grant access to every fallback deliberately. Each attempted provider can receive the entire prompt and charge for it.
+
+**Response controls.** `ai.promptUsing(provider, model, input, options)`, `ai.failoverUsing(chain, input, options)` and `ai.streamUsing(provider, model, input, options, callback)` accept a JSON object with optional `maxTokens` (1–65536) and `temperature`. Temperature must be a plain decimal with up to four fractional digits. The range is 0–2, or 0–1 for `anthropic`. Empty text keeps provider defaults. Unknown fields, exponents and out-of-range values fail before any request. `failoverUsing` checks the controls against every entry first. The adapters send `max_completion_tokens` to `openai` and `groq`, `max_tokens` to `mistral`, `deepseek` and `anthropic`, and `generationConfig.maxOutputTokens` to `gemini`. A provider may enforce a narrower model limit.
+
+```vela
+answer = ai.promptUsing("groq", model, input, "{\"maxTokens\":256,\"temperature\":0.2}")?
+```
 
 ```vela
 ai.streamTo("gemini", model, input, fn[](piece) {
@@ -255,7 +292,14 @@ ai.streamTo("gemini", model, input, fn[](piece) {
 })?
 ```
 
-The callback receives visible text as it arrives. Returning a failed result closes the stream and passes the failure back to the caller. The reader checks provider completion markers and fails on premature EOF. A stream is never replayed to another provider. Structured output, embeddings and automatic model tool calls use the OpenAI-compatible profile. Tests use synthetic loopback HTTPS endpoints, so verify live model IDs, permissions and quotas before deployment.
+The callback receives visible text as it arrives. Returning a failed result closes the stream and passes the failure back to the caller. The reader checks provider completion markers and fails on premature EOF. OpenAI-protocol streams, including Groq, Mistral and DeepSeek, must send a `stop` finish reason followed by `[DONE]`. A usage-only event may come between them. An `error` event, another finish reason or a missing marker fails the call, even after partial text. A stream is never replayed to another provider.
+
+`ai.structuredWith(provider, model, input, schema)` uses the same schema rules as `structured`. `openai`, `groq` and `mistral` receive a strict `json_schema` response format. `gemini` receives `responseMimeType` `application/json` with `responseJsonSchema`. `anthropic` and `deepseek` fail before sending. `ai.embedWith(provider, model, input)` accepts `openai` (Embeddings) or `gemini`, which uses native `embedContent` and returns `embedding.values` as a nonempty JSON array of numbers. Automatic model tool calls use the `openai` profile. Tests use synthetic loopback HTTPS endpoints, so verify live model IDs, permissions and quotas before deployment.
+
+```vela
+counted = ai.structuredWith("gemini", model, "Count the islands", schema)?
+vector = ai.embedWith("gemini", "gemini-embedding-001", summary)?
+```
 
 ### Model tool calls
 
@@ -285,7 +329,7 @@ To register an application tool, edit `aiTools.parameters`, `aiTools.description
 
 ## Test doubles
 
-[testing.vel](../starter/testing.vel) enables request-local or command-local fakes only with `VELA_ENV=testing`. The built-in isolated web test runner selects this environment. Choose a service by name with `testing.fake(kind)`. Supported names are `queue`, `workflow`, `event`, `notification`, `mail`, `http` and `ai`. Restore one with `testing.restore(kind)`. Queue dispatch, workflow starts, event emission and outgoing message calls are recorded instead of persisted while faked. Use `testing.recorded(kind, name)` to read JSON records with name, target and payload. An empty name selects all calls. Use only synthetic payloads. The AI fake covers all three text providers. For a provider-specific reply, use `testing.serviceReply("ai", "POST", path, status, body)` with the exact path, such as `/messages` or `/models/demo-1:generateContent`.
+[testing.vel](../starter/testing.vel) enables request-local or command-local fakes only with `VELA_ENV=testing`. The built-in isolated web test runner selects this environment. Choose a service by name with `testing.fake(kind)`. Supported names are `queue`, `workflow`, `event`, `notification`, `mail`, `http` and `ai`. Restore one with `testing.restore(kind)`. Queue dispatch, workflow starts, event emission and outgoing message calls are recorded instead of persisted while faked. Use `testing.recorded(kind, name)` to read JSON records with name, target and payload. An empty name selects all calls. Use only synthetic payloads. The AI fake covers all six providers and needs no base or key. In production, fakes are refused. For a provider-specific reply, use `testing.serviceReply("ai", "POST", path, status, body)` with the exact path, such as `/messages`, `/models/demo-1:generateContent` or `/models/demo-1:embedContent`. `openai`, `groq`, `mistral` and `deepseek` share `/chat/completions`, so their replies are consumed in call order. Each recorded payload includes the model. A faked stream reply is an event-stream body and must still end with the provider's completion marker.
 
 ```vela
 testing.fake("queue")?
@@ -302,4 +346,4 @@ answer = ai.prompt("demo", "test")?
 
 ## Local verification
 
-From the repository root, run `python3 -B -m unittest discover -s packages/vela-web -p 'test_services*.py'`. The tests use disposable databases, synthetic credentials and loopback TLS fixtures. Set `VELA_TEST_REDIS_SERVER` to a trusted TLS-enabled `redis-server` executable to include the disposable Redis tests, including cross-volume workers, concurrent schedulers and recovery from an append-only log. No real mailbox, SMS, Slack or AI account is needed.
+From the repository root, run `python3 -B -m unittest discover -s packages/vela-web -p 'test_services*.py'`. The tests use disposable databases, synthetic credentials and loopback TLS fixtures. Set `VELA_TEST_REDIS_SERVER` to a trusted TLS-enabled `redis-server` executable to include the disposable Redis tests, including cross-volume workers, concurrent schedulers and recovery from an append-only log. Run `python3 -B packages/vela-web/test_mail_http.py` for the Resend and Postmark adapters, reply validation and failover against loopback TLS endpoints. No real mailbox, SMS, Slack, mail provider or AI account is needed.

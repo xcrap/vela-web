@@ -230,6 +230,10 @@ static int exchange(Worker *w, VWRequest *r, uint64_t deadline) {
             if (!VWStreamFrame(r, reply, deadline) || !put(w->fd, @{@"ok":@YES}, deadline)) return 500;
             continue;
         }
+        if (reply[@"responseTicket"]) {
+            if (!put(w->fd, VWResponseTicket(reply), deadline)) return 500;
+            continue;
+        }
         if (reply[@"tasks"]) {
             uint64_t end = now() + [reply[@"ms"] unsignedLongLongValue] * NSEC_PER_MSEC;
             NSDictionary *results = VWRunBatch(reply[@"tasks"], r.database, MIN(end, deadline));
@@ -282,7 +286,7 @@ int VWDispatch(VWRequest *request) {
     if (!error && [request.format isEqual:@"defer"]) {
         error = VWDeferred(request, deadline);
         if (error && VWInspect()) request.state[@"outcome"] = error == 504 ? @"Job timed out" :
-            error == 503 ? @"Job slots full" : @"Job failed";
+            error == 503 ? @"Job slots full" : error == 409 ? @"Cancelled or invalid ticket" : @"Job failed";
     }
     return error;
 }

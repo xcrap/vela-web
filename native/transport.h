@@ -28,6 +28,11 @@ void VWStopPool(void);
 int VWWorkerMain(void);
 int VWDispatch(VWRequest *request);
 int VWDeferred(VWRequest *request, uint64_t deadline);
+void VWDrainDeferred(void);
+NSDictionary *VWResponseTicket(NSDictionary *message);
+void VWEnterResponseHandler(unsigned int seconds);
+NSDictionary *VWRunDeferredTask(NSDictionary *task, NSString *database, uint64_t deadline,
+                                BOOL (^cancelled)(void));
 int VWCallHandler(VWRequest *request);
 uint64_t VWPublish(NSString *channel, NSString *message);
 uint64_t VWBroadcast(NSString *channel, NSString *message);

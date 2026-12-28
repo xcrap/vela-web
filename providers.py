@@ -1,8 +1,9 @@
-"""Install reviewed, offline providers and emit ordinary Vela registration calls."""
+"""Install reviewed providers and emit ordinary Vela registration calls."""
 
 import json
 from pathlib import Path
 import re
+import provider_remote
 import provider_services
 import updates
 
@@ -68,26 +69,30 @@ def ordered(selected):
     return result
 
 
-def solve(pool, selected, budget):
+def solve(pool, selected, budget, roots=None):
     budget[0] -= 1
     if budget[0] < 0:
         raise ValueError("Too many provider combinations. Pin exact versions.")
+    needed = set(pool if roots is None else roots)
     for item in selected.values():
         for key, rule in item["requires"].items():
+            needed.add(key)
             if key not in pool and key not in selected:
                 return None
             if key in selected and not accepts(selected[key]["version"], rule):
                 return None
-    if len(selected) == len(pool):
+    if not needed <= pool.keys():
+        return None
+    if needed <= selected.keys():
         if not provider_services.compatible(selected):
             return None
         try:
             return ordered(selected)
         except ValueError:
             return None
-    name = next(key for key in pool if key not in selected)
+    name = next(key for key in pool if key in needed and key not in selected)
     for value in sorted(pool[name], key=version, reverse=True):
-        result = solve(pool, {**selected, name: pool[name][value][0]}, budget)
+        result = solve(pool, {**selected, name: pool[name][value][0]}, budget, roots)
         if result is not None:
             return result
     return None
@@ -119,6 +124,10 @@ def read(app):
         name = item["provider"]
         if name in entries:
             raise ValueError(f"Duplicate provider in registry: {name}")
+        if "source" in value:
+            if "files" not in value:
+                raise ValueError(f"Missing files for locked remote provider: {name}")
+            item["source"] = provider_remote.provenance(value["source"])
         # Ownership is generated from installed paths, never a package claim.
         if "files" in value:
             paths = value["files"]
@@ -131,6 +140,9 @@ def read(app):
 
 
 def sources(directory, discover):
+    if isinstance(directory, provider_remote.Registry):
+        yield from directory.packages()
+        return
     paths = sorted(directory.glob("*/vela-web.json")) if discover else [directory / "vela-web.json"]
     if directory.is_symlink() or not paths or len(paths) > 128:
         raise ValueError("Use a local directory with 1 to 128 providers")
@@ -141,6 +153,8 @@ def sources(directory, discover):
 
 
 def files(root, name):
+    if isinstance(root, provider_remote.Bundle):
+        return root.files()
     if not (root / f"{name}.vel").is_file():
         raise ValueError(f"Provider module missing: {name}")
     result = {}
@@ -161,11 +175,18 @@ def metadata(chosen):
     return registry(chosen).encode(), (json.dumps(list(chosen.values()), indent=2) + "\n").encode()
 
 
-def install(app, directory, discover, pinned=None):
+def install(app, directory, discover, pinned=None, *, target=None, rule="*"):
+    migrations = updates.migration_inventory(app)
+    before = updates.content(app, updates.PROVIDERS)
+    previous = updates.content(app, "providers.json")
     installed = read(app)
+    if target in installed:
+        raise ValueError(f"Provider already exists: {target}")
     pool = {key: {} for key in installed}
     for item, root in sources(directory, discover):
         name, value = item["provider"], item["version"]
+        if "source" in item and (name in installed or (name == target and not accepts(value, rule))):
+            continue
         if pinned is not None and (name not in pinned or manifest(pinned[name]) != item):
             continue
         candidates = pool.setdefault(name, {})
@@ -176,16 +197,20 @@ def install(app, directory, discover, pinned=None):
         raise ValueError("Missing locked provider version")
     if installed and not (app / updates.PROVIDERS).exists():
         raise ValueError("Reinstall legacy providers in a clean app to create providers.lock")
-    if len(pool) > 128:
-        raise ValueError("Too many providers")
-    chosen = solve(pool, installed, [8192])
+    if target is not None and target not in pool:
+        raise ValueError(f"Provider {target} {rule} not found in registry")
+    if len(pool) == len(installed) and isinstance(directory, provider_remote.Registry):
+        raise ValueError("No new providers found in the index")
+    chosen = solve(pool, installed, [8192], {target} if target else None)
     if chosen is None:
         raise ValueError("Missing or incompatible provider requirements, service lifetimes or dependency cycle")
+    if len(chosen) > 128:
+        raise ValueError("Too many providers")
     index = app / "providers.vel"
     if index.is_symlink() or index.read_text() != registry(installed):
         raise ValueError("Refusing to overwrite custom providers.vel")
     plan = {}
-    latest = max((path.name for path in (app / "migrations").glob("*.sql")), default="")
+    latest = max(migrations, default="")
     for key, item in chosen.items():
         if key in installed:
             continue
@@ -203,10 +228,12 @@ def install(app, directory, discover, pinned=None):
             plan[dest] = data
     code, manifest_data = metadata(chosen)
     old, checksums = updates.provider_lock(app, plan, code, manifest_data)
+    if before != old:
+        raise ValueError("Provider lock changed while planning")
     changes = {str(dest.relative_to(app)): (None, data) for dest, data in plan.items()}
     changes["providers.vel"] = (registry(installed).encode(), code)
-    changes["providers.json"] = (updates.content(app, "providers.json"), manifest_data)
+    changes["providers.json"] = (previous, manifest_data)
     changes[updates.PROVIDERS] = (old, checksums)
-    updates.publish(app, changes)
+    updates.publish(app, changes, migrations=migrations)
     if pinned is None:
         print("Registered " + ", ".join(key for key in chosen if key not in installed))

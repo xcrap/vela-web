@@ -32,3 +32,27 @@ fn defer(name: string, payload: string, milliseconds: u64) -> web.Response {
     return web.Response(200, "defer", "", "{\"ms\":" + text(milliseconds) +
         ",\"task\":" + job(name, payload) + "}")
 }
+
+extern fn responseTicket(action: string, token: string) -> Result
+
+// Short-lived capabilities belong to one supervisor. Share them only with
+// callers already authorized to start and cancel this operation.
+fn ticket() -> Result {
+    return responseTicket("issue", "")
+}
+
+fn cancel(token: string) -> Result {
+    return responseTicket("cancel", token)
+}
+
+fn respond(name: string, payload: string, token: string, milliseconds: u64) -> web.Response {
+    if name == "" || name.len > 80 || payload.len > 16384 || milliseconds == 0 || milliseconds > 30000 {
+        return web.error(500, "Invalid async handler")
+    }
+    if token != "" && token.len != 36 { return web.error(409, "Invalid ticket") }
+    parsed = json.parse(payload)
+    if !parsed.ok { return web.error(500, "Invalid async payload") }
+    return web.Response(200, "defer", "", "{\"ms\":" + text(milliseconds) +
+        ",\"ticket\":" + json.quote(token) + ",\"task\":{\"kind\":\"handler\",\"name\":" +
+        json.quote(name) + ",\"input\":" + json.quote(payload) + "}}")
+}

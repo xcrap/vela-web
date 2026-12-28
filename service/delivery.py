@@ -13,9 +13,17 @@ import ssl
 import time
 from urllib.parse import urlencode, urlsplit
 
+from . import mail_http
+
+MAILBOX = r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+"
+
 
 class DeliveryError(Exception):
     """Retry only when the relay is known to have rejected the submission."""
+
+
+class SetupError(DeliveryError):
+    """The transport failed before anything was submitted. Mail may fail over to the next provider."""
 
 
 def tls(ca):
@@ -25,6 +33,40 @@ def tls(ca):
         return context
     except (OSError, ValueError):
         raise ValueError(f"Cannot initialize TLS. Check {ca}.") from None
+
+
+def https_url(var, default=""):
+    """Operator configuration chooses the destination. Neither payloads nor redirects do."""
+    try:
+        url = urlsplit(os.getenv(var) or default)
+        target = (url.path or "/") + ("?" + url.query if url.query else "")
+        if (url.scheme != "https" or not re.fullmatch(r"[a-z0-9._:-]+", url.hostname or "")
+                or url.username is not None or url.fragment or url.port == 0
+                or not re.fullmatch(r"[\x21-\x7e]+", target)):
+            raise ValueError()
+    except ValueError:
+        raise ValueError(f"Set {var} to an HTTPS endpoint without embedded credentials or a fragment") from None
+    return url.hostname, url.port or 443, target
+
+
+def post(endpoint, context, body, headers, limit=0):
+    """POST once. A failed connection sent nothing. Any later failure is ambiguous."""
+    host, port, target = endpoint
+    conn = http.client.HTTPSConnection(host, port, context=context, timeout=15)
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            raise SetupError("retry") from None
+        try:
+            conn.request("POST", target, body, headers)
+            response = conn.getresponse()
+            data = response.read(limit + 1) if limit and 200 <= response.status < 300 else b""
+        except (OSError, http.client.HTTPException):
+            raise DeliveryError("uncertain") from None
+        return response.status, data if len(data) <= limit else b""
+    finally:
+        conn.close()
 
 
 def smtp_sender():
@@ -37,7 +79,7 @@ def smtp_sender():
 
     def send(row):
         recipient = row["recipient"]
-        if not all(re.fullmatch(r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+", a) for a in (sender, recipient)):
+        if not all(re.fullmatch(MAILBOX, a) for a in (sender, recipient)):
             raise DeliveryError("failed")
         message = EmailMessage()
         message["From"], message["To"], message["Subject"] = sender, recipient, row["subject"]
@@ -58,7 +100,8 @@ def smtp_sender():
         except smtplib.SMTPResponseException as exc:
             raise DeliveryError("retry" if 400 <= exc.smtp_code < 500 else "failed") from None
         except OSError:
-            raise DeliveryError("uncertain" if submitted else "retry") from None
+            # A lost connection before MAIL FROM submitted nothing.
+            raise (DeliveryError("uncertain") if submitted else SetupError("retry")) from None
         finally:
             # Once DATA is accepted a lost QUIT reply must not cause another send.
             if smtp:
@@ -69,17 +112,53 @@ def smtp_sender():
     return send
 
 
+def provider_sender(name):
+    """Resend or Postmark over verified HTTPS. Configuration is checked before anything is sent."""
+    prefix, var = "VELA_" + name.upper(), mail_http.CREDENTIALS[name]
+    endpoint = https_url(prefix + "_URL", mail_http.ENDPOINTS[name])
+    key, sender = os.getenv(var, ""), os.getenv("VELA_MAIL_FROM", "")
+    stream = os.getenv("VELA_POSTMARK_STREAM") or "outbound"
+    if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+        raise ValueError(f"Set {var} to the provider credential without spaces")
+    if not re.fullmatch(MAILBOX, sender):
+        raise ValueError("Set VELA_MAIL_FROM to one plain ASCII mailbox")
+    if name == "postmark" and not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", stream):
+        raise ValueError("Set VELA_POSTMARK_STREAM to a message stream ID")
+    context = tls(prefix + "_CA")
+
+    def send(row):
+        headers, body = mail_http.request(name, row, sender, key, stream)
+        state = mail_http.outcome(name, *post(endpoint, context, body, headers, mail_http.REPLY_LIMIT))
+        if state != "sent":
+            raise DeliveryError(state)
+    return send
+
+
+def mail_sender():
+    """Try providers in the configured order. Fail over only while nothing can have been submitted."""
+    chain = [name.strip() for name in (os.getenv("VELA_MAIL_PROVIDERS") or "smtp").split(",")]
+    if len(set(chain)) < len(chain) or not set(chain) <= {"smtp", *mail_http.ENDPOINTS}:
+        raise ValueError("Set VELA_MAIL_PROVIDERS to distinct names from smtp, resend and postmark")
+    senders = [(name, smtp_sender() if name == "smtp" else provider_sender(name)) for name in chain]
+
+    def send(row):
+        if not re.fullmatch(MAILBOX, row["recipient"]):
+            raise DeliveryError("failed")
+        for index, (name, attempt) in enumerate(senders, 1):
+            try:
+                attempt(row)
+                return name
+            except SetupError:
+                print(f"Outbox {row['id']} mail {name} unreachable", flush=True)
+                if index == len(senders):
+                    raise
+    return send
+
+
 def webhook_sender(channel):
     """Accept an operator-supplied HTTPS endpoint. Neither payloads nor redirects choose the destination."""
     var = "VELA_SLACK_WEBHOOK" if channel == "slack" else "VELA_SMS_URL"
-    try:
-        endpoint = urlsplit(os.getenv(var, ""))
-        port = endpoint.port
-        if not endpoint.hostname or endpoint.scheme != "https" or endpoint.username is not None or endpoint.fragment:
-            raise ValueError()
-    except ValueError:
-        raise ValueError(f"Set {var} to an HTTPS endpoint without embedded credentials or a fragment") from None
-    path = (endpoint.path or "/") + ("?" + endpoint.query if endpoint.query else "")
+    endpoint = https_url(var)
     account, token, sender = (os.getenv("VELA_SMS_" + key) for key in ("ACCOUNT", "TOKEN", "FROM"))
     if channel == "sms" and (not sender or not token):
         raise ValueError("Set VELA_SMS_FROM and VELA_SMS_TOKEN")
@@ -99,24 +178,18 @@ def webhook_sender(channel):
         else:
             headers["Authorization"] = "Bearer " + token
             body = json.dumps({"from": sender, "to": row["recipient"], "body": text})
-        conn = http.client.HTTPSConnection(endpoint.hostname, port, context=context, timeout=15)
-        submitted = False
-        try:
-            conn.connect()
-            submitted = True
-            conn.request("POST", path, body.encode(), headers)
-            status = conn.getresponse().status
-            if status == 429:
-                raise DeliveryError("retry")
-            if status >= 500:
-                raise DeliveryError("uncertain")
-            if not 200 <= status < 300:
-                raise DeliveryError("failed")
-        except (OSError, http.client.HTTPException):
-            raise DeliveryError("uncertain" if submitted else "retry") from None
-        finally:
-            conn.close()
+        status = post(endpoint, context, body.encode(), headers)[0]
+        if status == 429:
+            raise DeliveryError("retry")
+        if status >= 500:
+            raise DeliveryError("uncertain")
+        if not 200 <= status < 300:
+            raise DeliveryError("failed")
     return send
+
+
+def channel_sender(channel):
+    return mail_sender() if channel == "mail" else webhook_sender(channel)
 
 
 def recover(db):
@@ -150,14 +223,15 @@ def claim(db, channel, number):
 
 def deliver(db, number=None, *, channel="mail", sender=None):
     if sender is None:
-        sender = smtp_sender() if channel == "mail" else webhook_sender(channel)
+        sender = channel_sender(channel)
     recover(db)
     row = claim(db, channel, number)
     if not row:
         return None
     attempt = row["attempts"] + 1
+    provider = None
     try:
-        sender(row)
+        provider = sender(row)
         state = "sent"
     except DeliveryError as exc:
         state = exc.args[0]
@@ -172,12 +246,12 @@ def deliver(db, number=None, *, channel="mail", sender=None):
             (state, min(600, 5 ** min(4, attempt)), state, row["id"], attempt))
         if not changed.rowcount:
             raise ValueError("Outbox lease expired. Reconcile this item with the relay.")
-    print(f"Outbox {row['id']} {channel} {state}", flush=True)
+    print(f"Outbox {row['id']} {channel} {state}" + (f" via {provider}" if provider else ""), flush=True)
     return state
 
 
 def worker(db, channel, limit, watch):
-    sender = smtp_sender() if channel == "mail" else webhook_sender(channel)
+    sender = channel_sender(channel)
     while True:
         failures = 0
         for _ in range(limit):

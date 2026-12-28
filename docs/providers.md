@@ -1,12 +1,12 @@
-# Local providers and the service container
+# Providers and the service container
 
-A provider can contain executable Vela code and SQL. Read the source and migration files in a local directory you trust. The commands below inspect local manifests and copy files. They never fetch packages or run installation scripts.
+A provider can contain executable Vela code and SQL. Review the code and migrations before you use them. A local directory keeps installation offline. A pinned HTTPS index lets a team distribute the same reviewed packages. Neither workflow runs install scripts.
 
 For [provider registration and configuration](development.md#providers-and-configuration), start with `package:new`, `package:add` or `package:discover`. Keep the installed files, generated `providers.vel`, `providers.json` and `providers.lock` together in version control.
 
 ## Typed services
 
-The [Laravel Rust service container](https://laravel.com/rust/docs/container) and [context](https://laravel.com/rust/docs/context) describe lazy services and request-local state. Vela generates ordinary, statically checked calls during local package installation. The compiler checks the factory arguments, results and handler types. Discovery reads manifests without loading provider code.
+The [Laravel Rust service container](https://laravel.com/rust/docs/container) and [context](https://laravel.com/rust/docs/context) describe lazy services and request-local state. Vela generates ordinary, statically checked calls during package installation. The compiler checks the factory arguments, results and handler types. Discovery reads manifests without loading provider code.
 
 Start with a worker-wide rate table and a request-specific price quote.
 
@@ -79,6 +79,52 @@ For an app with `billing` installed, point the updater at a directory containing
 The first update command prints the old and new versions, paths and SHA-256 digests of changed files, boot order and proposed lock digest. It leaves the app untouched. Review the files in the local directory and keep it unchanged until applying. The second command recalculates the plan from disk, stages the provider files, registry and lock together, then verifies installed checksums. The publisher restores replaced files if a write fails. Perform updates in a development checkout before deploying the rebuilt app.
 
 A new migration must sort after the app's existing SQL migrations, both on installation and during updates. The update command never runs migrations. Test the changes on a separate database, then use `./vela web migrate APP` when ready.
+
+## Publish an HTTPS catalog
+
+The [index builder](../provider_catalog.py) creates ordinary JSON files that can be served by a static HTTPS host. Start with one package directory or a parent containing one directory per package version.
+
+```sh
+./vela web package:new .build/team-catalog/rates --service Rates
+./vela web package:index .build/team-catalog -o .build/registry
+```
+
+Choose a new output directory. Review the files, then upload the digest-named objects first and `index.json` last. Keep existing objects available for applications pinned to older versions. The index command prints its SHA-256 digest. Give consumers that digest through a trusted channel, such as a reviewed deployment manifest. A digest from the same untrusted download provides no independent evidence of who approved the package.
+
+A bundle contains the normalized provider manifest and the supported UTF-8 module, view, language and migration files. Each object lives beside the index at `<sha256>.json`. Nothing in a manifest can redirect a download. The limits are 128 versions, a 1 MiB index, 256 files and 4 MiB per object, and 32 MiB of objects per catalog. Preserve the exact bytes when publishing.
+
+## Install from HTTPS
+
+Use the full URL to the index. Set `INDEX_SHA256` to the approved 64-character lowercase digest. Replace the example hostname and `APP` with the registry and application you use.
+
+```sh
+index=https://packages.example.org/web/index.json
+./vela web package:search "$index" --sha256 "$INDEX_SHA256"
+./vela web package:add APP "$index" --provider rates --version '^1.0.0' --sha256 "$INDEX_SHA256"
+./vela web package:list APP
+./vela web package:verify APP
+```
+
+`package:search` lists provider names, versions and object digests without downloading packages. `package:add` selects the named provider and its transitive dependencies, trying newer compatible versions first. Omit `--version` to consider every version. This option filters the initial selection only. It does not constrain a later explicit update. Existing dependencies stay pinned during installation. To register every new provider from a curated catalog, use `./vela web package:discover APP "$index" --sha256 "$INDEX_SHA256"`.
+
+The [download client](../provider_remote.py) uses verified HTTPS. For a private CA, add `--ca-file PATH` to each network command. The URL must have a plain path with no credentials, query, fragment or percent escapes. Redirects and compressed responses are rejected. The client checks the index digest before selecting versions and each object digest before reading its files. The app changes only after every selected package passes validation. A provider can execute code when the application runs. Review your app diff before compiling or running migrations.
+
+## Update and restore HTTPS packages
+
+Keep the exact URL recorded in `providers.json` and supply the reviewed digest of the new index in `NEXT_SHA256`.
+
+```sh
+./vela web package:update APP "$index" --sha256 "$NEXT_SHA256"
+./vela web package:update APP "$index" --sha256 "$NEXT_SHA256" --apply
+./vela web package:restore APP "$index"
+./vela web package:verify APP
+```
+
+The first command previews changed paths and hashes. The second applies the same pinned catalog after checking local files and migration history. An update from one URL cannot replace a local provider or one from a different URL. Install any new dependencies separately before upgrading.
+
+Restore reads the locked index URL and object digests in `providers.json`, whose checksum is in `providers.lock`. It only fetches objects needed to repair missing files at the URL you explicitly supply. This works even after the index changes or disappears. For mixed sources, restore from each relevant URL or local directory and finish with the offline `package:verify` command. Recover a damaged or missing registry and lock from version control first. The [HTTPS tests](../test_provider_remote.py) exercise this workflow with a private test CA and loopback server.
+
+An app can accumulate locked objects across multiple releases of the same catalog. If a repair would exceed the download limit, run `./vela web package:restore APP "$index" --provider rates` to fetch only the missing files for that locked provider. Repeat for other names from `package:list` and finish with `package:verify`. The filtered repair does not download dependencies or select new versions.
 
 ## Update related providers together
 

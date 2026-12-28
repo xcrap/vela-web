@@ -209,14 +209,19 @@ The implementation follows [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238.htm
 
 ## Provider sign-in
 
-The [provider routes](../starter/authProviders.vel) support `google`, `github`, `microsoft` and `custom`. Register the exact callback URI at your provider. For example, use `https://notes.example.org/auth/oauth/github/callback` for a deployment with origin `https://notes.example.org`. Set `VELA_OAUTH_GITHUB_CLIENT_ID` and `VELA_OAUTH_GITHUB_CLIENT_SECRET` on the server. Substitute the uppercase provider name for other providers. A missing configuration disables that provider.
+The [provider routes](../starter/authProviders.vel) support `google`, `github`, `microsoft`, `gitlab`, `discord`, `linkedin` and `custom`. Register the exact callback URI at your provider. For example, use `https://notes.example.org/auth/oauth/github/callback` for a deployment with origin `https://notes.example.org`. Set `VELA_OAUTH_GITHUB_CLIENT_ID` and `VELA_OAUTH_GITHUB_CLIENT_SECRET` on the server. Substitute the uppercase provider name for other providers. A missing configuration disables that provider.
 
-| Provider | Identity source | Scope |
-| --- | --- | --- |
-| [Google](https://developers.google.com/identity/openid-connect/openid-connect) | UserInfo `sub` | `openid profile` |
-| [GitHub](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) | Authenticated user `id` | `read:user` |
-| [Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) | [Graph user](https://learn.microsoft.com/en-us/graph/api/user-get) `id` | `User.Read` |
-| Custom | UserInfo `sub` | `openid profile` |
+| Provider | Identity source | Subject type | Scope | PKCE |
+| --- | --- | --- | --- | --- |
+| [Google](https://developers.google.com/identity/openid-connect/openid-connect) | UserInfo `sub` | String | `openid profile` | S256 |
+| [GitHub](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) | Authenticated user `id` | Positive integer | `read:user` | S256 |
+| [Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) | [Graph user](https://learn.microsoft.com/en-us/graph/api/user-get) `id` | String | `User.Read` | S256 |
+| [GitLab](https://docs.gitlab.com/api/oauth2/) | [Current user](https://docs.gitlab.com/api/users/) `id` on gitlab.com | Positive integer | `read_user` | S256 |
+| [Discord](https://discord.com/developers/docs/topics/oauth2) | [Current user](https://discord.com/developers/docs/resources/user) `id` | Decimal snowflake string | `identify` | S256 |
+| [LinkedIn](https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2) | OpenID UserInfo `sub` | String | `openid profile` | None |
+| Custom | UserInfo `sub` | String | `openid profile` | S256 |
+
+Each built-in provider accepts only the JSON type listed for its subject. A GitLab `"42"` or a Discord numeric `42` fails with 502 rather than matching a linked `42`. Integer IDs must be JSON integers from 1 to 2<sup>53</sup> − 1 and are stored as decimal text. Snowflakes are decimal strings without a leading zero. LinkedIn's web authorization code flow doesn't offer PKCE, so the one-time state and the client secret in the token request bind its callback. The built-in endpoints are fixed. Setting `VELA_OAUTH_GITLAB_URL` or another built-in provider's URL disables that provider. Only `VELA_ENV=testing` accepts a loopback HTTP origin, which keeps the vendor's paths, scope and subject type. For self-managed GitLab, use a named provider as described below.
 
 The browser shows only configured providers. Choose **Connect** on the security page, confirm the account password and continue to the provider. On the next visit, use the same provider from the sign-in page. HTML callbacks redirect to the account, second-factor challenge or registration form. JSON clients receive the callback status directly.
 
@@ -236,13 +241,15 @@ export VELA_OAUTH_CAMPUS_SCOPE=profile:read
 
 The profile field must hold a stable nonempty ASCII identifier. Never use an email or display name for this field. Paths stay on the configured origin. No client input chooses the host.
 
+Listing `gitlab`, `discord` or `linkedin` in `VELA_OAUTH_PROVIDERS` keeps the named configuration in place of the built-in provider. It reads that provider's URL, path, subject and scope settings, and existing links keep the `gitlab:https://gitlab.example.org` namespace. Remove the name from the list to use the built-in provider. Built-in identities use a separate namespace, so link the account again.
+
 ### Existing accounts
 
 1. Sign in to an existing account. Send `POST /auth/oauth/{provider}/link` with the current password and CSRF token. Navigate the same browser to the returned `url`. The provider returns to `GET /auth/oauth/{provider}/callback`. A successful link rotates the cookie. Each account can link one identity per provider.
 2. To sign in later, obtain a guest cookie and CSRF token. Send `POST /auth/oauth/{provider}/start`, then navigate to the returned `url`. The JSON callback returns 200 with a signed-in cookie or 202 requiring the authenticator challenge. Unknown provider identities cannot create accounts or merge by email.
 3. To remove the link, send `POST /auth/oauth/{provider}/unlink` with the current browser session, password and CSRF token. This revokes other sessions, personal tokens and pending login challenges. Revoke provider-side consent separately.
 
-Only the latest authorization attempt in one browser is active. Its state is bound to the session and provider, expires after five minutes and is consumed before exchange. The server uses [PKCE S256](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html), fetches the profile directly and discards access tokens. Exclude callback query strings from proxy logs. The automated tests exercise a synthetic loopback provider. They do not certify live vendor configuration. See [Laravel Rust social login](https://laravel.com/rust/docs/social-login).
+Only the latest authorization attempt in one browser is active. Its state is bound to the session and provider, expires after five minutes and is consumed before exchange. The server uses [PKCE S256](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html) wherever the table lists it, fetches the profile directly and discards access tokens. Exclude callback query strings from proxy logs. The automated tests exercise synthetic loopback providers, including fixtures that mirror the GitLab, Discord and LinkedIn paths and profile shapes. They do not certify live vendor configuration. See [Laravel Rust social login](https://laravel.com/rust/docs/social-login).
 
 ### Optional provider registration
 

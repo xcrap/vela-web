@@ -9,6 +9,7 @@ import account
 import auth
 import controller
 import jobs
+import handlers
 import middleware
 import router
 import routes
@@ -95,6 +96,11 @@ fn main() {
     }
     if arg(1) == "--job" {
         print(jobs.run(arg(4), arg(2), arg(3))?)
+        return
+    }
+    if arg(1) == "--handler-stdin" {
+        response = handlers.run(arg(4), arg(2), services.jobInput()?)?
+        print(handlers.encode(response))
         return
     }
     if arg(1) == "--job-stdin" {

@@ -68,7 +68,7 @@ def adapters(work, compiler):
         yield dest
 
 
-def compile_app(app, program):
+def compile_app(app, program, *, instrumented=False):
     app = Path(app).resolve()
     program = Path(program).absolute()
     if program.is_symlink() or (app / "storage").resolve() in program.resolve().parents:
@@ -93,12 +93,17 @@ def compile_app(app, program):
         # per request, or exactly once for a command such as --routes.
         with tempfile.TemporaryDirectory(dir=program.parent) as output:
             executable = Path(output) / "web"
+            objects = list(adapters(work, compiler))
+            if instrumented:
+                counters = work / "coverage.o"
+                subprocess.run(["cc", "-O2", "-c", HERE / "coverage/hits.c", "-o", counters], check=True)
+                objects.append(counters)
             if sys.platform == "linux":
                 import linux_build
-                linux_build.link(asm, list(adapters(work, compiler)), executable, work,
+                linux_build.link(asm, objects, executable, work,
                                  include_dir(compiler), NATIVE, SCRATCH / "web-objects")
             else:
-                subprocess.run([CC[0], "-arch", "arm64", asm, *adapters(work, compiler),
+                subprocess.run([CC[0], "-arch", "arm64", asm, *objects,
                                 "-framework", "Foundation", "-framework", "CoreImage",
                                 "-framework", "CoreGraphics", "-framework", "Security",
                                 "-lcurl", "-lsqlite3", "-Wl,-e,_vw_server_main",

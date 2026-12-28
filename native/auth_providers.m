@@ -2,13 +2,19 @@
 #import "transport.h"
 #import <curl/curl.h>
 
-static NSArray<NSString *> *names(void) {
-    NSMutableOrderedSet *configured = [NSMutableOrderedSet orderedSetWithArray:
-        @[@"google", @"github", @"microsoft", @"custom"]];
+static NSArray<NSString *> *listed(void) {
+    NSMutableArray *named = [NSMutableArray array];
     NSString *extra = NSProcessInfo.processInfo.environment[@"VELA_OAUTH_PROVIDERS"];
     for (NSString *name in [extra componentsSeparatedByString:@","]) {
-        if (VWMatch(name, @"[a-z][a-z0-9_]{0,30}")) [configured addObject:name];
+        if (VWMatch(name, @"[a-z][a-z0-9_]{0,30}")) [named addObject:name];
     }
+    return named;
+}
+
+static NSArray<NSString *> *names(void) {
+    NSMutableOrderedSet *configured = [NSMutableOrderedSet orderedSetWithArray:
+        @[@"google", @"github", @"microsoft", @"gitlab", @"discord", @"linkedin", @"custom"]];
+    [configured addObjectsFromArray:listed()];
     return configured.array;
 }
 
@@ -18,30 +24,74 @@ static BOOL validPath(NSString *path) {
     return ![parts containsObject:@"."] && ![parts containsObject:@".."];
 }
 
+// Pinned vendor endpoints. "kind" is the documented JSON type of the stable
+// account ID: a positive integer, a decimal snowflake string or opaque text.
+// LinkedIn's web flow has no PKCE, so state and the client secret bind it.
+static NSDictionary *vendor(NSString *provider) {
+    static NSDictionary *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"google":@{@"authorize":@"https://accounts.google.com/o/oauth2/v2/auth",
+                        @"token":@"https://oauth2.googleapis.com/token",
+                        @"profile":@"https://openidconnect.googleapis.com/v1/userinfo",
+                        @"subject":@"sub", @"kind":@"text", @"scope":@"openid profile", @"label":@"Google"},
+            @"github":@{@"authorize":@"https://github.com/login/oauth/authorize",
+                        @"token":@"https://github.com/login/oauth/access_token",
+                        @"profile":@"https://api.github.com/user",
+                        @"subject":@"id", @"kind":@"integer", @"scope":@"read:user", @"label":@"GitHub"},
+            @"microsoft":@{@"authorize":@"https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                           @"token":@"https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                           @"profile":@"https://graph.microsoft.com/v1.0/me",
+                           @"subject":@"id", @"kind":@"text", @"scope":@"User.Read", @"label":@"Microsoft"},
+            @"gitlab":@{@"authorize":@"https://gitlab.com/oauth/authorize",
+                        @"token":@"https://gitlab.com/oauth/token",
+                        @"profile":@"https://gitlab.com/api/v4/user",
+                        @"subject":@"id", @"kind":@"integer", @"scope":@"read_user", @"label":@"GitLab"},
+            @"discord":@{@"authorize":@"https://discord.com/oauth2/authorize",
+                         @"token":@"https://discord.com/api/v10/oauth2/token",
+                         @"profile":@"https://discord.com/api/v10/users/@me",
+                         @"subject":@"id", @"kind":@"snowflake", @"scope":@"identify", @"label":@"Discord"},
+            @"linkedin":@{@"authorize":@"https://www.linkedin.com/oauth/v2/authorization",
+                          @"token":@"https://www.linkedin.com/oauth/v2/accessToken",
+                          @"profile":@"https://api.linkedin.com/v2/userinfo",
+                          @"subject":@"sub", @"kind":@"text", @"scope":@"openid profile",
+                          @"label":@"LinkedIn", @"pkce":@NO},
+        };
+    });
+    return table[provider];
+}
+
+// Only the isolated test fixture may move a vendor, and only to loopback.
+// Paths, scope and subject typing stay pinned. Any other URL setting disables
+// the provider instead of sending its client secret to an unintended host.
+static NSDictionary *relocate(NSDictionary *pinned, NSString *base, BOOL loopback) {
+    if (!base.length) return pinned;
+    if (!loopback) return nil;
+    NSMutableDictionary *local = [pinned mutableCopy];
+    for (NSString *key in @[@"authorize", @"token", @"profile"]) {
+        NSString *url = pinned[key];
+        NSUInteger path = [url rangeOfString:@"/" options:0 range:NSMakeRange(8, url.length - 8)].location;
+        local[key] = [base stringByAppendingString:[url substringFromIndex:path]];
+    }
+    return local;
+}
+
 // Credentials and provider hosts come from trusted startup configuration.
 // Restrict custom HTTP endpoints to the isolated loopback test fixture.
 static NSDictionary *endpoints(NSString *provider) {
-    if ([provider isEqual:@"google"])
-        return @{@"authorize":@"https://accounts.google.com/o/oauth2/v2/auth",
-                 @"token":@"https://oauth2.googleapis.com/token",
-                 @"profile":@"https://openidconnect.googleapis.com/v1/userinfo",
-                 @"subject":@"sub", @"scope":@"openid profile"};
-    if ([provider isEqual:@"github"])
-        return @{@"authorize":@"https://github.com/login/oauth/authorize",
-                 @"token":@"https://github.com/login/oauth/access_token",
-                 @"profile":@"https://api.github.com/user",
-                 @"subject":@"id", @"scope":@"read:user"};
-    if ([provider isEqual:@"microsoft"])
-        return @{@"authorize":@"https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-                 @"token":@"https://login.microsoftonline.com/common/oauth2/v2.0/token",
-                 @"profile":@"https://graph.microsoft.com/v1.0/me",
-                 @"subject":@"id", @"scope":@"User.Read"};
-    if (![names() containsObject:provider]) return nil;
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSString *prefix = [@"VELA_OAUTH_" stringByAppendingString:provider.uppercaseString];
     NSString *base = env[[prefix stringByAppendingString:@"_URL"]];
     BOOL loopback = [env[@"VELA_ENV"] isEqual:@"testing"] &&
                     VWMatch(base, @"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}");
+    // Names listed in VELA_OAUTH_PROVIDERS before GitLab, Discord and LinkedIn
+    // became built in keep their configured origin, mapping and namespace.
+    BOOL named = [@[@"gitlab", @"discord", @"linkedin"] containsObject:provider] &&
+                 [listed() containsObject:provider];
+    NSDictionary *pinned = named ? nil : vendor(provider);
+    if (pinned) return relocate(pinned, base, loopback);
+    if (![names() containsObject:provider]) return nil;
     if (!loopback && !VWMatch(base, @"https://[a-z0-9.-]+(?::[0-9]{1,5})?")) return nil;
     NSString *authorize = env[[prefix stringByAppendingString:@"_AUTHORIZE_PATH"]] ?: @"/authorize";
     NSString *token = env[[prefix stringByAppendingString:@"_TOKEN_PATH"]] ?: @"/token";
@@ -80,7 +130,7 @@ const char *vx_ext_authProviderList(const char *csrf) {
     for (NSString *name in names()) {
         NSDictionary *provider = VAProvider(name);
         if (!provider) continue;
-        NSString *label = [name isEqual:@"github"] ? @"GitHub" : name.capitalizedString;
+        NSString *label = provider[@"label"] ?: name.capitalizedString;
         [issuers addObject:provider[@"provider"]];
         [providers addObject:[@{@"name":name, @"label":label, @"csrf":@(csrf), @"linked":@NO} mutableCopy]];
     }
@@ -112,15 +162,22 @@ static NSString *form(NSDictionary *fields) {
     return [parts componentsJoinedByString:@"&"];
 }
 
+static BOOL pkce(NSDictionary *config) {
+    return ![config[@"pkce"] isEqual:@NO];
+}
+
 NSString *VAAuthorize(NSDictionary *config, NSString *state, NSString *verifier) {
-    NSString *challenge = [VADigest(verifier) base64EncodedStringWithOptions:0];
-    challenge = [challenge stringByReplacingOccurrencesOfString:@"+" withString:@"-"];
-    challenge = [challenge stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-    challenge = [challenge stringByReplacingOccurrencesOfString:@"=" withString:@""];
-    NSString *params = form(@{@"response_type":@"code", @"client_id":config[@"client_id"],
-                              @"redirect_uri":config[@"redirect_uri"], @"scope":config[@"scope"],
-                              @"state":state, @"code_challenge":challenge, @"code_challenge_method":@"S256"});
-    return [NSString stringWithFormat:@"%@?%@", config[@"authorize"], params];
+    NSMutableDictionary *fields = [@{@"response_type":@"code", @"client_id":config[@"client_id"],
+                                     @"redirect_uri":config[@"redirect_uri"], @"scope":config[@"scope"],
+                                     @"state":state} mutableCopy];
+    if (pkce(config)) {
+        NSString *challenge = [VADigest(verifier) base64EncodedStringWithOptions:0];
+        challenge = [challenge stringByReplacingOccurrencesOfString:@"+" withString:@"-"];
+        challenge = [challenge stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+        fields[@"code_challenge"] = [challenge stringByReplacingOccurrencesOfString:@"=" withString:@""];
+        fields[@"code_challenge_method"] = @"S256";
+    }
+    return [NSString stringWithFormat:@"%@?%@", config[@"authorize"], form(fields)];
 }
 
 static size_t append(char *bytes, size_t unit, size_t count, void *target) {
@@ -168,22 +225,34 @@ static NSDictionary *fetch(NSString *url, NSString *body, NSString *access) {
     return [result isKindOfClass:NSDictionary.class] ? result : nil;
 }
 
+// Each vendor documents one JSON type for its account ID. Other types are
+// refused rather than coerced, so a changed profile shape cannot alias users.
+// Integers stay within 2^53 - 1, where every JSON parser keeps them exact.
+static NSString *subject(NSDictionary *profile, NSDictionary *config) {
+    id value = profile[config[@"subject"]];
+    NSString *kind = config[@"kind"];
+    if ([kind isEqual:@"integer"]) {
+        if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+            CFNumberIsFloatType((__bridge CFNumberRef)value)) return nil;
+        long long number = [value longLongValue];
+        NSString *text = [value stringValue];
+        return number > 0 && number <= 9007199254740991LL && [text isEqual:@(number).stringValue] ? text : nil;
+    }
+    if (![value isKindOfClass:NSString.class] || [value length] > 255) return nil;
+    if ([kind isEqual:@"snowflake"]) return VWMatch(value, @"[1-9][0-9]{0,19}") ? value : nil;
+    return VWMatch(value, @"[!-~]+") ? value : nil;
+}
+
 NSString *VAExchange(NSDictionary *config, NSString *code, NSString *verifier) {
-    NSString *body = form(@{@"grant_type":@"authorization_code", @"code":code, @"code_verifier":verifier,
-                            @"redirect_uri":config[@"redirect_uri"], @"client_id":config[@"client_id"],
-                            @"client_secret":config[@"client_secret"]});
-    NSDictionary *reply = fetch(config[@"token"], body, nil);
+    NSMutableDictionary *fields = [@{@"grant_type":@"authorization_code", @"code":code,
+                                     @"redirect_uri":config[@"redirect_uri"], @"client_id":config[@"client_id"],
+                                     @"client_secret":config[@"client_secret"]} mutableCopy];
+    if (pkce(config)) fields[@"code_verifier"] = verifier;
+    NSDictionary *reply = fetch(config[@"token"], form(fields), nil);
     NSString *access = reply[@"access_token"];
     NSString *type = reply[@"token_type"];
     if (![type isKindOfClass:NSString.class] || ![type.lowercaseString isEqual:@"bearer"]) return nil;
     if (reply[@"error"] || ![access isKindOfClass:NSString.class] || access.length > 8192 ||
         !VWMatch(access, @"[A-Za-z0-9._~+/-]+=*")) return nil;
-    NSDictionary *profile = fetch(config[@"profile"], nil, access);
-    id sub = profile[config[@"subject"]];
-    if ([config[@"provider"] isEqual:@"github"] && [sub isKindOfClass:NSNumber.class]) {
-        if (CFGetTypeID((__bridge CFTypeRef)sub) == CFBooleanGetTypeID()) return nil;
-        sub = [sub stringValue];
-        if (!VWMatch(sub, @"[1-9][0-9]*")) return nil;
-    }
-    return [sub isKindOfClass:NSString.class] && [sub length] <= 255 && VWMatch(sub, @"[!-~]+") ? sub : nil;
+    return subject(fetch(config[@"profile"], nil, access), config);
 }

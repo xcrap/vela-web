@@ -1,0 +1,14 @@
+extern fn webTestHit(index: u64)
+
+// The test expression can return early through ?. Count its source line
+// independently of the two outcomes of a completed predicate.
+fn enter(index: u64) -> bool {
+    webTestHit(index)
+    return true
+}
+
+fn branch(index: u64, taken: bool) -> bool {
+    if taken { webTestHit(index) }
+    else { webTestHit(index + 1) }
+    return taken
+}

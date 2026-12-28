@@ -8,11 +8,13 @@ from urllib.parse import urlsplit
 
 
 @contextmanager
-def local_server(app, program, database, port=0, *, isolated=False):
+def local_server(app, program, database, port=0, *, isolated=False, counters=None):
     env = os.environ.copy()
     if isolated:
         env = {k: v for k, v in env.items() if not k.startswith("VELA_")}
         env["VELA_ENV"] = "testing"
+        if counters:
+            env["VELA_WEB_HITS"] = str(counters)
     with subprocess.Popen([program, "--serve", str(port), database], cwd=app, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as host:
         try:

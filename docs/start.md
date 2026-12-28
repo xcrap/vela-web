@@ -95,4 +95,4 @@ Run `./vela web test notes` in a second terminal. The test runner uses its own t
 | [view.vel](../starter/view.vel) | Prepare data for [HTML templates](../starter/views/) |
 | [tests.json](../starter/tests.json) | Exercise the app through its HTTP interface |
 
-Use [the CLI reference](commands.md) to generate another resource. When you need a release, review the [deployment guide](deployment.md) and its worker limits first.
+Try the [reading time package](registry.md) from the public catalog or use [the CLI reference](commands.md) to generate another resource. When you need a release, review the [deployment guide](deployment.md) and its worker limits first.

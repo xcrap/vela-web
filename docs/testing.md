@@ -131,6 +131,23 @@ Coverage measures the fraction of declared method and path pairs matched by the 
 
 In testing mode the router reports the final matched pattern in `X-Vela-Test-Route`. Custom handlers can call `router.routeMatched(method, pattern)` after a match. Pass the effective method after any form override. The older `router.inspectRoute(pattern)` uses the incoming HTTP method. Earlier scaffolds need the current router hook. The report includes per-file status and match counts, total and covered operations, percentage, and each declared method and path with its hit count. It omits concrete request paths, inputs and cookies. Supply a new output file. The report is written even when the floor fails. `--min-coverage` accepts a percentage from 0 to 100 and checks the unrounded fraction. Route coverage does not measure source lines or branches.
 
+## Source coverage
+
+Use the full framework suite to measure Vela code across HTTP workers and isolated handlers. Select one or more imported modules by app-relative filename. Without a filter, the report includes all reachable app modules, including generated providers and installed packages. The standard library and native host are outside this report.
+
+```sh
+./vela web suite "$app" --jobs 2 --source-file main.vel --source-file controller.vel \
+  --source-coverage .build/source.json --lcov .build/web.info
+```
+
+Use a new file for each output. To enforce a floor in CI, add `--min-lines 70` or `--min-branches 60`. The runner writes the reports even if a floor fails. Thresholds use the exact fractions. A positive branch threshold fails if the selected files contain no measured decisions. Use `--coverage` and `--min-coverage` independently for the route inventory.
+
+* A line counts when a statement starting on it executes. Blank lines, comments, declarations and continuation lines have no probes. If several statements share a line, the report gives the largest statement count on that line.
+* Each `if`, `else if` and `while` condition has a true and a false outcome. The report includes the column so two decisions on the same line remain distinct. A failed `?` in a condition reaches its line without completing either outcome. Loop iteration in `for`, short-circuit operands and error propagation have no separate branch counters.
+* The JSON report groups line counts and branch hits by filename. The LCOV report uses paths relative to the app directory. The inventory command never contributes hits.
+
+The suite reads the checked module graph, uses the matching Vela parser to locate statements and builds a temporary instrumented copy. Test processes update shared counters as they run. The counters include work completed before an unexpected exit. Source coverage requires Rust and the matching compiler sources in the checkout. The normal build and release commands leave probes out of the executable. See the [regression tests](../test_source_coverage.py) and [package walkthrough](registry.md).
+
 ## Browser checks
 
 Use Node with Playwright and its Chromium executable already installed. Make the `playwright` package available in your application or through `NODE_PATH`. Set `VELA_TEST_CHROMIUM` to use a compatible local executable. Browser checks are opt-in. The [browser runner](../suite_browser.cjs) uses a fresh browser context with a 375 × 720 viewport, blocks cross-origin requests, disables service workers and closes WebSockets. Continue to use trusted application code and synthetic data.
