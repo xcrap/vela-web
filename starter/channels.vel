@@ -1,0 +1,39 @@
+import auth
+import json
+import web
+
+extern fn channelsEnabled(key: string) -> u64
+extern fn channelsSign(socket: string, name: string, member: string) -> Result
+
+fn connect(key: string) -> web.Response {
+    if key == "" || channelsEnabled(key) == 0 { return web.error(404, "Not found") }
+    if web.query("protocol") != "7" { return web.error(400, "Expected protocol 7") }
+    return web.Response(101, "channels", "", "connected")
+}
+
+// The application explicitly chooses which users may subscribe to each room.
+// A presence member ID always comes from the authenticated account.
+fn authorize(request: web.Request) -> web.Response {
+    if channelsEnabled("") == 0 { return web.error(404, "Not found") }
+    if !auth.authenticated(request) { return web.error(403, "Sign in required") }
+    room = json.getString(request.body, "channel_name")
+    socket = json.getString(request.body, "socket_id")
+    if !room.ok || !socket.ok { return web.error(422, "Invalid subscription") }
+    if room.value != "private-team" && room.value != "presence-team" {
+        return web.error(403, "Channel unavailable")
+    }
+    user = auth.user()
+    if !user.ok { return web.error(403, "Sign in required") }
+    id = json.get(user.value, "id")
+    if !id.ok { return web.error(403, "Unknown member") }
+    reply = channelsSign(socket.value, room.value, id.value)
+    if !reply.ok { return web.error(422, "Invalid subscription") }
+    return web.data(200, reply.value)
+}
+
+fn send(room: string, event: string, data: string) -> Result {
+    if channelsEnabled("") == 0 { return failure("Channels unavailable") }
+    json.parse(data)?
+    return web.publish("pusher:" + room, "{\"event\":" + json.quote(event) +
+        ",\"channel\":" + json.quote(room) + ",\"data\":" + json.quote(data) + "}")
+}

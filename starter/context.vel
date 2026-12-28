@@ -1,0 +1,23 @@
+import web
+
+extern fn service(name: string, value: string, set: u64) -> Result
+extern fn configValue(name: string, fallback: string) -> string
+extern fn recordEvent(name: string)
+extern fn clientAddress() -> string
+extern fn rateWindow(key: string, attempts: u64, seconds: u64) -> Result
+
+// Request-scoped bindings let providers supply a value once before dispatch.
+fn bind(name: string, value: string) -> Result {
+    return service(name, value, 1)
+}
+
+fn resolve(name: string) -> Result {
+    return service(name, "", 0)
+}
+
+fn throttle(key: string, attempts: u64, seconds: u64) -> web.Response {
+    result = rateWindow(key, attempts, seconds)
+    if !result.ok { return web.error(503, "Rate limit unavailable") }
+    if result.value == "wait" { return web.error(429, "Too many requests") }
+    return web.Response(0, "", "", "")
+}

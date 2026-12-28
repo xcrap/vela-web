@@ -1,0 +1,74 @@
+import authProviders
+import authPages
+import auth
+import json
+import router
+import storage
+import template
+import uploads
+import view
+import web
+
+fn page(join: bool) -> Result {
+    token = auth.csrf()
+    if token == "" { return failure("Session unavailable") }
+    data = "{\"csrf\":" + json.quote(token)
+    identity = auth.user()
+    if identity.ok {
+        id = json.get(identity.value, "id")?
+        email = json.getString(identity.value, "email")?
+        files = storage.storedFiles(id)?
+        data = data + ",\"email\":" + json.quote(email) + ",\"files\":" + files + "}"
+        return success(view.page("Private files", template.view("files", data)?))
+    }
+    providers = "[]"
+    if !join || authProviders.canEnroll() { providers = authProviders.providers(token) }
+    data = data + ",\"providers\":" + providers
+    notice = auth.get("account.notice")
+    data = data + ",\"notice\":" + json.quote(notice.value)
+    if !join && web.registration() { data = data + ",\"register\":true" } else { data = data + ",\"register\":false" }
+    if join {
+        data = data + ",\"join\":true}"
+    } else {
+        data = data + ",\"join\":false}"
+    }
+    return success(view.page("Account", template.view("login", data)?))
+}
+
+fn show(join: bool) -> web.Response {
+    result = page(join)
+    if !result.ok { return web.error(500, "Could not load account") }
+    return web.html(200, result.value)
+}
+
+fn finish(result: web.Response) -> web.Response {
+    if result.status == 202 { return authPages.challenge("", 200) }
+    if result.status < 400 { return web.redirect("/account") }
+    problem = json.getString(result.body, "error")
+    return web.html(result.status, view.page("Account", "<h1>Account</h1><p>" +
+        escapeHtml(problem.value) + "</p><a href='/account'>Back to account</a>"))
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    r = router.start(request)
+    r = router.get(r, "/account")
+    if r.matched { return show(false) }
+    r = router.get(r, "/account/register")
+    if r.matched && web.registration() { return show(true) }
+    r = router.post(r, "/account/register")
+    if r.matched { return finish(auth.signIn(request, 1)) }
+    r = router.post(r, "/account/login")
+    if r.matched { return finish(auth.signIn(request, 0)) }
+    r = router.post(r, "/account/logout")
+    if r.matched { return finish(auth.signOut(request)) }
+    r = router.post(r, "/account/upload")
+    if r.matched { return finish(uploads.create()) }
+    r = router.post(r, "/account/delete")
+    if r.matched {
+        key = web.required(request.body, "key", 36)
+        if !key.ok { return web.error(422, "Missing key") }
+        return finish(uploads.destroy(key.value))
+    }
+    if r.allow != "" { return router.unmatched(r) }
+    return authPages.dispatch(request)
+}

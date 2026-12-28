@@ -1,0 +1,49 @@
+import head
+import template
+import auth
+import web
+import json
+
+fn styles() -> string {
+    return "*{box-sizing:border-box}body{max-width:760px;margin:auto;padding:0 24px 64px;background:#faf9f3;color:#193e3c;font:17px/1.5 system-ui,sans-serif}" +
+        "a{color:inherit;text-underline-offset:4px}header,.row,form,footer{display:flex;align-items:center;gap:14px}" +
+        "header,footer,small,label{font:600 12px/1.5 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em}" +
+        "header{border-bottom:2px solid;padding:26px 0;margin-bottom:48px}header b{margin-right:auto}header i{background:#d54b24;width:14px;height:14px;border-radius:50%}" +
+        "h1{font:normal clamp(40px,8vw,72px)/1.07 Georgia,serif;letter-spacing:-.04em;margin:12px 0 36px;overflow-wrap:anywhere}" +
+        "form{margin:8px 0 40px;gap:8px}input,button{padding:14px 16px;font:inherit;border:1px solid #75908b;border-radius:6px;min-width:0}" +
+        "input{flex:1;background:#fff;color:inherit}button{background:#193e3c;color:white;border-color:transparent;cursor:pointer}button:hover{background:#275e55}" +
+        ".row{padding:17px 0;border-top:1px solid #c5d0ca;text-decoration:none}.row span{flex:1;overflow-wrap:anywhere}.row:hover span{text-decoration:underline}" +
+        "small{color:#536962;min-width:36px}footer{border-top:2px solid;margin-top:8px;padding:18px 0;justify-content:space-between}" +
+        ".login{flex-direction:column;align-items:stretch;max-width:420px}.login input{flex:none}.login button,.login label{margin-top:12px}" +
+        ".login p,.files p{font-size:15px;margin:6px 0;color:#536962}.files{display:block}.row a{flex:1;overflow-wrap:anywhere}" +
+        ".link,.link:hover{font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;padding:0;border:0;background:none;text-decoration:underline;text-underline-offset:4px}" +
+        "footer form{margin:0}small{overflow-wrap:anywhere}.row button{color:#943018;font-size:14px}" +
+        ":focus-visible{outline:3px solid #d54b24;outline-offset:3px}@media(max-width:440px){form{align-items:stretch;flex-direction:column}header{margin-bottom:28px}}"
+}
+
+fn page(title: string, content: string) -> string {
+    return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>" +
+        head.render(title + " · Field notes", "") + "<style>" + styles() + "</style></head>" +
+        "<body><header><i></i><b>Vela</b><a href='/account'>Private files</a></header><main>" + content + "</main></body></html>"
+}
+
+fn index(rows: string) -> Result {
+    token = auth.csrf()
+    if token == "" { return failure("Session unavailable") }
+    editable = "yes"
+    if web.production() {
+        user = auth.user()
+        if !user.ok { editable = "" }
+    }
+    data = "{\"editable\":" + json.quote(editable) + ",\"csrf\":" + json.quote(token) + ",\"notes\":" + rows + "}"
+    return success(page("Index", template.view("index", data)?))
+}
+
+fn show(row: string) -> Result {
+    return success(page(json.getString(row, "title")?, template.view("show", row)?))
+}
+
+fn invalid(message: string) -> string {
+    return page("Review note", "<h1>Review your note</h1><p>" + escapeHtml(message) +
+        "</p><a href='/'>← Back to notes</a>")
+}

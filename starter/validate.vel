@@ -1,0 +1,90 @@
+import json
+
+// Add field failures in declaration order. The caller chooses HTML or JSON.
+struct Rules {
+    body: string
+    errors: string
+    first: string
+}
+
+fn check(body: string) -> Rules {
+    return Rules(body, "", "")
+}
+
+fn reject(rules: Rules, key: string, message: string) -> Rules {
+    next = rules
+    if next.first == "" { next.first = message }
+    if next.errors != "" { next.errors = next.errors + "," }
+    next.errors = next.errors + "{\"field\":" + json.quote(key) + ",\"message\":" + json.quote(message) + "}"
+    return next
+}
+
+fn errors(rules: Rules) -> string {
+    return "{\"errors\":[" + rules.errors + "]}"
+}
+
+fn line(body: string, key: string, minimum: u64, maximum: u64) -> Result {
+    field = json.getString(body, key)
+    if !field.ok { return failure(key + " must be a string") }
+    value = field.value
+    if value.len > maximum { return failure(key + " exceeds " + text(maximum) + " bytes") }
+    blank = true
+    for byte in value {
+        if byte < 32 || byte == 127 { return failure(key + " must be one line") }
+        if byte != 32 { blank = false }
+    }
+    if blank && minimum > 0 { return failure(key + " is required") }
+    if value.len < minimum { return failure(key + " needs at least " + text(minimum) + " bytes") }
+    return success(value)
+}
+
+fn field(rules: Rules, key: string, minimum: u64, maximum: u64) -> Rules {
+    value = line(rules.body, key, minimum, maximum)
+    if !value.ok { return reject(rules, key, value.error) }
+    return rules
+}
+
+fn choice(rules: Rules, key: string, options: string) -> Rules {
+    value = json.getString(rules.body, key)
+    if value.ok {
+        i = 0
+        option = json.at(options, i)
+        while option.ok {
+            if value.value == option.value { return rules }
+            i = i + 1
+            option = json.at(options, i)
+        }
+    }
+    return reject(rules, key, key + " must be one of the allowed values")
+}
+
+fn boolean(rules: Rules, key: string) -> Rules {
+    value = json.raw(rules.body, key)
+    if value.ok && (value.value == "true" || value.value == "false") { return rules }
+    return reject(rules, key, key + " must be true or false")
+}
+
+fn number(value: string, minimum: u64, maximum: u64) -> bool {
+    if value.len == 0 || value.len > 20 || (value.len > 1 && value[0] == '0') { return false }
+    n = 0
+    for c in value {
+        if c < '0' || c > '9' { return false }
+        digit = c - '0'
+        if digit > maximum || n > (maximum - digit) / 10 { return false }
+        n = n * 10 + digit
+    }
+    return n >= minimum
+}
+
+fn integer(rules: Rules, key: string, minimum: u64, maximum: u64) -> Rules {
+    value = json.get(rules.body, key)
+    if value.ok && number(value.value, minimum, maximum) { return rules }
+    return reject(rules, key, key + " must be an integer from " + text(minimum) + " to " + text(maximum))
+}
+
+fn confirmed(rules: Rules, key: string, confirmation: string) -> Rules {
+    value = json.getString(rules.body, key)
+    other = json.getString(rules.body, confirmation)
+    if value.ok && other.ok && value.value == other.value { return rules }
+    return reject(rules, confirmation, confirmation + " must match " + key)
+}

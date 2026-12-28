@@ -1,0 +1,25 @@
+<small>Account security</small>
+<h1>Personal access tokens</h1>
+{{?notice}}<p role="status">{{notice}}</p>{{/notice}}
+<form class="login" method="post" action="/account/tokens">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="name">Token name</label>
+  <input id="name" name="name" required maxlength="80">
+  <p>Tokens last 30 days and grant basic account access. Create a token within 15 minutes of signing in.</p>
+  {{?permissions}}
+  <fieldset style="border:1px solid #b2c4bd;margin:10px 0">
+    <legend>Optional permissions</legend>
+    <p>Choose up to 16 permissions.</p>
+    {{#permissions}}
+    <label style="display:block;overflow-wrap:anywhere"><input type="checkbox" name="scope.{{name}}" value="1"> {{name}}</label>
+    {{/permissions}}
+  </fieldset>
+  {{/permissions}}
+  <button>Create token</button>
+</form>
+<form class="files" method="post" action="/account/tokens/revoke">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  {{#tokens}}<div class="row"><span>{{name}}<br><small>{{access}} · Expires {{expires}} UTC</small></span><button class="link" name="id" value="{{id}}">Revoke</button></div>{{/tokens}}
+  {{^tokens}}<p>You have no active tokens.</p>{{/tokens}}
+</form>
+<footer><a href="/account/security">Back to security</a></footer>

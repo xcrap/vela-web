@@ -1,0 +1,15 @@
+<small>Connected accounts</small>
+<h1>Finish registration</h1>
+<p>If the email address and provider account are available, a single-use code will arrive by email. Enter it in this browser within 15 minutes.</p>
+<form class="login" method="post" action="/account/enroll">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="token">Registration code</label>
+  <input id="token" name="token" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required>
+  <label for="password">Account password</label>
+  <input id="password" type="password" name="password" minlength="15" autocomplete="new-password" required>
+  <p>Use at least 15 characters. This lets you sign in and manage security even if you lose provider access.</p>
+  <label for="confirmation">Repeat password</label>
+  <input id="confirmation" type="password" name="confirmation" minlength="15" autocomplete="new-password" required>
+  <button>Create account and connect provider</button>
+</form>
+<footer><a href="/account">Sign in to an existing account</a></footer>

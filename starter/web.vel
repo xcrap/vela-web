@@ -1,0 +1,93 @@
+import validate
+import json
+
+struct Request {
+    method: string
+    path: string
+    body: string
+    database: string
+}
+
+struct Response {
+    status: u64
+    format: string
+    allow: string
+    body: string
+}
+
+// All request data lives on the active native worker.
+extern fn webArg(index: u64) -> string
+extern fn webRespond(status: u64, format: string, allow: string, body: string)
+extern fn header(name: string) -> string
+extern fn query(name: string) -> string
+extern fn setHeader(name: string, value: string)
+
+fn request() -> Request {
+    return Request(webArg(1), webArg(2), webArg(3), webArg(4))
+}
+
+fn send(response: Response) {
+    webRespond(response.status, response.format, response.allow, response.body)
+}
+
+fn html(status: u64, markup: string) -> Response {
+    return Response(status, "html", "", markup)
+}
+
+fn data(status: u64, document: string) -> Response {
+    return Response(status, "json", "", document)
+}
+
+fn error(status: u64, message: string) -> Response {
+    return data(status, "{\"error\":" + json.quote(message) + "}")
+}
+
+fn redirect(path: string) -> Response {
+    return Response(303, "redirect", "", path)
+}
+
+// A required, single-line UTF-8 field. Lengths are measured in bytes.
+fn required(body: string, key: string, limit: u64) -> Result {
+    return validate.line(body, key, 1, limit)
+}
+
+fn socket(channel: string) -> Response {
+    return Response(101, "socket", "", channel)
+}
+
+extern fn broadcast(channel: string, message: string) -> u64
+
+extern fn cookie(name: string) -> Result
+extern fn setCookie(name: string, value: string, seconds: u64) -> Result
+
+fn noContent() -> Response {
+    return Response(204, "empty", "", "")
+}
+
+extern fn isProduction() -> u64
+extern fn registrationEnabled() -> u64
+
+fn production() -> bool {
+    return isProduction() == 1
+}
+
+fn registration() -> bool {
+    return registrationEnabled() == 1
+}
+
+fn requestId() -> string {
+    return header("x-request-id")
+}
+
+extern fn publish(channel: string, message: string) -> Result
+
+// Derive the member from the authorized account, never the request query.
+fn presence(channel: string, member: string) -> Response {
+    return Response(101, "presence", "", "{\"channel\":" + json.quote(channel) + ",\"id\":" + json.quote(member) + "}")
+}
+
+fn traceId() -> string {
+    value = slice(header("traceparent"), 3, 35)
+    if !value.ok { return "" }
+    return value.value
+}

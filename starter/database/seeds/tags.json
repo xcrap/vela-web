@@ -1,0 +1,7 @@
+{
+  "table": "tags",
+  "rows": [
+    {"id": 1, "label": "Fieldwork"},
+    {"id": 2, "label": "Reading"}
+  ]
+}

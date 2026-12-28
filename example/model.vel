@@ -1,0 +1,13 @@
+import sqlite
+
+fn recent(database: string) -> Result {
+    return sqlite.query(database, "SELECT id, title FROM notes ORDER BY id DESC LIMIT 20")
+}
+
+fn find(database: string, id: string) -> Result {
+    return sqlite.query(database, "SELECT id, title FROM notes WHERE id = ?", id)
+}
+
+fn create(database: string, title: string) -> Result {
+    return sqlite.exec(database, "INSERT INTO notes (title) VALUES (?)", title)
+}

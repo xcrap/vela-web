@@ -1,0 +1,30 @@
+import auth
+import json
+import storage
+import web
+
+fn owner() -> Result {
+    user = auth.user()?
+    return json.get(user, "id")
+}
+
+fn create() -> web.Response {
+    account = owner()
+    if !account.ok { return web.error(401, "Sign in required") }
+    file = storage.save(account.value, "file")
+    if !file.ok { return web.error(422, file.error) }
+    return web.data(201, "{\"key\":" + json.quote(file.value) + "}")
+}
+
+fn show(key: string) -> web.Response {
+    account = owner()
+    if !account.ok { return web.error(401, "Sign in required") }
+    return storage.download(account.value, key)
+}
+
+fn destroy(key: string) -> web.Response {
+    account = owner()
+    if !account.ok { return web.error(401, "Sign in required") }
+    if !storage.delete(account.value, key) { return web.error(404, "File not found") }
+    return web.data(200, "{\"deleted\":true}")
+}

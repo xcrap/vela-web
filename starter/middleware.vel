@@ -1,0 +1,37 @@
+import context
+import auth
+import router
+import web
+
+// Return the first rejection, or a zero status to continue to the route.
+fn before(request: web.Request) -> web.Response {
+    if web.production() && request.method == "POST" {
+        decision = context.throttle("writes:" + context.clientAddress(), 60, 60)
+        if decision.status != 0 { return decision }
+    }
+    if request.method != "--routes" && !web.registration() {
+        if request.path == "/auth/register" || request.path == "/account/register" {
+            return web.error(403, "Registration is closed")
+        }
+    }
+    noteWrite = request.method == "POST" && (request.path == "/notes" || request.path == "/api/notes")
+    if web.header("Precognition") != "" && (!noteWrite || web.header("Precognition") != "true") {
+        return web.error(400, "Live validation is unavailable for this request")
+    }
+    if (web.production() && noteWrite) || router.group(request.path, "/api/files") || request.path == "/account/upload" || request.path == "/account/delete" {
+        user = auth.user()
+        if !user.ok { return web.error(401, "Sign in required") }
+        if request.method != "GET" && !auth.authenticated(request) {
+            return web.error(403, "Invalid CSRF token")
+        }
+    }
+    if request.path == "/notes" && request.method == "POST" && !auth.verify(request) {
+        return web.error(403, "Invalid CSRF token")
+    }
+    return web.Response(0, "", "", "")
+}
+
+fn after(response: web.Response) -> web.Response {
+    web.setHeader("Referrer-Policy", "same-origin")
+    return response
+}

@@ -1,0 +1,60 @@
+import orm
+import json
+import web
+
+struct Form {
+    body: string
+    rules: string
+}
+
+extern fn formCheck(body: string, rules: string, only: string) -> Result
+
+fn start(body: string) -> Form {
+    return Form(body, "")
+}
+
+fn field(form: Form, key: string, rules: string) -> Form {
+    next = form
+    if next.rules != "" { next.rules = next.rules + "," }
+    next.rules = next.rules + "[" + json.quote(key) + "," + json.quote(rules) + "]"
+    return next
+}
+
+fn report(form: Form) -> Result {
+    only = ""
+    if web.header("Precognition") == "true" { only = web.header("Precognition-Validate-Only") }
+    return formCheck(form.body, "[" + form.rules + "]", only)
+}
+
+fn response(errors: string) -> web.Response {
+    preflight = web.header("Precognition") == "true"
+    if preflight {
+        web.setHeader("Precognition", "true")
+        web.setHeader("Vary", "Precognition")
+    }
+    if errors != "{}" {
+        return web.data(422, "{\"message\":\"The given data was invalid.\",\"errors\":" + errors + "}")
+    }
+    if preflight {
+        web.setHeader("Precognition-Success", "true")
+        return web.noContent()
+    }
+    return web.Response(0, "", "", "")
+}
+
+fn validate(form: Form) -> web.Response {
+    checked = report(form)
+    if !checked.ok { return web.error(500, "Invalid form definition") }
+    errors = json.raw(checked.value, "errors")
+    if !errors.ok { return web.error(500, "Invalid validation report") }
+    return response(errors.value)
+}
+
+// Pass a scoped query, such as a tenant's visible records, and a validated
+// scalar. Keep a database constraint for the race between validation and insert.
+fn record(query: orm.Query, mustExist: bool) -> Result {
+    found = orm.exists(query)?
+    if mustExist && found != "true" { return failure("Record not found") }
+    if !mustExist && found == "true" { return failure("Already taken") }
+    return success("")
+}

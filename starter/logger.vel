@@ -1,0 +1,47 @@
+// Fields are a JSON object of scalar values. Keep event names constant.
+extern fn applicationLog(level: string, event: string, fields: string) -> Result
+extern fn logContext(fields: string) -> Result
+
+fn context(fields: string) -> Result {
+    return logContext(fields)
+}
+
+fn clearContext() -> Result {
+    return logContext("")
+}
+
+fn emit(level: string, event: string, fields: string) -> Result {
+    return applicationLog(level, event, fields)
+}
+
+fn debug(event: string, fields: string) -> Result {
+    return emit("debug", event, fields)
+}
+
+fn info(event: string, fields: string) -> Result {
+    return emit("info", event, fields)
+}
+
+fn notice(event: string, fields: string) -> Result {
+    return emit("notice", event, fields)
+}
+
+fn warning(event: string, fields: string) -> Result {
+    return emit("warning", event, fields)
+}
+
+fn error(event: string, fields: string) -> Result {
+    return emit("error", event, fields)
+}
+
+fn critical(event: string, fields: string) -> Result {
+    return emit("critical", event, fields)
+}
+
+fn alert(event: string, fields: string) -> Result {
+    return emit("alert", event, fields)
+}
+
+fn emergency(event: string, fields: string) -> Result {
+    return emit("emergency", event, fields)
+}

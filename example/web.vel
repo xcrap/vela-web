@@ -1,0 +1,57 @@
+import json
+
+struct Request {
+    method: string
+    path: string
+    body: string
+    database: string
+}
+
+struct Response {
+    status: u64
+    format: string
+    allow: string
+    body: string
+}
+
+fn request() -> Request {
+    return Request(arg(1), arg(2), arg(3), arg(4))
+}
+
+fn send(response: Response) {
+    print(response.status)
+    print(response.format)
+    print(response.allow)
+    print(response.body)
+}
+
+fn html(status: u64, markup: string) -> Response {
+    return Response(status, "html", "", markup)
+}
+
+fn data(status: u64, document: string) -> Response {
+    return Response(status, "json", "", document)
+}
+
+fn error(status: u64, message: string) -> Response {
+    return data(status, "{\"error\":" + json.quote(message) + "}")
+}
+
+fn redirect(path: string) -> Response {
+    return Response(303, "redirect", "", path)
+}
+
+// A required, single-line UTF-8 field. Lengths are measured in bytes.
+fn required(body: string, key: string, limit: u64) -> Result {
+    field = json.getString(body, key)
+    if !field.ok { return failure(key + " must be a string") }
+    value = field.value
+    if value.len > limit { return failure(key + " exceeds " + text(limit) + " bytes") }
+    blank = true
+    for byte in value {
+        if byte < 32 || byte == 127 { return failure(key + " must be one line") }
+        if byte != 32 { blank = false }
+    }
+    if blank { return failure(key + " is required") }
+    return success(value)
+}

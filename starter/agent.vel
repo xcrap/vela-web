@@ -1,0 +1,142 @@
+import ai
+import aiTools
+import json
+
+// Create the provider's function definitions solely from registered names
+// selected by trusted application code.
+fn definitions(allowed: string) -> Result {
+    if allowed.len > 1024 { return failure("tool allowlist too large") }
+    ai.aiCheck("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", json.parse(allowed)?)?
+    seen = dict()
+    tools = "["
+    for i in 0..9 {
+        item = json.at(allowed, i)
+        if !item.ok {
+            if i == 0 { return failure("empty tool allowlist") }
+            return success(tools + "]")
+        }
+        if i == 8 { return failure("allow at most eight tools") }
+        name = item.value
+        if hasKey(seen, name) { return failure("duplicate tool name") }
+        seen[name] = 1
+        schema = aiTools.parameters(name)?
+        ai.aiValidate(schema)?
+        if i > 0 { tools = tools + "," }
+        tools = tools + "{\"type\":\"function\",\"function\":{\"name\":" + json.quote(name) +
+            ",\"description\":" + json.quote(aiTools.description(name)) +
+            ",\"strict\":true,\"parameters\":" + schema + "}}"
+    }
+    return failure("invalid tool allowlist")
+}
+
+fn permits(allowed: string, name: string) -> bool {
+    for i in 0..8 {
+        item = json.at(allowed, i)
+        if !item.ok { return false }
+        if item.value == name { return true }
+    }
+    return false
+}
+
+fn validId(id: string) -> bool {
+    if id == "" || id.len > 160 { return false }
+    for c in id {
+        if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') &&
+            c != '-' && c != '_' && c != '.' && c != ':' { return false }
+    }
+    return true
+}
+
+// Validate every request in a multi-tool turn before invoking any of them.
+fn validate(calls: string, allowed: string, mut ids: dict) -> Result {
+    if calls.len > 131072 { return failure("tool request too large") }
+    schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" +
+        "\"id\":{\"type\":\"string\"},\"type\":{\"type\":\"string\",\"enum\":[\"function\"]}," +
+        "\"function\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}," +
+        "\"arguments\":{\"type\":\"string\"}},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}}," +
+        "\"required\":[\"id\",\"type\",\"function\"],\"additionalProperties\":false}}"
+    ai.aiCheck(schema, json.parse(calls)?)?
+    for i in 0..9 {
+        entry = json.at(calls, i)
+        if !entry.ok {
+            if i == 0 { return failure("empty tool request") }
+            return success(calls)
+        }
+        if i == 8 || ids.len >= 16 { return failure("tool call limit reached") }
+        id = json.getString(entry.value, "id")?
+        if !validId(id) || hasKey(ids, id) { return failure("invalid or duplicate tool call ID") }
+        ids[id] = 1
+        spec = json.raw(entry.value, "function")?
+        name = json.getString(spec, "name")?
+        if !permits(allowed, name) { return failure("tool is not allowed") }
+        arguments = json.getString(spec, "arguments")?
+        if arguments.len > 16384 { return failure("tool arguments too large") }
+        ai.aiCheck(aiTools.parameters(name)?, json.parse(arguments)?)?
+    }
+    return failure("invalid tool request")
+}
+
+fn toolResult(id: string, output: string) -> Result {
+    if !validId(id) || output.len > 16384 { return failure("invalid tool result") }
+    return success("{\"role\":\"tool\",\"tool_call_id\":" + json.quote(id) +
+        ",\"content\":" + json.quote(output) + "}")
+}
+
+fn results(calls: string, allowed: string, catalog: string, mut ids: dict) -> Result {
+    validate(calls, allowed, mut ids)?
+    list = "["
+    for i in 0..8 {
+        entry = json.at(calls, i)
+        if !entry.ok { return success(list + "]") }
+        id = json.getString(entry.value, "id")?
+        spec = json.raw(entry.value, "function")?
+        name = json.getString(spec, "name")?
+        arguments = json.getString(spec, "arguments")?
+        output = aiTools.invoke(name, arguments, catalog)?
+        if i > 0 { list = list + "," }
+        list = list + toolResult(id, output)?
+    }
+    return success(list + "]")
+}
+
+// One model turn. Return only normalized text or validated function requests.
+fn turn(model: string, history: string, allowed: string) -> Result {
+    if model == "" || history.len > 524288 { return failure("invalid model or conversation size") }
+    json.at(history, 0)?
+    data = "{\"model\":" + json.quote(model) + ",\"messages\":" + history +
+        ",\"tools\":" + definitions(allowed)? + ",\"tool_choice\":\"auto\"}"
+    reply = ai.call("/chat/completions", data)?
+    choice = json.at(json.raw(reply, "choices")?, 0)?
+    reason = json.getString(choice, "finish_reason")?
+    message = json.raw(choice, "message")?
+    if json.getString(message, "role")? != "assistant" { return failure("unexpected chat role") }
+    requests = json.raw(message, "tool_calls")
+    if reason == "tool_calls" && requests.ok {
+        ids = dict()
+        calls = validate(requests.value, allowed, mut ids)?
+        return success("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":" + calls + "}")
+    }
+    if reason != "stop" || (requests.ok && requests.value != "null" && requests.value != "[]") {
+        return failure("incomplete tool response")
+    }
+    return success("{\"role\":\"assistant\",\"content\":" + json.quote(json.getString(message, "content")?) + "}")
+}
+
+// Limit tool-bearing turns, then allow one final text-only response. Repeated
+// call IDs are rejected across the whole run, including subsequent model turns.
+fn ask(model: string, input: string, allowed: string, catalog: string, rounds: u64) -> Result {
+    if rounds == 0 || rounds > 8 { return failure("expected one to eight tool rounds") }
+    fields = dict()
+    json.index(catalog, mut fields)?
+    history = ai.messages(input)
+    ids = dict()
+    for i in 0..rounds + 1 {
+        message = turn(model, history, allowed)?
+        calls = json.raw(message, "tool_calls")
+        if !calls.ok { return json.getString(message, "content") }
+        if i == rounds { return failure("tool round limit reached") }
+        replies = results(calls.value, allowed, catalog, mut ids)?
+        history = slice(history, 0, history.len - 1)? + "," + message + "," + slice(replies, 1, replies.len)?
+    }
+    return failure("tool round limit reached")
+}

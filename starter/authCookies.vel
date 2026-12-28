@@ -1,0 +1,26 @@
+import web
+
+extern fn authSetProtected(name: string, value: string, seconds: u64, encrypted: u64) -> Result
+extern fn authReadProtected(name: string, encrypted: u64) -> Result
+
+// Sign public preferences. Encrypt private values. Both bind the cookie's
+// name and expiration and reject duplicate cookies during lookup.
+fn setSigned(name: string, value: string, seconds: u64) -> Result {
+    return authSetProtected(name, value, seconds, 0)
+}
+
+fn signed(name: string) -> Result {
+    return authReadProtected(name, 0)
+}
+
+fn setEncrypted(name: string, value: string, seconds: u64) -> Result {
+    return authSetProtected(name, value, seconds, 1)
+}
+
+fn encrypted(name: string) -> Result {
+    return authReadProtected(name, 1)
+}
+
+fn forget(name: string) -> Result {
+    return web.setCookie(name, "", 0)
+}

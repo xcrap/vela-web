@@ -1,0 +1,86 @@
+<style>
+  .security{border-top:1px solid #b2c4bd;padding:23px 0}
+  .security h2{font:normal 30px Georgia,serif;margin:0 0 12px}
+  .security p{max-width:52ch;margin:8px 0;overflow-wrap:anywhere}
+  .security form{margin:16px 0 4px}
+  .security summary{cursor:pointer;text-decoration:underline;text-underline-offset:4px;padding-top:14px}
+  .security .danger{background:#953c24}
+  [role=status]{border-left:3px solid #31715d;padding:8px 16px}
+</style>
+<small><a href="/account">My account</a></small>
+<h1>Account security</h1>
+{{?notice}}<p role="status">{{notice}}</p>{{/notice}}
+<section class="security">
+  <h2>Email address</h2>
+  <p>{{email}} {{?verified}}<small>Verified</small>{{/verified}}</p>
+  {{^verified}}
+  <form method="post" action="/account/verify/send">
+    <input type="hidden" name="_token" value="{{csrf}}">
+    <button>Send verification code</button>
+    <a href="/account/verify">Enter a code</a>
+  </form>
+  {{/verified}}
+  <p><a href="/account/forgot">Reset password</a></p>
+</section>
+<section class="security">
+  <h2>Two-factor authentication</h2>
+  {{^enabled}}
+  <p>Use an authenticator app to protect your account with a new code each time you sign in.</p>
+  <form class="login" method="post" action="/account/two-factor/enroll">
+    <input type="hidden" name="_token" value="{{csrf}}">
+    <label for="password">Current password</label>
+    <input id="password" type="password" name="password" autocomplete="current-password" required>
+    <button>Set up authenticator</button>
+  </form>
+  {{/enabled}}
+  {{?enabled}}
+  <p><small>Active</small> &nbsp; {{remaining}} recovery codes remaining</p>
+  <details>
+    <summary>Replace recovery codes</summary>
+    <form class="login" method="post" action="/account/two-factor/recoveries">
+      <input type="hidden" name="_token" value="{{csrf}}">
+      <p>Replacing your codes invalidates the old set, revokes API tokens and signs out other devices.</p>
+      <label for="renew-password">Current password</label>
+      <input id="renew-password" type="password" name="password" autocomplete="current-password" required>
+      <label for="renew-code">Authenticator or recovery code</label>
+      <input id="renew-code" name="code" autocomplete="one-time-code" required>
+      <button>Replace all codes</button>
+    </form>
+  </details>
+  <details>
+    <summary>Turn off two-factor authentication</summary>
+    <form class="login" method="post" action="/account/two-factor/disable">
+      <input type="hidden" name="_token" value="{{csrf}}">
+      <p>Your password alone will allow sign-in. This also removes recovery codes, revokes API tokens and signs out other devices.</p>
+      <label for="disable-password">Current password</label>
+      <input id="disable-password" type="password" name="password" autocomplete="current-password" required>
+      <label for="disable-code">Authenticator or recovery code</label>
+      <input id="disable-code" name="code" autocomplete="one-time-code" required>
+      <button class="danger">Turn off two-factor authentication</button>
+    </form>
+  </details>
+  {{/enabled}}
+</section>
+<section class="security">
+  <h2>Personal access tokens</h2>
+  <p>Create or revoke credentials used by your API clients.</p>
+  <a href="/account/tokens">Manage tokens</a>
+</section>
+{{?providers}}
+<section class="security">
+  <h2>Connected accounts</h2>
+  {{#providers}}
+  <details>
+    <summary>{{?linked}}Disconnect{{/linked}}{{^linked}}Connect{{/linked}} {{label}}</summary>
+    <form class="login" method="post" action="/account/oauth/{{name}}/{{?linked}}unlink{{/linked}}{{^linked}}link{{/linked}}">
+      <input type="hidden" name="_token" value="{{csrf}}">
+      <label for="password-{{name}}">Current password</label>
+      <input id="password-{{name}}" type="password" name="password" autocomplete="current-password" required>
+      {{?linked}}<p>This revokes API tokens and signs out other devices. Remove provider consent separately.</p>{{/linked}}
+      <button>{{?linked}}Disconnect{{/linked}}{{^linked}}Connect{{/linked}} {{label}}</button>
+    </form>
+  </details>
+  {{/providers}}
+</section>
+{{/providers}}
+<footer><a href="/account">Back to account</a></footer>

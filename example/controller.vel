@@ -1,0 +1,50 @@
+import json
+import model
+import view
+import web
+
+fn index(request: web.Request) -> web.Response {
+    rows = model.recent(request.database)
+    if !rows.ok { return web.error(500, "Could not load notes") }
+    page = view.index(rows.value)
+    if !page.ok { return web.error(500, "Could not render notes") }
+    return web.html(200, page.value)
+}
+
+fn validId(id: string) -> bool {
+    if id.len == 0 || id.len > 19 || id[0] == 48 { return false }
+    for byte in id {
+        if byte < 48 || byte > 57 { return false }
+    }
+    return true
+}
+
+fn show(request: web.Request, id: string) -> web.Response {
+    if !validId(id) { return web.error(422, "Invalid note id") }
+    rows = model.find(request.database, id)
+    if !rows.ok { return web.error(500, "Could not load note") }
+    if rows.value == "[]" { return web.error(404, "Note not found") }
+    row = json.at(rows.value, 0)
+    if !row.ok { return web.error(500, "Could not read note") }
+    title = json.getString(row.value, "title")
+    if !title.ok { return web.error(500, "Could not read note") }
+    return web.html(200, view.show(id, title.value))
+}
+
+fn listNotes(request: web.Request) -> web.Response {
+    rows = model.recent(request.database)
+    if !rows.ok { return web.error(500, "Could not load notes") }
+    return web.data(200, rows.value)
+}
+
+fn store(request: web.Request, redirect: bool) -> web.Response {
+    title = web.required(request.body, "title", 120)
+    if !title.ok {
+        if redirect { return web.html(422, view.invalid(title.error)) }
+        return web.error(422, title.error)
+    }
+    saved = model.create(request.database, title.value)
+    if !saved.ok { return web.error(500, "Could not save note") }
+    if redirect { return web.redirect("/") }
+    return web.data(201, "{\"title\":" + json.quote(title.value) + "}")
+}

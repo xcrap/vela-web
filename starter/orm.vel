@@ -1,0 +1,314 @@
+import json
+import scan
+
+// Values travel separately from identifiers. Each builder returns a copy.
+struct Query {
+    database: string
+    model: string
+    filters: string
+    ordering: string
+    number: u64
+    size: u64
+}
+
+extern fn ormConnection(fallback: string) -> string
+extern fn ormRun(database: string, model: string, operation: string, filters: string,
+    ordering: string, number: u64, size: u64, fields: string) -> Result
+
+fn connection(fallback: string) -> string {
+    return ormConnection(fallback)
+}
+
+fn table(database: string, model: string) -> Query {
+    return Query(database, model, "", "", 0, 0)
+}
+
+fn filter(query: Query, comparison: string) -> Query {
+    next = query
+    if next.filters != "" { next.filters = next.filters + "," }
+    next.filters = next.filters + comparison
+    return next
+}
+
+fn compare(key: string, op: string, value: string) -> string {
+    return "[" + json.quote(key) + "," + json.quote(op) + "," + json.quote(value) + "]"
+}
+
+fn where(query: Query, key: string, value: string) -> Query {
+    return filter(query, compare(key, "=", value))
+}
+
+// Match a literal substring. %, _ and ! are values, never SQL wildcards.
+fn search(query: Query, key: string, value: string) -> Query {
+    return filter(query, compare(key, "contains", value))
+}
+
+// Database-native token search on a column with a fulltext migration.
+fn fullText(query: Query, key: string, words: string) -> Query {
+    return filter(query, compare(key, "fullText", words))
+}
+
+fn whereNull(query: Query, key: string) -> Query {
+    return filter(query, "[" + json.quote(key) + ",null,null]")
+}
+
+fn whereNotNull(query: Query, key: string) -> Query {
+    return filter(query, "[" + json.quote(key) + ",\"IS NOT NULL\",null]")
+}
+
+fn whereIn(query: Query, key: string, values: string) -> Query {
+    return filter(query, compare(key, "IN", values))
+}
+
+fn orderBy(query: Query, key: string, descending: bool) -> Query {
+    next = query
+    next.ordering = "+" + key
+    if descending { next.ordering = "-" + key }
+    return next
+}
+
+fn page(query: Query, number: u64, size: u64) -> Query {
+    next = query
+    next.number = number
+    next.size = size
+    if number == 0 { next.size = 1 }
+    return next
+}
+
+fn execute(query: Query, operation: string, fields: string) -> Result {
+    return ormRun(query.database, query.model, operation, "[" + query.filters + "]",
+        query.ordering, query.number, query.size, fields)
+}
+
+fn all(query: Query) -> Result {
+    return execute(query, "all", "")
+}
+
+fn select(query: Query, columns: string) -> Result {
+    return execute(query, "select", columns)
+}
+
+fn first(query: Query) -> Result {
+    return execute(query, "first", "")
+}
+
+fn count(query: Query) -> Result {
+    return execute(query, "count", "")
+}
+
+fn exists(query: Query) -> Result {
+    return execute(query, "exists", "")
+}
+
+fn sum(query: Query, key: string) -> Result {
+    return execute(query, "sum", key)
+}
+
+fn avg(query: Query, key: string) -> Result {
+    return execute(query, "avg", key)
+}
+
+fn min(query: Query, key: string) -> Result {
+    return execute(query, "min", key)
+}
+
+fn max(query: Query, key: string) -> Result {
+    return execute(query, "max", key)
+}
+
+fn forUpdate(query: Query) -> Result {
+    return execute(query, "forUpdate", "")
+}
+
+fn find(database: string, model: string, id: string) -> Result {
+    return first(where(table(database, model), "id", id))
+}
+
+fn parentId(parent: string) -> Result {
+    if json.raw(parent, "id")? == "null" { return failure("Missing parent id") }
+    return json.get(parent, "id")
+}
+
+fn hasMany(database: string, children: string, foreignKey: string, parent: string) -> Result {
+    return all(where(table(database, children), foreignKey, parentId(parent)?))
+}
+
+fn hasOne(database: string, children: string, foreignKey: string, parent: string) -> Result {
+    return first(where(table(database, children), foreignKey, parentId(parent)?))
+}
+
+fn belongsTo(database: string, parents: string, foreignKey: string, child: string) -> Result {
+    if json.raw(child, foreignKey)? == "null" { return success("null") }
+    return find(database, parents, json.get(child, foreignKey)?)
+}
+
+fn insert(database: string, model: string, fields: string) -> Result {
+    return execute(table(database, model), "insert", fields)
+}
+
+fn insertMany(database: string, model: string, rows: string) -> Result {
+    return execute(table(database, model), "insertMany", rows)
+}
+
+fn increment(query: Query, key: string, delta: i64) -> Result {
+    return execute(query, "increment", "[" + json.quote(key) + "," + text(delta) + "]")
+}
+
+fn update(query: Query, fields: string) -> Result {
+    return execute(query, "update", fields)
+}
+
+fn delete(query: Query) -> Result {
+    return execute(query, "delete", "")
+}
+
+// For trusted schema bootstrap only. Never pass request text to this function.
+fn schema(database: string, ddl: string) -> Result {
+    return execute(table(database, ""), "schema", ddl)
+}
+
+// Nested transactions use savepoints. An abandoned transaction is discarded
+// by the host at the end of the current request.
+fn begin(database: string) -> Result {
+    return execute(table(database, ""), "begin", "")
+}
+
+fn commit(database: string) -> Result {
+    return execute(table(database, ""), "commit", "")
+}
+
+fn rollback(database: string) -> Result {
+    return execute(table(database, ""), "rollback", "")
+}
+
+fn finish(database: string, outcome: Result) -> Result {
+    if outcome.ok {
+        commit(database)?
+    } else {
+        rollback(database)?
+    }
+    return outcome
+}
+
+// Fetch one extra row to issue a cursor without a count or offset query.
+fn cursor(query: Query, token: string, size: u64) -> Result {
+    if query.number != 0 || query.size != 0 { return failure("Choose page or cursor pagination") }
+    next = query
+    next.size = size
+    return execute(next, "cursor", token)
+}
+
+struct Binding {
+    status: u64
+    row: string
+}
+
+// Scope the query before binding a nested route. HTTP responses stay in the
+// controller so all statuses still pass through the application's middleware.
+fn bind(query: Query, key: string, value: string) -> Binding {
+    if value == "" { return Binding(404, "") }
+    if key == "id" {
+        number = scan.integer(value, 0)
+        if number.end != value.len || number.value <= i64(0) || text(number.value) != value {
+            return Binding(404, "")
+        }
+    }
+    found = first(where(query, key, value))
+    if !found.ok { return Binding(500, "") }
+    if found.value == "null" { return Binding(404, "") }
+    return Binding(200, found.value)
+}
+
+// Observe successful writes to a table for this request. Read events only
+// after the outer transaction commits. Rollback removes its pending events.
+fn observe(database: string, model: string) -> Result {
+    return execute(table(database, model), "observe", "")
+}
+
+fn mute(database: string, model: string) -> Result {
+    return execute(table(database, model), "mute", "")
+}
+
+fn events(database: string) -> Result {
+    return execute(table(database, ""), "events", "")
+}
+
+fn nextEvent(database: string) -> Result {
+    return execute(table(database, ""), "nextEvent", "")
+}
+
+fn statements(database: string) -> Result {
+    return execute(table(database, ""), "statements", "")
+}
+
+// A descriptor names both the SQL relationship and the output JSON field.
+// Reuse a descriptor for eager reads and many-to-many writes.
+struct Relation {
+    name: string
+    definition: string
+}
+
+fn children(model: string, foreignKey: string) -> Relation {
+    return Relation(model, "[\"children\"," + json.quote(model) + "," + json.quote(foreignKey) + "]")
+}
+
+fn oneChild(model: string, foreignKey: string) -> Relation {
+    return Relation(model, "[\"one\"," + json.quote(model) + "," + json.quote(foreignKey) + "]")
+}
+
+fn owner(model: string, foreignKey: string) -> Relation {
+    return Relation(model, "[\"owner\"," + json.quote(model) + "," + json.quote(foreignKey) + "]")
+}
+
+fn manyToMany(model: string, pivot: string, ownerKey: string, relatedKey: string) -> Relation {
+    return Relation(model, "[\"pivot\"," + json.quote(model) + "," + json.quote(pivot) +
+        "," + json.quote(ownerKey) + "," + json.quote(relatedKey) + "]")
+}
+
+fn named(relation: Relation, name: string) -> Relation {
+    return Relation(name, relation.definition)
+}
+
+extern fn ormLoad(database: string, rows: string, name: string, definition: string) -> Result
+
+fn load(database: string, rows: string, relation: Relation) -> Result {
+    return ormLoad(database, rows, relation.name, relation.definition)
+}
+
+fn eager(query: Query, relation: Relation) -> Result {
+    return load(query.database, all(query)?, relation)
+}
+
+struct Link {
+    database: string
+    model: string
+    id: string
+    definition: string
+}
+
+fn link(database: string, model: string, id: string, relation: Relation) -> Link {
+    return Link(database, model, id, relation.definition)
+}
+
+extern fn ormLink(database: string, model: string, id: string, definition: string,
+    operation: string, keys: string) -> Result
+
+fn related(target: Link) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "related", "[]")
+}
+
+fn attach(target: Link, keys: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "attach", keys)
+}
+
+fn detach(target: Link, keys: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "detach", keys)
+}
+
+fn sync(target: Link, keys: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "sync", keys)
+}
+
+fn toggle(target: Link, keys: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "toggle", keys)
+}

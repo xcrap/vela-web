@@ -1,0 +1,54 @@
+import json
+
+extern fn serviceReset(kind: string, enabled: u64) -> Result
+extern fn serviceCalls(kind: string, name: string) -> Result
+extern fn serviceReply(profile: string, method: string, path: string, status: u64, body: string) -> Result
+
+// Fakes are limited to this request or command and require VELA_ENV=testing.
+fn fake(kind: string) -> Result {
+    return serviceReset(kind, 1)
+}
+
+fn restore(kind: string) -> Result {
+    return serviceReset(kind, 0)
+}
+
+fn recorded(kind: string, name: string) -> Result {
+    return serviceCalls(kind, name)
+}
+
+fn assertCount(kind: string, name: string, expected: u64) -> Result {
+    rows = recorded(kind, name)?
+    extra = json.at(rows, expected)
+    if extra.ok { return failure("more calls than expected for " + kind + " " + name) }
+    if expected > 0 {
+        last = json.at(rows, expected - 1)
+        if !last.ok { return failure("fewer calls than expected for " + kind + " " + name) }
+    }
+    return success("")
+}
+
+fn preventStrayRequests() -> Result {
+    fake("http")?
+    return fake("ai")
+}
+
+fn reply(method: string, path: string, status: u64, body: string) -> Result {
+    return serviceReply("http", method, path, status, body)
+}
+
+fn answer(content: string) -> Result {
+    return serviceReply("ai", "POST", "/chat/completions", 200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":" + json.quote(content) + "},\"finish_reason\":\"stop\"}]}")
+}
+
+fn embedding(values: string) -> Result {
+    return serviceReply("ai", "POST", "/embeddings", 200, "{\"data\":[{\"embedding\":" + json.parse(values)? + "}]}")
+}
+
+fn toolCalls(requests: string) -> Result {
+    json.at(requests, 0)?
+    return serviceReply("ai", "POST", "/chat/completions", 200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":" +
+        requests + "},\"finish_reason\":\"tool_calls\"}]}")
+}

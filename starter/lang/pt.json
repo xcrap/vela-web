@@ -1,0 +1,8 @@
+{
+  "board.title": "Notas de campo",
+  "board.refresh": "Atualizar notas",
+  "board.description": "As últimas observações do caderno partilhado.",
+  "notes.0": "Sem notas",
+  "notes.one": "Uma nota",
+  "notes.other": "{{count}} notas"
+}

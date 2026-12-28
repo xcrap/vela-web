@@ -1,0 +1,72 @@
+import support
+
+extern fn transformText(action: string, input: string, a: string, b: string, start: u64, count: u64) -> Result
+extern fn graphemes(input: string) -> u64
+extern fn randomText(length: u64) -> Result
+extern fn randomUuid() -> string
+extern fn validUuid(input: string) -> u64
+
+fn length(input: string) -> u64 { return graphemes(input) }
+fn upper(input: string) -> Result { return transformText("upper", input, "", "", 0, 0) }
+fn lower(input: string) -> Result { return transformText("lower", input, "", "", 0, 0) }
+fn title(input: string) -> Result { return transformText("title", input, "", "", 0, 0) }
+fn trim(input: string) -> Result { return transformText("trim", input, "", "", 0, 0) }
+fn squish(input: string) -> Result { return transformText("squish", input, "", "", 0, 0) }
+fn snake(input: string) -> Result { return transformText("snake", input, "", "", 0, 0) }
+fn kebab(input: string) -> Result { return transformText("kebab", input, "", "", 0, 0) }
+fn camel(input: string) -> Result { return transformText("camel", input, "", "", 0, 0) }
+fn studly(input: string) -> Result { return transformText("studly", input, "", "", 0, 0) }
+fn reverse(input: string) -> Result { return transformText("reverse", input, "", "", 0, 0) }
+
+fn slug(input: string) -> Result {
+    if input.len > 65536 { return failure("string input exceeds limit") }
+    return success(support.slug(input))
+}
+
+fn startsWith(input: string, prefix: string) -> bool {
+    if prefix.len > input.len { return false }
+    for i in 0..prefix.len {
+        if input[i] != prefix[i] { return false }
+    }
+    return true
+}
+
+fn endsWith(input: string, suffix: string) -> bool {
+    if suffix.len > input.len { return false }
+    offset = input.len - suffix.len
+    for i in 0..suffix.len {
+        if input[offset + i] != suffix[i] { return false }
+    }
+    return true
+}
+
+fn replace(input: string, match: string, replacement: string) -> Result {
+    return transformText("replace", input, match, replacement, 0, 0)
+}
+
+fn split(input: string, delimiter: string) -> Result { return transformText("split", input, delimiter, "", 0, 0) }
+fn join(values: string, separator: string) -> Result { return transformText("join", values, separator, "", 0, 0) }
+fn before(input: string, delimiter: string) -> Result { return transformText("before", input, delimiter, "", 0, 0) }
+fn after(input: string, delimiter: string) -> Result { return transformText("after", input, delimiter, "", 0, 0) }
+
+fn take(input: string, count: u64) -> Result { return transformText("take", input, "", "", count, 0) }
+
+fn mask(input: string, symbol: string, start: u64, count: u64) -> Result {
+    return transformText("mask", input, symbol, "", start, count)
+}
+
+fn padLeft(input: string, width: u64, fill: string) -> Result {
+    return transformText("left", input, fill, "", width, 0)
+}
+
+fn padRight(input: string, width: u64, fill: string) -> Result {
+    return transformText("right", input, fill, "", width, 0)
+}
+
+fn padBoth(input: string, width: u64, fill: string) -> Result {
+    return transformText("both", input, fill, "", width, 0)
+}
+
+fn uuid() -> string { return randomUuid() }
+fn isUuid(input: string) -> bool { return validUuid(input) == 1 }
+fn random(length: u64) -> Result { return randomText(length) }

@@ -1,0 +1,104 @@
+import json
+import web
+
+struct Router {
+    method: string
+    path: string
+    matched: bool
+    params: string
+    allow: string
+}
+
+fn start(request: web.Request) -> Router {
+    return Router(request.method, request.path, false, "{}", "")
+}
+
+fn endOfSegment(path: string, start: u64) -> u64 {
+    i = start
+    while i < path.len && path[i] != 47 { i = i + 1 }
+    return i
+}
+
+// Walk the two paths together. Braces capture exactly one nonempty segment.
+fn capture(pattern: string, path: string) -> Result {
+    if !contains(pattern, "{") {
+        if pattern == path { return success("{}") }
+        return failure("no match")
+    }
+    return captureSegments(pattern, path)
+}
+
+fn captureSegments(pattern: string, path: string) -> Result {
+    params = "{"
+    a = 1
+    b = 1
+    while a < pattern.len && b < path.len {
+        end = endOfSegment(pattern, a)
+        stop = endOfSegment(path, b)
+        if end == a || stop == b { return failure("empty segment") }
+        if pattern[a] == 123 && pattern[end - 1] == 125 && end - a > 2 {
+            value = slice(path, b, stop)?
+            key = slice(pattern, a + 1, end - 1)?
+            if params != "{" { params = params + "," }
+            params = params + json.quote(key) + ":" + json.quote(value)
+        } else {
+            // Compare literal segments in place. Only named parameters need
+            // an owned substring, even when the route has several segments.
+            if end - a != stop - b { return failure("no match") }
+            for i in 0..end - a {
+                if pattern[a + i] != path[b + i] { return failure("no match") }
+            }
+        }
+        a = end + 1
+        b = stop + 1
+    }
+    if a != pattern.len + 1 || b != path.len + 1 { return failure("no match") }
+    return success(params + "}")
+}
+
+fn route(router: Router, method: string, pattern: string) -> Router {
+    next = router
+    if router.method == "--routes" {
+        print(method + "\t" + pattern)
+        return next
+    }
+    // A literal route has no captures. Avoid creating a Result for every
+    // unsuccessful comparison or empty parameter set during dispatch.
+    next.matched = false
+    params = "{}"
+    if contains(pattern, "{") {
+        match = captureSegments(pattern, router.path)
+        if !match.ok { return next }
+        params = match.value
+    } else if pattern != router.path { return next }
+    next.matched = router.method == method
+    if next.matched {
+        next.params = params
+    } else {
+        if next.allow != "" { next.allow = next.allow + ", " }
+        next.allow = next.allow + method
+        if method == "GET" { next.allow = next.allow + ", HEAD" }
+    }
+    return next
+}
+
+fn get(router: Router, pattern: string) -> Router {
+    return route(router, "GET", pattern)
+}
+
+fn post(router: Router, pattern: string) -> Router {
+    return route(router, "POST", pattern)
+}
+
+fn param(router: Router, key: string) -> string {
+    value = json.getString(router.params, key)
+    if !value.ok { fail("Missing route parameter " + key) }
+    return value.value
+}
+
+fn unmatched(router: Router) -> web.Response {
+    if router.allow == "" { return web.error(404, "Not found") }
+    response = web.error(405, "Method not allowed")
+    response.allow = router.allow
+    return response
+}

@@ -1,0 +1,42 @@
+import json
+import template
+
+// Keep locale selection explicit. Replace en with your project's fallback.
+fn translate(locale: string, key: string) -> Result {
+    if !template.valid(locale) { return failure("Invalid locale") }
+    catalog = readFile("lang/" + locale + ".json")
+    if catalog.ok {
+        entry = json.getString(catalog.value, key)
+        if entry.ok { return entry }
+    }
+    return json.getString(readFile("lang/en.json")?, key)
+}
+
+// Exact counts override the language's singular and plural entries.
+fn category(locale: string, count: u64) -> string {
+    if locale == "ja" || locale == "ko" || locale == "zh" { return "other" }
+    if locale == "pl" || locale == "ru" || locale == "uk" {
+        units = count % 10
+        pair = count % 100
+        if count == 1 || (locale != "pl" && units == 1 && pair != 11) { return "one" }
+        if units >= 2 && units <= 4 && (pair < 12 || pair > 14) { return "few" }
+        return "many"
+    }
+    if count == 1 || (count == 0 && (locale == "fr" || locale == "pt_BR")) { return "one" }
+    return "other"
+}
+
+fn lookupCount(locale: string, key: string, count: u64) -> Result {
+    catalog = readFile("lang/" + locale + ".json")?
+    exact = json.getString(catalog, key + "." + text(count))
+    if exact.ok { return exact }
+    return json.getString(catalog, key + "." + category(locale, count))
+}
+
+fn plural(locale: string, key: string, count: u64) -> Result {
+    if !template.valid(locale) { return failure("Invalid locale") }
+    choice = lookupCount(locale, key, count)
+    if !choice.ok { choice = lookupCount("en", key, count) }
+    if !choice.ok { return failure("Missing plural form") }
+    return template.render(choice.value, "{\"count\":" + text(count) + "}")
+}

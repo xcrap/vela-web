@@ -1,0 +1,5 @@
+// Request and reply validation in native/*.c needs the core string and
+// JSON runtime. Emit a library, leaving main and application dispatch to C.
+fn transportRuntime(input: string) -> string {
+    return jsonQuote(input)
+}

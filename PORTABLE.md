@@ -1,0 +1,80 @@
+# Portable Vela Web
+
+Use this application on Linux ARM64 or Apple Silicon. See the [framework guide](README.md) for the macOS starter with account management and release bundles.
+
+Build a local MVC app with native Vela routes, controllers, views and SQLite queries. The [example](example/) is a working notebook. Add notes in a browser, follow a note's permalink, or use the JSON API.
+
+## Start a project
+
+Use the [Vela toolchain](../../README.md) and Python 3.9 or newer. From the repository root, run
+
+```sh
+./vela web --portable new .build/notes
+./vela web routes .build/notes
+./vela web test .build/notes
+./vela web migrate .build/notes
+./vela web serve .build/notes --port 8000
+```
+
+Open [the notebook](http://127.0.0.1:8000/). In another terminal, try
+
+```sh
+curl -i http://127.0.0.1:8000/api/notes \
+  -H 'Content-Type: application/json' -d '{"title":"Watch the sunset at Capelinhos"}'
+curl http://127.0.0.1:8000/api/notes
+```
+
+`new` (also `scaffold`) requires a new directory. Choose a directory outside `.build` for a project you intend to keep. Other commands default to the current directory. Use `--port 0` to pick a free port. Stop with Ctrl-C and restart after editing Vela code. To run the included example directly, use `packages/vela-web/example` as the app directory.
+
+## Follow a request
+
+| Route | Action |
+| --- | --- |
+| `GET /` | Display a form and the 20 most recent notes |
+| `POST /notes` | Save a note and redirect to the index with 303 |
+| `GET /notes/{id}` | Render one note or return 404 for an unknown ID |
+| `GET /api/notes` | Return the 20 most recent notes as a JSON array |
+| `POST /api/notes` | Save a title and return it as JSON with 201 |
+
+[main.vel](example/main.vel) declares routes in order. The first matching method and path wins. The same declarations power `web routes`. [router.vel](example/router.vel) captures one nonempty path segment per named parameter. Use distinct names inside braces. Paths are case sensitive and trailing slashes matter. The adapter decodes percent escapes once and ignores the query string. HEAD uses GET without sending the body. A method mismatch on a known path returns 405 with an Allow header.
+
+To add a route, put this before `return router.unmatched(r)` in `dispatch`
+
+```vela
+r = router.get(r, "/hello/{name}")
+if r.matched {
+    name = router.param(r, "name")
+    return web.html(200, "<h1>Hello " + escapeHtml(name) + "</h1>")
+}
+```
+
+[controller.vel](example/controller.vel) checks the ID and uses [web.required](example/web.vel) to validate a single-line title of up to 120 UTF-8 bytes. Missing, blank or invalid values return 422. [model.vel](example/model.vel) binds values to SQL placeholders. [view.vel](example/view.vel) escapes text with `escapeHtml`. Only pass trusted markup to `web.html`. Use `json.quote` for strings in JSON responses. Check the `.ok` field of a `Result` before using its value, or propagate errors with `?` from a function returning `Result`.
+
+## Migrations and tests
+
+Add numbered UTF-8 SQL files under [migrations/](example/migrations/). The migration command applies pending files in filename order, in one transaction, and records their names and checksums in `_migrations`. Leave transaction control to the runner. Append new files when changing the schema. Editing, removing or reordering applied files stops migration. The local database lives in `storage/app.sqlite3`. Serving requires an up-to-date database.
+
+`web test` compiles the app, migrates a fresh temporary database and runs [tests.json](example/tests.json) in order over real loopback HTTP. Each case requires `method`, `path` and an expected `status`. Send an optional JSON object with `body`. Check the response using `json` for the whole decoded value, `contains` for a substring, or `location` for a redirect. A failing case exits nonzero. Run the portable integration tests separately with `python3 packages/vela-web/test.py`.
+
+## Local development boundary
+
+The Python standard library handles the CLI, migration transactions, HTTP transport and test client. The adapter binds to `127.0.0.1`, checks Host and any Origin header, and accepts UTF-8 JSON objects or URL-encoded forms up to 16 KiB. Duplicate keys, encoded path separators and chunked requests are rejected. There are no Python package dependencies.
+
+`serve` builds once. Each request starts the compiled executable with four arguments, in order, for the method, decoded path, JSON body and absolute database path. [web.send](example/web.vel) prints the status, format and allowed methods on separate lines, then the response body. Reserve stdout for this protocol. A failed handler or five-second handler timeout gives a generic 500 response. `routes` runs the same executable with `--routes` and skips controller calls.
+
+Use trusted apps and synthetic data. Other local processes can reach the server and may see request arguments. There is no authentication or TLS. Keep this development server on loopback.
+
+## Vela 0.5 native preview
+
+The optional [native worker](native/README.md) compiles the same routes into a persistent executable. It dispatches each request directly to Vela and releases the request and response strings before accepting the next connection. The existing Python server stays available by default. Both modes use the same migrations and test cases.
+
+With Homebrew llhttp installed, run these from the root of the 0.5 checkout.
+
+```sh
+./vela web test packages/vela-web/example --native
+./vela web --portable new .build/notes
+./vela web migrate .build/notes
+./vela web serve .build/notes --native --port 0 --workers 4
+```
+
+Native mode serves one request at a time by default. Pass `--workers 2` through `--workers 16` to `serve` or `test` for concurrent handling on one loopback address. Each worker has independent memory and shares the SQLite database. The development supervisor replaces failed workers up to three times in ten seconds. Tests fail on any worker exit. See [limits and shutdown](native/README.md) and [matched comparison](bench/README.md).

@@ -1,0 +1,10 @@
+<small>Account recovery</small>
+<h1>Forgot your password?</h1>
+<form class="login" method="post" action="/account/forgot">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="email">Email address</label>
+  <input type="email" name="email" id="email" autocomplete="username" required>
+  <p>Enter your account email to request a single-use reset code.</p>
+  <button>Send reset code</button>
+</form>
+<footer><a href="/account">Back to account</a><a href="/account/reset">I have a code</a></footer>

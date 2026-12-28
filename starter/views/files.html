@@ -1,0 +1,27 @@
+<small>{{email}}</small>
+<h1>Private files</h1>
+<p><a href="/account/security">Account security</a></p>
+<label for="file">Choose a file under 2 MiB</label>
+<form method="post" action="/account/upload" enctype="multipart/form-data">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <input type="file" id="file" required name="file">
+  <button>Upload</button>
+</form>
+<form class="files" method="post" action="/account/delete">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  {{#files}}
+  <div class="row">
+    <a href="/api/files/{{key}}" download="{{name}}">{{name}}</a>
+    <small>{{size}} bytes</small>
+    <button class="link" name="key" value="{{key}}" aria-label="Delete {{name}}">Delete</button>
+  </div>
+  {{/files}}
+  {{^files}}<p>No uploads yet. Your files are only visible to your account.</p>{{/files}}
+</form>
+<footer>
+  <a href="/">All notes</a>
+  <form method="post" action="/account/logout">
+    <input type="hidden" name="_token" value="{{csrf}}">
+    <button class="link">Sign out</button>
+  </form>
+</footer>

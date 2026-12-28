@@ -1,0 +1,67 @@
+"""Generate reviewable Caddy and launchd files without loading any service."""
+
+from pathlib import Path
+import plistlib
+import re
+import tempfile
+
+
+def add_commands(commands):
+    service = commands.add_parser("service:plan", help="write Caddy and launchd files to a new directory")
+    service.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+    service.add_argument("--socket", type=Path, required=True)
+    service.add_argument("--origin", required=True)
+    service.add_argument("--storage", type=Path, required=True)
+    service.add_argument("--key-file", type=Path, required=True)
+    service.add_argument("--previous-key-file", type=Path, action="append", default=[])
+    service.add_argument("--label", default="local.vela.notes")
+    service.add_argument("-o", "--output", type=Path, required=True)
+
+
+def proxy(origin, socket):
+    if (not re.fullmatch(r"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?", origin)
+            or ".." in origin or len(origin) > 260):
+        raise ValueError("Expected a lowercase HTTPS origin without a trailing slash")
+    if len(socket.as_posix().encode()) >= 104 or not re.fullmatch(r"/[0-9a-zA-Z/_.-]+", str(socket)):
+        raise ValueError("Choose a short, absolute socket path with simple ASCII names")
+    return f"""{origin} {{
+    reverse_proxy unix/{socket} {{
+        header_up Host {{http.request.hostport}}
+        header_up X-Forwarded-For {{http.request.remote.host}}
+        header_up X-Forwarded-Proto https
+    }}
+}}
+"""
+
+
+def plan(args, app):
+    if not re.fullmatch("[a-z][a-z0-9.-]{1,90}", args.label):
+        raise ValueError("Expected a lowercase service label")
+    if args.output.exists() or args.output.is_symlink():
+        raise ValueError(f"Destination already exists: {args.output}")
+    socket, key, storage = args.socket.absolute(), args.key_file.absolute(), args.storage.absolute()
+    services = {
+        "web": ["start", "--origin", args.origin, "--socket", str(socket), "--key-file", str(key)],
+        "queue": ["queue:work", "--watch"],
+        "scheduler": ["schedule:work"],
+    }
+    for previous in args.previous_key_file:
+        services["web"].extend(["--previous-key-file", str(previous.absolute())])
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        stage = Path(tmp) / "plan"
+        stage.mkdir(mode=0o700)
+        (stage / "Caddyfile").write_text(proxy(args.origin, socket))
+        for name, command in services.items():
+            label = args.label + "." + name
+            config = {
+                "Label": label,
+                "ProgramArguments": [str(app / "web"), *command, "--storage", str(storage)],
+                "WorkingDirectory": str(app),
+                "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 25,
+                "StandardOutPath": str(storage / (name + ".log")),
+                "StandardErrorPath": str(storage / (name + ".error.log")),
+                "Umask": 0o077,
+            }
+            (stage / (label + ".plist")).write_bytes(plistlib.dumps(config))
+        stage.rename(args.output)
+    print(f"Generated {args.output}. No services installed.")

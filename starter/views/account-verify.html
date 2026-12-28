@@ -1,0 +1,11 @@
+<small>Account security</small>
+<h1>Verify your email</h1>
+{{?notice}}<p role="status">{{notice}}</p>{{/notice}}
+<form class="login" method="post" action="/account/verify">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="token">Verification code</label>
+  <input id="token" name="token" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required>
+  <p>Paste the code from your latest email. It expires in 15 minutes.</p>
+  <button>Verify email</button>
+</form>
+<footer><a href="/account/security">Back to security</a></footer>

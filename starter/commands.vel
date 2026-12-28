@@ -1,0 +1,8 @@
+import model
+
+// Print the returned text exactly once. Propagate a failure to exit nonzero.
+fn run(database: string, name: string, input: string) -> Result {
+    if name == "notes:list" { return model.recent(database) }
+    if name == "inspect" { return success(input) }
+    return failure("Unknown application command")
+}

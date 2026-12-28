@@ -1,0 +1,248 @@
+import authProviders
+import auth
+import authFactors
+import json
+import router
+import template
+import view
+import web
+
+fn page(title: string, name: string, fields: string, status: u64) -> web.Response {
+    csrf = auth.csrf()
+    if csrf == "" { return web.error(403, "Browser session required") }
+    notice = auth.get("account.notice")
+    data = "{\"csrf\":" + json.quote(csrf) + ",\"notice\":" + json.quote(notice.value) + fields + "}"
+    content = template.view(name, data)
+    if !content.ok { return web.error(500, "Could not load account view") }
+    return web.html(status, view.page(title, content.value))
+}
+
+fn notice(path: string, message: string) -> web.Response {
+    auth.flash("account.notice", message)
+    return web.redirect(path)
+}
+
+fn errorMessage(response: web.Response) -> string {
+    error = json.getString(response.body, "error")
+    if !error.ok { return "Please try again." }
+    return error.value
+}
+
+fn error(response: web.Response, path: string) -> web.Response {
+    return page("Review request", "account-error", ",\"message\":" + json.quote(errorMessage(response)) +
+        ",\"path\":" + json.quote(path), response.status)
+}
+
+fn challenge(message: string, status: u64) -> web.Response {
+    return page("Confirm sign in", "account-challenge", ",\"error\":" + json.quote(message), status)
+}
+
+fn security(request: web.Request) -> web.Response {
+    identity = auth.user()
+    if !identity.ok { return web.redirect("/account") }
+    email = json.getString(identity.value, "email")
+    status = authFactors.perform(request, "status")
+    if status.status != 200 { return error(status, "/account") }
+    enabled = json.raw(status.body, "enabled")
+    remaining = json.raw(status.body, "remaining")
+    verified = "false"
+    if auth.verified() { verified = "true" }
+    providers = authProviders.providers(auth.csrf())
+    return page("Account security", "account-security", ",\"providers\":" + providers +
+        ",\"email\":" + json.quote(email.value) +
+        ",\"verified\":" + verified + ",\"enabled\":" + enabled.value + ",\"remaining\":" + remaining.value, 200)
+}
+
+fn recoveryCodes(body: string) -> Result {
+    codes = json.raw(body, "recovery_codes")?
+    rows = "["
+    for i in 0..8 {
+        if i > 0 { rows = rows + "," }
+        rows = rows + "{\"code\":" + json.quote(json.at(codes, i)?) + "}"
+    }
+    return success(rows + "]")
+}
+
+fn factor(request: web.Request, action: string) -> web.Response {
+    result = authFactors.perform(request, action)
+    if result.status != 200 {
+        if action == "confirm" && result.status == 422 {
+            return page("Confirm setup", "account-confirm", "", 422)
+        }
+        return error(result, "/account/security")
+    }
+    if action == "disable" { return notice("/account/security", "Two-factor authentication is off.") }
+    if action == "cancel" { return notice("/account/security", "Setup canceled.") }
+    if action == "enroll" {
+        qr = json.getString(result.body, "qr_png")
+        secret = json.getString(result.body, "secret")
+        return page("Set up authenticator", "account-enroll", ",\"qr\":" + json.quote(qr.value) +
+            ",\"secret\":" + json.quote(secret.value), 200)
+    }
+    codes = recoveryCodes(result.body)
+    if !codes.ok { return web.error(500, "Could not show recovery codes") }
+    return page("Recovery codes", "account-codes", ",\"codes\":" + codes.value, 200)
+}
+
+fn verifyAddress(request: web.Request) -> web.Response {
+    identity = auth.user()
+    if !identity.ok { return web.redirect("/account") }
+    if !auth.verify(request) { return error(auth.recovery(403), "/account/security") }
+    email = json.getString(identity.value, "email")
+    result = auth.recovery(auth.authSendCode(email.value, auth.submitted(request), 0))
+    if result.status != 202 { return error(result, "/account/security") }
+    return notice("/account/verify", "Check your inbox for the verification code.")
+}
+
+fn recover(request: web.Request, kind: string) -> web.Response {
+    if kind == "forgot" {
+        result = auth.sendCode(request, 1)
+        if result.status != 202 { return error(result, "/account/forgot") }
+        return notice("/account/reset", "If the address is registered, a code will arrive by email.")
+    }
+    if kind == "reset" {
+        password = authFactors.input(request, "password")
+        if password != authFactors.input(request, "confirmation") {
+            return error(web.error(422, "Passwords do not match."), "/account/reset")
+        }
+        result = auth.confirmCode(request, 1)
+        if result.status != 200 { return error(result, "/account/reset") }
+        return notice("/account", "Your password was reset. Sign in with the new password.")
+    }
+    result = auth.confirmCode(request, 0)
+    if result.status != 200 { return error(result, "/account/verify") }
+    identity = auth.user()
+    if identity.ok { return notice("/account/security", "Email address verified.") }
+    return notice("/account", "Email address verified. Sign in to continue.")
+}
+
+fn tokenForm(request: web.Request, settings: string) -> Result {
+    name = web.required(request.body, "name", 80)?
+    options = json.raw(settings, "permissions")?
+    abilities = ""
+    index = 0
+    option = json.at(options, index)
+    while option.ok {
+        permission = json.getString(option.value, "name")?
+        choice = authFactors.input(request, "scope." + permission)
+        if choice == "1" {
+            if abilities != "" { abilities = abilities + "," }
+            abilities = abilities + json.quote(permission)
+        }
+        index = index + 1
+        option = json.at(options, index)
+    }
+    return success("{\"name\":" + json.quote(name) + ",\"_token\":" + json.quote(auth.submitted(request)) +
+        ",\"abilities\":[" + abilities + "]}")
+}
+
+fn tokens(request: web.Request) -> web.Response {
+    if request.method == "POST" && !auth.verify(request) { return error(auth.recovery(403), "/account/tokens") }
+    if request.path == "/account/tokens/revoke" {
+        id = authFactors.input(request, "id")
+        deletion = web.Request("DELETE", request.path, request.body, request.database)
+        result = auth.tokens(deletion, id)
+        if result.status != 200 { return error(result, "/account/tokens") }
+        return notice("/account/tokens", "Token revoked.")
+    }
+    settings = auth.authTokens("FORM", "", "", "", auth.csrf())
+    if settings == "guest" || settings == "forbidden" { return web.redirect("/account") }
+    if settings == "" { return web.error(500, "Could not load tokens") }
+    if request.method == "GET" {
+        permissions = json.raw(settings, "permissions")
+        list = json.raw(settings, "tokens")
+        return page("API tokens", "account-tokens", ",\"tokens\":" + list.value +
+            ",\"permissions\":" + permissions.value, 200)
+    }
+    body = tokenForm(request, settings)
+    if !body.ok { return error(web.error(422, body.error), "/account/tokens") }
+    submitted = web.Request("POST", request.path, body.value, request.database)
+    result = auth.tokens(submitted, "")
+    if result.status != 201 { return error(result, "/account/tokens") }
+    token = json.getString(result.body, "token")
+    return page("Save token", "account-secret", ",\"token\":" + json.quote(token.value), 200)
+}
+
+fn provider(request: web.Request, name: string, action: string) -> web.Response {
+    result = authProviders.perform(request, name, action)
+    if result.status >= 400 { return error(result, "/account") }
+    if action == "unlink" { return notice("/account/security", "Provider disconnected.") }
+    target = json.getString(result.body, "url")
+    if !target.ok { return web.error(500, "Could not start sign in") }
+    return page("Continue to provider", "account-provider", ",\"url\":" + json.quote(target.value) +
+        ",\"name\":" + json.quote(name), 200)
+}
+
+fn finishSignup(request: web.Request) -> web.Response {
+    password = authFactors.input(request, "password")
+    if password != authFactors.input(request, "confirmation") {
+        return error(web.error(422, "Passwords do not match."), "/account/enroll")
+    }
+    result = authProviders.confirm(request)
+    if result.status != 201 { return error(result, "/account/enroll") }
+    return notice("/account/security", "Account created and provider connected.")
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    r = router.start(request)
+    r = router.post(r, "/account/oauth/{provider}/start")
+    if r.matched { return provider(request, router.param(r, "provider"), "start") }
+    r = router.post(r, "/account/oauth/{provider}/enroll")
+    if r.matched { return provider(request, router.param(r, "provider"), "enroll") }
+    r = router.post(r, "/account/oauth/{provider}/link")
+    if r.matched { return provider(request, router.param(r, "provider"), "link") }
+    r = router.post(r, "/account/oauth/{provider}/unlink")
+    if r.matched { return provider(request, router.param(r, "provider"), "unlink") }
+    r = router.get(r, "/account/oauth/unavailable")
+    if r.matched {
+        return error(web.error(401, "Could not complete authorization. To link an existing account, sign in with your password first."), "/account")
+    }
+    r = router.get(r, "/account/enroll")
+    if r.matched {
+        if !authProviders.canEnroll() { return web.error(403, "Registration is closed") }
+        return page("Finish registration", "account-signup", "", 200)
+    }
+    r = router.post(r, "/account/enroll")
+    if r.matched { return finishSignup(request) }
+    r = router.get(r, "/account/security")
+    if r.matched { return security(request) }
+    r = router.get(r, "/account/challenge")
+    if r.matched { return challenge("", 200) }
+    r = router.post(r, "/account/challenge")
+    if r.matched {
+        result = auth.challenge(request)
+        if result.status == 200 { return web.redirect("/account") }
+        return challenge(errorMessage(result), result.status)
+    }
+    r = router.post(r, "/account/two-factor/enroll")
+    if r.matched { return factor(request, "enroll") }
+    r = router.post(r, "/account/two-factor/confirm")
+    if r.matched { return factor(request, "confirm") }
+    r = router.post(r, "/account/two-factor/cancel")
+    if r.matched { return factor(request, "cancel") }
+    r = router.post(r, "/account/two-factor/recoveries")
+    if r.matched { return factor(request, "recoveries") }
+    r = router.post(r, "/account/two-factor/disable")
+    if r.matched { return factor(request, "disable") }
+    r = router.get(r, "/account/forgot")
+    if r.matched { return page("Forgot password", "account-forgot", "", 200) }
+    r = router.post(r, "/account/forgot")
+    if r.matched { return recover(request, "forgot") }
+    r = router.get(r, "/account/reset")
+    if r.matched { return page("Reset password", "account-reset", "", 200) }
+    r = router.post(r, "/account/reset")
+    if r.matched { return recover(request, "reset") }
+    r = router.get(r, "/account/verify")
+    if r.matched { return page("Verify email", "account-verify", "", 200) }
+    r = router.post(r, "/account/verify/send")
+    if r.matched { return verifyAddress(request) }
+    r = router.post(r, "/account/verify")
+    if r.matched { return recover(request, "verify") }
+    r = router.get(r, "/account/tokens")
+    if r.matched { return tokens(request) }
+    r = router.post(r, "/account/tokens")
+    if r.matched { return tokens(request) }
+    r = router.post(r, "/account/tokens/revoke")
+    if r.matched { return tokens(request) }
+    return router.unmatched(r)
+}

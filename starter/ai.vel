@@ -1,0 +1,81 @@
+import httpClient
+import json
+
+extern fn aiValidate(schema: string) -> Result
+extern fn aiCheck(schema: string, content: string) -> Result
+
+fn call(path: string, payload: string) -> Result {
+    reply = httpClient.clientRequest("ai", "POST", path,
+        "{\"Content-Type\":\"application/json\"}", payload, 30)?
+    return json.parse(httpClient.requireSuccess(reply)?)
+}
+
+fn chat(model: string, messages: string, format: string) -> Result {
+    json.at(messages, 0)?
+    if model == "" { return failure("missing chat model") }
+    data = "{\"model\":" + json.quote(model) + ",\"messages\":" + messages
+    if format != "" { data = data + ",\"response_format\":" + json.parse(format)? }
+    reply = call("/chat/completions", data + "}")?
+    choice = json.at(json.raw(reply, "choices")?, 0)?
+    reason = json.getString(choice, "finish_reason")
+    if reason.ok && reason.value != "stop" { return failure("incomplete chat response") }
+    return json.getString(json.raw(choice, "message")?, "content")
+}
+
+fn messages(prompt: string) -> string {
+    return "[{\"role\":\"user\",\"content\":" + json.quote(prompt) + "}]"
+}
+
+fn prompt(model: string, input: string) -> Result {
+    return chat(model, messages(input), "")
+}
+
+fn structured(model: string, input: string, schema: string) -> Result {
+    if json.getString(schema, "type")? != "object" { return failure("expected an object schema") }
+    aiValidate(schema)?
+    format = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":" + schema + "}}"
+    content = chat(model, messages(input), format)?
+    return aiCheck(schema, json.parse(content)?)
+}
+
+fn embed(model: string, input: string) -> Result {
+    if model == "" { return failure("missing embedding model") }
+    reply = call("/embeddings", "{\"model\":" + json.quote(model) + ",\"input\":" + json.quote(input) + "}")?
+    row = json.at(json.raw(reply, "data")?, 0)?
+    vector = json.raw(row, "embedding")?
+    json.at(vector, 0)?
+    return aiCheck("{\"type\":\"array\",\"items\":{\"type\":\"number\"}}", vector)
+}
+
+// Pull one decoded token at a time. An empty successful token marks [DONE].
+fn stream(model: string, input: string) -> Result {
+    if model == "" { return failure("missing chat model") }
+    data = "{\"model\":" + json.quote(model) + ",\"messages\":" + messages(input) + ",\"stream\":true}"
+    return httpClient.clientEvents("ai", "POST", "/chat/completions",
+        "{\"Content-Type\":\"application/json\"}", data, 30)
+}
+
+fn close(handle: string) -> Result {
+    return httpClient.closeEvents(handle)
+}
+
+fn next(handle: string) -> Result {
+    while true {
+        event = httpClient.nextEvent(handle)?
+        if event == "[DONE]" { return close(handle) }
+        choices = json.raw(event, "choices")
+        if !choices.ok {
+            close(handle)?
+            return failure("invalid AI stream")
+        }
+        choice = json.at(choices.value, 0)
+        if choice.ok {
+            delta = json.raw(choice.value, "delta")
+            if delta.ok {
+                token = json.getString(delta.value, "content")
+                if token.ok && token.value != "" { return token }
+            }
+        }
+    }
+    return failure("AI stream ended")
+}

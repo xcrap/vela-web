@@ -1,0 +1,79 @@
+import head
+import web
+import view
+
+extern fn pageRequested(component: string, field: string) -> u64
+extern fn pageOption(kind: string, key: string, value: string) -> Result
+extern fn pageRender(data: string) -> string
+
+fn requested(component: string, field: string) -> bool {
+    return pageRequested(component, field) == 1
+}
+
+fn deferred(field: string, group: string) -> Result {
+    return pageOption("defer", field, group)
+}
+
+fn share(field: string, document: string) -> Result {
+    return pageOption("share", field, document)
+}
+
+fn flash(field: string, document: string) -> Result {
+    return pageOption("flash", field, document)
+}
+
+fn scroll(field: string, pagination: string) -> Result {
+    pageOption("scroll", field, pagination)?
+    if web.header("X-Inertia-Infinite-Scroll-Merge-Intent") == "prepend" {
+        return pageOption("prepend", field + ".data", "")
+    }
+    return pageOption("merge", field + ".data", "")
+}
+
+fn encryptHistory() -> Result {
+    return pageOption("history", "encryptHistory", "true")
+}
+
+fn clearHistory() -> Result {
+    return pageOption("history", "clearHistory", "true")
+}
+
+extern fn pageData(name: string, props: string, version: string) -> Result
+extern fn assetVersion() -> string
+extern fn assetText(name: string) -> Result
+extern fn target() -> string
+
+fn asset(name: string) -> web.Response {
+    text = assetText(name)
+    if !text.ok { return web.error(404, "Asset not found") }
+    if contains(name, ".css") { return web.Response(200, "css", "", text.value) }
+    return web.Response(200, "js", "", text.value)
+}
+
+fn page(component: string, props: string, locale: string, title: string, description: string) -> web.Response {
+    version = assetVersion()
+    if version == "" { return web.error(404, "Frontend unavailable") }
+    web.setHeader("Vary", "X-Inertia")
+    web.setHeader("Content-Language", locale)
+    visit = web.header("X-Inertia") == "true"
+    client = web.header("X-Inertia-Version")
+    if visit && client != "" && client != version {
+        web.setHeader("X-Inertia-Location", target())
+        return web.data(409, "{}")
+    }
+    data = pageData(component, props, version)
+    if !data.ok { return web.error(500, "Invalid page") }
+    if visit {
+        web.setHeader("X-Inertia", "true")
+        return web.data(200, data.value)
+    }
+    root = pageRender(data.value)
+    if root == "" {
+        root = "<script data-page='app' type='application/json'>" + data.value + "</script><div id='app'></div>"
+    }
+    return web.html(200, "<!doctype html><html lang='" + escapeHtml(locale) + "'><head><meta charset='utf-8'>" +
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>" +
+        head.render(title, description) + "<style>" + view.styles() + "</style>" +
+        "<script type='module' src='/assets/app.js'></script></head><body>" +
+        root + "</body></html>")
+}

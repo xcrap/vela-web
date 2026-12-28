@@ -1,0 +1,39 @@
+import services
+import sqlite
+import json
+
+fn define(database: string, name: string, scope: string, value: string, percent: u64) -> Result {
+    if services.distributed() { return services.queueCall("flag:set", name, scope, value, text(percent)) }
+    json.parse(value)?
+    return sqlite.exec(database, "INSERT INTO _vx_features(name,scope,value,percent) VALUES (?,?,?,?) " +
+        "ON CONFLICT(name,scope) DO UPDATE SET value=excluded.value,percent=excluded.percent",
+        name, scope, value, text(percent))
+}
+
+fn forget(database: string, name: string, scope: string) -> Result {
+    if services.distributed() { return services.queueCall("flag:forget", name, scope, "", "") }
+    return sqlite.exec(database, "DELETE FROM _vx_features WHERE name=? AND scope=?", name, scope)
+}
+
+// Stable FNV-1a bucket over UTF-8 bytes for gradual rollout. Empty scope is global.
+fn bucket(name: string, scope: string) -> u64 {
+    subject = text(name.len) + ":" + name + scope
+    hash = 14695981039346656037
+    for byte in subject { hash = (hash ^ byte) * 1099511628211 }
+    return hash % 100
+}
+
+fn value(database: string, name: string, scope: string) -> Result {
+    if services.distributed() { return services.queueCall("flag:get", name, scope, text(bucket(name, scope)), "") }
+    rows = sqlite.query(database, "SELECT json(value) AS value FROM (SELECT value,percent FROM _vx_features " +
+        "WHERE name=? AND (scope=? OR scope='') ORDER BY length(scope) DESC LIMIT 1) " +
+        "WHERE percent>CAST(? AS INTEGER)", name, scope, text(bucket(name, scope)))?
+    if rows == "[]" { return success("false") }
+    row = json.at(rows, 0)?
+    return json.getString(row, "value")
+}
+
+fn enabled(database: string, name: string, scope: string) -> bool {
+    flag = value(database, name, scope)
+    return flag.ok && flag.value == "true"
+}

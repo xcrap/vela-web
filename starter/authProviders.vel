@@ -1,0 +1,79 @@
+import json
+import router
+import web
+
+extern fn authOAuth(provider: string, action: string, csrf: string, password: string, state: string, code: string, email: string) -> string
+extern fn authSignupEnabled() -> u64
+extern fn authSignupConfirm(token: string, password: string, csrf: string) -> u64
+extern fn authProviderList(csrf: string) -> string
+
+fn canEnroll() -> bool {
+    return authSignupEnabled() == 1
+}
+
+fn providers(csrf: string) -> string {
+    items = authProviderList(csrf)
+    if items == "" { return "[]" }
+    return items
+}
+
+fn confirm(request: web.Request) -> web.Response {
+    csrf = json.getString(request.body, "_token")
+    code = json.getString(request.body, "token")
+    password = json.getString(request.body, "password")
+    status = authSignupConfirm(code.value, password.value, csrf.value)
+    if status == 201 { return web.data(201, "{\"linked\":true}") }
+    if status == 403 { return web.error(403, "Registration is closed or the session expired") }
+    if status == 429 { return web.error(429, "Too many attempts") }
+    if status == 422 { return web.error(422, "Check the code and use a password of at least 15 characters") }
+    return web.error(500, "Registration unavailable")
+}
+
+fn perform(request: web.Request, provider: string, action: string) -> web.Response {
+    csrf = json.getString(request.body, "_token")
+    password = json.getString(request.body, "password")
+    email = json.getString(request.body, "email")
+    result = authOAuth(provider, action, csrf.value, password.value, web.query("state"), web.query("code"), email.value)
+    if result == "enrollment" { return web.data(202, "{\"enrollment\":true}") }
+    if result == "202" { return web.data(202, "{\"two_factor\":true}") }
+    if result == "401" { return web.error(401, "Account unavailable") }
+    if result == "403" { return web.error(403, "Invalid session or state") }
+    if result == "404" { return web.error(404, "Provider or link unavailable") }
+    if result == "409" { return web.error(409, "Account already signed in or linked") }
+    if result == "422" { return web.error(422, "Missing password or authorization code") }
+    if result == "429" { return web.error(429, "Too many attempts") }
+    if result == "502" { return web.error(502, "Provider authorization failed") }
+    if result == "" || result == "500" { return web.error(500, "Sign in unavailable") }
+    return web.data(200, result)
+}
+
+fn callback(request: web.Request, provider: string) -> web.Response {
+    reply = perform(request, provider, "callback")
+    if !contains(web.header("Accept"), "text/html") { return reply }
+    if reply.status >= 400 { return web.redirect("/account/oauth/unavailable") }
+    if reply.status == 202 {
+        enrollment = json.get(reply.body, "enrollment")
+        if enrollment.ok { return web.redirect("/account/enroll") }
+        return web.redirect("/account/challenge")
+    }
+    linked = json.get(reply.body, "linked")
+    if linked.ok { return web.redirect("/account/security") }
+    return web.redirect("/account")
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    r = router.start(request)
+    r = router.post(r, "/auth/oauth/confirm")
+    if r.matched { return confirm(request) }
+    r = router.post(r, "/auth/oauth/{provider}/enroll")
+    if r.matched { return perform(request, router.param(r, "provider"), "enroll") }
+    r = router.post(r, "/auth/oauth/{provider}/link")
+    if r.matched { return perform(request, router.param(r, "provider"), "link") }
+    r = router.post(r, "/auth/oauth/{provider}/unlink")
+    if r.matched { return perform(request, router.param(r, "provider"), "unlink") }
+    r = router.post(r, "/auth/oauth/{provider}/start")
+    if r.matched { return perform(request, router.param(r, "provider"), "start") }
+    r = router.get(r, "/auth/oauth/{provider}/callback")
+    if r.matched { return callback(request, router.param(r, "provider")) }
+    return router.unmatched(r)
+}

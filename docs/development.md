@@ -1,0 +1,64 @@
+# Application development
+
+Start with `./vela web new APP`. Use `./vela web migrate APP` and `./vela web dev APP --port 8000` for a loopback server that watches sibling `.vel` files. A successful build replaces the old process and closes open connections. A failed build leaves the last good process running. Views and catalogs are read on demand. Restart manually after changing native adapters or applying migrations.
+
+## Providers and configuration
+
+`context.configValue("BRAND", "Field notes")` reads `VELA_CONFIG_BRAND` with a fallback. Only uppercase setting names are accepted. Keep credentials out of templates, logs and project files. Use the service-specific environment variables documented for each adapter.
+
+The [context module](../starter/context.vel) provides request-scoped bindings. A provider registers a string value or JSON document under a stable name. Resolve it in handlers, or replace it with a test value before calling them. State is discarded at the end of each request.
+
+```sh
+./vela web package:new .build/billing
+./vela web package:add "$app" .build/billing
+```
+
+The installer generates [providers.vel](../starter/providers.vel) from `providers.json`. The entry point calls `providers.boot()` once before request middleware. A failure returns a generic 503. Route inspection and console commands do not execute request providers. Handlers can use `context.resolve("billing")`. The generated module reads `VELA_CONFIG_BILLING`.
+
+Review every provider before installation. It contains executable Vela code and can include SQL. The manifest `vela-web.json` can specify `{"provider":"billing","version":"2.0.0","requires":{"money":"^1.2.0"}}`. A package includes a matching `billing.vel` file, optional sibling modules and optional `views/*.html`, `lang/*.json` or `migrations/*.sql`. Use `package:discover APP DIRECTORY` to resolve all provider manifests one directory below a reviewed local directory. Use `package:list APP` to inspect version choices and boot order.
+
+The resolver tries newer compatible local candidates first, pins installed versions and registers dependencies first. Requirements support `*`, exact three-part versions and caret ranges, which pin through the first nonzero part. Cycles, incompatible versions, file collisions, symlinks and edits to the generated registry are rejected. Keep the copied files and registry under version control. The installer does not fetch packages or run scripts. Register an application's routes explicitly.
+
+## Typed providers and middleware
+
+A Vela 0.5 compiler with checked callbacks supports the optional [pipeline](../typed/pipeline.vel) and [feed controller](../typed/feed.vel). The current workspace compiler handles these callbacks directly. To test a different compiler, set `VELA_WEB_COMPILER` to its absolute path. A prebuilt driver under `.build` uses its checkout’s matching adapter header.
+
+```sh
+./vela web new .build/typed-book --typed
+./vela web test .build/typed-book
+./vela web migrate .build/typed-book
+VELA_CONFIG_FEED_SIZE=5 ./vela web serve .build/typed-book
+```
+
+`pipeline.serve(request, middleware.before, dispatch, middleware.after)` checks each callback at compile time. `GET /api/feed` calls `pipeline.inject(request, feed.resolve, feed.index)`. The provider returns `Result<Feed>` containing the selected data source, title and page size. Invalid configuration stops dispatch with 503. The handler receives a checked record. A test can substitute another named provider or handler. Configuration accepts `VELA_CONFIG_FEED_TITLE` and `VELA_CONFIG_FEED_SIZE` in the range 1–50. The 0.5 driver used for this integration supports named function parameters and forwarding. It cannot store a callback in a record or capture arbitrary local variables.
+
+## OpenAPI
+
+Run `./vela web openapi APP -o api.json` to create a new [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.1.html) document. Omit `-o` for standard output. A standalone release supports `./web openapi`. The tool enumerates the compiled routes and the host's `/up` probe. Each operation gets a stable ID, required path parameters and a default response. The optional [config/openapi.json](../starter/config/openapi.json) adds explicit metadata, components and per-operation details keyed by method and path. Unknown routes, ambiguous shapes and duplicate operation IDs fail generation. Supply body schemas and authorization requirements yourself. Inspect the document before publishing it, since it includes private and internal routes.
+
+## Requests and operations
+
+* `router.path("/notes/{id}", "{\"id\":\"3\"}")` returns a percent-encoded path as `Result`. Each value must be one nonempty string segment. For expiring links, see [signed URLs](auth.md).
+* `context.throttle("write:" + context.clientAddress(), 60, 60)` returns a response with status zero on success, 429 with Retry-After on exhaustion or 503 if storage is unavailable. The fixed window starts on the first attempt. The [limit table](../starter/migrations/005_limits.sql) is shared by all workers. The starter applies this to production POST requests. Choose a stable per-account key for other operations. The trusted proxy must overwrite the client address header.
+* `web.requestId()` identifies the current request. `context.recordEvent("notes.loaded")` adds an elapsed-time marker to the structured request log. Use constant labels of up to 64 lowercase letters, dots, underscores or hyphens. The supervisor receives at most 32 events with a completed response. A killed worker can lose its in-progress markers.
+* `support.unixTime()` reads seconds since the Unix epoch. `support.iso(0)?` produces `1970-01-01T00:00:00Z`. `support.dateText(seconds, "Atlantic/Azores", "yyyy-MM-dd HH:mm")` accepts an IANA zone and a date format. `support.slug("São Miguel")` produces `sao-miguel`. `support.chance(1, 100)` samples a one-in-one-hundred chance. For stable per-account rollouts use [feature flags](services.md).
+
+## Models and test data
+
+`GET /api/notes?q=pico` performs a bound substring search. `orm.search(query, "title", value)` escapes SQL wildcard characters and uses the database's lowercase conversion. Unicode folding can differ across engines. Apply `orm.page` and `orm.orderBy` as usual.
+
+Generate `./vela web make:factory "$app" articles` alongside the matching migration and model. In a disposable database, `articles_factory.make(1, "")` constructs a JSON row with a repeatable title, `create(database, 1, "Example")` inserts an override and `batch(database, 3)` inserts three rows in one statement. Edit the module for other schemas. Keep test IDs and account fixtures synthetic.
+
+## Commands and concurrent tasks
+
+Register named commands in [commands.vel](../starter/commands.vel). `./vela web call "$app" notes:list` runs the model query. `./vela web call "$app" inspect --input FILE` passes up to 16 KiB of UTF-8 through stdin. The command returns a `Result`. A failure exits nonzero.
+
+Use [tasks.vel](../starter/tasks.vel) for independent, bounded work that must finish before the response. A task can be a handler from `jobs.vel` or a fixed program from `config/processes.json`. A minimal allowlist is `{"echo":["/bin/cat"]}`. Use trusted absolute executables and fixed arguments. Put variable input in the second argument to `tasks.process`. It travels via stdin. External programs receive only PATH and LC_ALL. Job processes inherit the application environment. Review the allowlist before release.
+
+```vela
+first = tasks.process("echo", "Ready")
+second = tasks.job("welcome", "{\"recipient\":\"ana\",\"name\":\"Ana\"}")
+results = tasks.join(first, second, 1500)?
+```
+
+`tasks.run(task, milliseconds)` returns a JSON result with `status`, `stdout`, `stderr` and `timeout`. Check the exit status even when the call succeeds. `join` preserves input order. `taskBatch` accepts a JSON array with one to four entries. Timeouts are capped at 30 seconds and by the handler's remaining budget. Combined UTF-8 output is bounded at 64 KiB per process. Production job stderr is suppressed. Job tasks require an active HTTP request. Keep durable work in [queues and workflows](services.md).

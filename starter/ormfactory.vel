@@ -1,0 +1,51 @@
+import json
+
+// Deterministic factory templates. "{index}" alone is an integer and inside
+// other text it expands to decimal digits. State overrides win over sequences.
+struct Factory {
+    model: string
+    defaults: string
+    overrides: string
+    steps: string
+    first: u64
+}
+
+extern fn ormFactory(database: string, model: string, defaults: string, overrides: string,
+    steps: string, first: u64, count: u64, persist: u64) -> Result
+
+fn define(model: string, fields: string) -> Factory {
+    return Factory(model, fields, "", "[{}]", 1)
+}
+
+fn state(factory: Factory, fields: string) -> Factory {
+    next = factory
+    if next.overrides != "" { next.overrides = next.overrides + "," }
+    next.overrides = next.overrides + json.quote(fields)
+    return next
+}
+
+fn sequence(factory: Factory, states: string) -> Factory {
+    next = factory
+    next.steps = states
+    return next
+}
+
+fn startingAt(factory: Factory, first: u64) -> Factory {
+    next = factory
+    next.first = first
+    return next
+}
+
+fn batch(factory: Factory, count: u64) -> Result {
+    return ormFactory("", factory.model, factory.defaults, "[" + factory.overrides + "]",
+        factory.steps, factory.first, count, 0)
+}
+
+fn make(factory: Factory) -> Result {
+    return json.at(batch(factory, 1)?, 0)
+}
+
+fn create(database: string, factory: Factory, count: u64) -> Result {
+    return ormFactory(database, factory.model, factory.defaults, "[" + factory.overrides + "]",
+        factory.steps, factory.first, count, 1)
+}

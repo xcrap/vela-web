@@ -1,0 +1,48 @@
+import json
+import router
+import web
+
+extern fn authFactor(action: string, csrf: string, password: string, code: string) -> string
+
+fn input(request: web.Request, key: string) -> string {
+    value = json.getString(request.body, key)
+    if value.ok { return value.value }
+    return ""
+}
+
+fn response(result: string) -> web.Response {
+    if result == "401" { return web.error(401, "Sign in and check your credentials") }
+    if result == "403" { return web.error(403, "Invalid session or CSRF token") }
+    if result == "409" { return web.error(409, "Already enabled") }
+    if result == "422" { return web.error(422, "Invalid or expired code or missing password") }
+    if result == "429" {
+        web.setHeader("Retry-After", "60")
+        return web.error(429, "Too many attempts")
+    }
+    if result == "503" { return web.error(503, "Authenticator key unavailable") }
+    if result == "" || result == "500" { return web.error(500, "Authenticator service unavailable") }
+    return web.data(200, result)
+}
+
+fn perform(request: web.Request, action: string) -> web.Response {
+    return response(authFactor(action, input(request, "_token"), input(request, "password"), input(request, "code")))
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    r = router.start(request)
+    r = router.get(r, "/auth/two-factor")
+    if r.matched { return perform(request, "status") }
+    r = router.post(r, "/auth/two-factor/enroll")
+    if r.matched { return perform(request, "enroll") }
+    r = router.post(r, "/auth/two-factor/cancel")
+    if r.matched { return perform(request, "cancel") }
+    r = router.post(r, "/auth/two-factor/confirm")
+    if r.matched { return perform(request, "confirm") }
+    r = router.post(r, "/auth/two-factor/challenge")
+    if r.matched { return perform(request, "challenge") }
+    r = router.post(r, "/auth/two-factor/recoveries")
+    if r.matched { return perform(request, "recoveries") }
+    r = router.post(r, "/auth/two-factor/disable")
+    if r.matched { return perform(request, "disable") }
+    return router.unmatched(r)
+}

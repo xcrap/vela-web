@@ -1,0 +1,43 @@
+<small>Private files</small>
+{{?join}}<h1>Create an account</h1>{{/join}}
+{{^join}}<h1>Sign in</h1>{{/join}}
+{{?notice}}<p role="status">{{notice}}</p>{{/notice}}
+<form class="login" method="post" action="/account/{{?join}}register{{/join}}{{^join}}login{{/join}}">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="email">Email</label>
+  <input type="email" id="email" name="email" required autocomplete="username">
+  <label for="password">Password</label>
+  <input type="password" id="password" name="password" required minlength="15"
+         autocomplete="{{?join}}new-password{{/join}}{{^join}}current-password{{/join}}">
+  {{?join}}<p>Use at least 15 characters. Choose a unique password.</p>
+  <button>Create account</button>{{/join}}
+  {{^join}}<button>Sign in</button>{{/join}}
+</form>
+{{^join}}<p><a href="/account/forgot">Forgot your password?</a></p>{{/join}}
+{{^join}}
+{{#providers}}
+<form class="login" method="post" action="/account/oauth/{{name}}/start">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <button>Sign in with {{label}}</button>
+</form>
+{{/providers}}
+{{/join}}
+{{?join}}
+{{#providers}}
+<details style="margin-bottom:20px">
+  <summary style="cursor:pointer">Create a new account with {{label}}</summary>
+  <form class="login" method="post" action="/account/oauth/{{name}}/enroll">
+    <input type="hidden" name="_token" value="{{csrf}}">
+    <label for="email-{{name}}">Account email</label>
+    <input id="email-{{name}}" type="email" name="email" required autocomplete="email">
+    <p>After authorizing {{label}}, verify this address and choose a password. Already registered? Sign in and connect your provider from Account security.</p>
+    <button>Register with {{label}}</button>
+  </form>
+</details>
+{{/providers}}
+{{/join}}
+<footer>
+  <a href="/">All notes</a>
+  {{?join}}<a href="/account">Sign in</a>{{/join}}
+  {{?register}}<a href="/account/register">Create an account</a>{{/register}}
+</footer>

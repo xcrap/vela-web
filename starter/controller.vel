@@ -1,0 +1,111 @@
+import head
+import channels
+import forms
+import stream
+import orm
+import inertia
+import i18n
+import validate
+import json
+import model
+import view
+import web
+
+fn index(request: web.Request) -> web.Response {
+    rows = model.recent(request.database)
+    if !rows.ok { return web.error(500, "Could not load notes") }
+    page = view.index(rows.value)
+    if !page.ok { return web.error(500, "Could not render notes") }
+    return web.html(200, page.value)
+}
+
+fn show(request: web.Request, id: string) -> web.Response {
+    if !validate.number(id, 1, 9223372036854775807) { return web.error(422, "Invalid note id") }
+    record = orm.bind(orm.table(orm.connection(request.database), "notes"), "id", id)
+    if record.status == 404 { return web.error(404, "Note not found") }
+    if record.status != 200 { return web.error(500, "Could not load note") }
+    page = view.show(record.row)
+    if !page.ok { return web.error(500, "Could not render note") }
+    return web.html(200, page.value)
+}
+
+fn listNotes(request: web.Request) -> web.Response {
+    query = web.query("q")
+    if query.len > 120 { return web.error(422, "Search exceeds 120 bytes") }
+    rows = model.search(request.database, query)
+    if !rows.ok { return web.error(500, "Could not load notes") }
+    return web.data(200, rows.value)
+}
+
+fn store(request: web.Request, redirect: bool) -> web.Response {
+    if web.header("Precognition") == "true" {
+        form = forms.field(forms.start(request.body), "title", "bail|required|string|line|max_bytes:120")
+        return forms.validate(form)
+    }
+    title = web.required(request.body, "title", 120)
+    if !title.ok {
+        if redirect { return web.html(422, view.invalid(title.error)) }
+        return web.error(422, title.error)
+    }
+    saved = model.create(request.database, title.value)
+    if !saved.ok { return web.error(500, "Could not save note") }
+    web.broadcast("notes", "{\"event\":\"created\"}")
+    if channels.channelsEnabled("") == 1 {
+        sent = channels.send("notes", "note.created", "{}")
+        if !sent.ok { web.setHeader("X-Event-Delivery", "failed") }
+    }
+    if redirect { return web.redirect("/") }
+    return web.data(201, "{\"title\":" + json.quote(title.value) + "}")
+}
+
+fn ready(request: web.Request) -> web.Response {
+    rows = model.recent(request.database)
+    if !rows.ok { return web.error(503, "Database unavailable") }
+    return web.data(200, "{\"status\":\"ready\"}")
+}
+
+fn board(request: web.Request) -> web.Response {
+    locale = "en"
+    if web.query("lang") == "pt" { locale = "pt" }
+    title = i18n.translate(locale, "board.title")
+    refresh = i18n.translate(locale, "board.refresh")
+    description = i18n.translate(locale, "board.description")
+    notes = model.recent(request.database)
+    if !title.ok || !refresh.ok || !description.ok || !notes.ok { return web.error(500, "Board unavailable") }
+    props = "{\"notes\":" + notes.value + ",\"title\":" + json.quote(title.value) +
+        ",\"locale\":" + json.quote(locale) + ",\"refresh\":" + json.quote(refresh.value) + "}"
+    metadata = head.social(title.value, description.value)
+    if !metadata.ok { return web.error(500, "Invalid metadata") }
+    return inertia.page("Board", props, locale, title.value, description.value)
+}
+
+// Send records in bounded batches. The client can consume the first batch
+// before the database starts the next query.
+fn exportNotes(database: string) -> Result {
+    query = orm.orderBy(orm.table(orm.connection(database), "notes"), "id", false)
+    cursor = ""
+    more = true
+    while more {
+        batch = query
+        if cursor != "" { batch = orm.filter(query, orm.compare("id", ">", cursor)) }
+        rows = orm.select(orm.page(batch, 1, 50), "id, title")?
+        if cursor == "" { stream.open("json")? }
+        i = 0
+        row = json.at(rows, i)
+        while row.ok {
+            stream.item(row.value)?
+            i = i + 1
+            row = json.at(rows, i)
+        }
+        more = i == 50
+        if more { cursor = json.get(json.at(rows, 49)?, "id")? }
+    }
+    return success("")
+}
+
+fn download(request: web.Request) -> web.Response {
+    web.setHeader("Content-Disposition", "attachment; filename=notes.json")
+    result = exportNotes(request.database)
+    if !result.ok { return web.error(500, "Export incomplete") }
+    return stream.finish()
+}

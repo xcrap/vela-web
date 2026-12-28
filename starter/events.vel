@@ -1,0 +1,20 @@
+import services
+import sqlite
+
+fn listen(database: string, event: string, job: string) -> Result {
+    if services.distributed() { return services.queueCall("event:listen", event, job, "", "") }
+    return sqlite.exec(database, "INSERT INTO _vx_listeners(event,handler) VALUES (?,?) ON CONFLICT DO NOTHING", event, job)
+}
+
+fn forget(database: string, event: string, job: string) -> Result {
+    if services.distributed() { return services.queueCall("event:forget", event, job, "", "") }
+    return sqlite.exec(database, "DELETE FROM _vx_listeners WHERE event=? AND handler=?", event, job)
+}
+
+// One SQL statement queues all listeners or none.
+fn emit(database: string, event: string, payload: string) -> Result {
+    if services.serviceFake("event") == 1 { return services.serviceRecord("event", event, "", payload) }
+    if services.distributed() { return services.queueCall("event:emit", event, payload, "", "") }
+    return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload) SELECT handler,? " +
+        "FROM _vx_listeners WHERE event=? ORDER BY handler", payload, event)
+}

@@ -1,0 +1,251 @@
+import authProviders
+import authFactors
+import json
+import router
+import web
+
+// Native operations own the session store, random values and password hashing.
+extern fn authCsrf() -> string
+extern fn authVerify(token: string) -> u64
+extern fn authIdentity() -> string
+extern fn authAllows(permission: string) -> u64
+extern fn authLogin(email: string, password: string, token: string, create: u64) -> u64
+extern fn authLogout(token: string) -> u64
+extern fn authHasAuthorization() -> u64
+extern fn authTokens(method: string, key: string, permission: string, abilities: string, token: string) -> string
+extern fn authEmailStatus() -> u64
+extern fn authSendCode(email: string, csrf: string, reset: u64) -> u64
+extern fn authConfirmCode(code: string, password: string, csrf: string, reset: u64) -> u64
+extern fn authFlash(key: string, encoded: string, mode: u64) -> u64
+extern fn authPull(key: string) -> string
+extern fn authGet(key: string) -> string
+extern fn authSet(key: string, encoded: string) -> u64
+
+fn csrf() -> string {
+    return authCsrf()
+}
+
+fn field() -> string {
+    return "<input type='hidden' name='_token' value='" + escapeHtml(csrf()) + "'>"
+}
+
+fn submitted(request: web.Request) -> string {
+    token = json.getString(request.body, "_token")
+    if !token.ok { return "" }
+    return token.value
+}
+
+fn verify(request: web.Request) -> bool {
+    return authVerify(submitted(request)) == 1
+}
+
+fn user() -> Result {
+    identity = authIdentity()
+    if identity == "" { return failure("Sign in required") }
+    return success(identity)
+}
+
+// For authenticated writes either verify a personal access token or check
+// both the signed-in session and its CSRF token.
+fn authenticated(request: web.Request) -> bool {
+    identity = user()
+    return identity.ok && (authHasAuthorization() == 1 || verify(request))
+}
+
+fn allows(permission: string) -> bool {
+    return authAllows(permission) == 1
+}
+
+// An empty string is a valid value. Store JSON strings to distinguish absent keys.
+fn get(key: string) -> Result {
+    encoded = authGet(key)
+    if encoded == "" { return failure("Missing session value") }
+    return jsonUnquote(encoded)
+}
+
+fn put(key: string, value: string) -> bool {
+    return authSet(key, json.quote(value)) == 1
+}
+
+fn forget(key: string) -> bool {
+    return authSet(key, "") == 1
+}
+
+fn flash(key: string, value: string) -> bool {
+    return authFlash(key, json.quote(value), 1) == 1
+}
+
+fn now(key: string, value: string) -> bool {
+    return authFlash(key, json.quote(value), 2) == 1
+}
+
+fn keep(key: string) -> bool {
+    return authFlash(key, "", 3) == 1
+}
+
+fn reflash() -> bool {
+    return authFlash("", "", 4) == 1
+}
+
+fn pull(key: string) -> Result {
+    encoded = authPull(key)
+    if encoded == "" { return failure("Missing session value") }
+    return jsonUnquote(encoded)
+}
+
+fn signIn(request: web.Request, create: u64) -> web.Response {
+    if create == 1 && !web.registration() { return web.error(403, "Registration is closed") }
+    if !verify(request) { return web.error(403, "Invalid CSRF token") }
+    email = json.getString(request.body, "email")
+    password = json.getString(request.body, "password")
+    if !email.ok || !password.ok { return web.error(422, "Email and password required") }
+    status = authLogin(email.value, password.value, submitted(request), create)
+    if status == 202 { return web.data(202, "{\"two_factor\":true}") }
+    if status == 401 { return web.error(401, "Invalid credentials") }
+    if status == 403 { return web.error(403, "Invalid CSRF token") }
+    if status == 409 { return web.error(409, "Account unavailable") }
+    if status == 422 { return web.error(422, "Use a valid email and a password of at least 15 characters and at most 1024 bytes") }
+    if status == 429 { return web.error(429, "Too many attempts") }
+    if status != 200 && status != 201 { return web.error(500, "Could not sign in") }
+    identity = user()
+    if !identity.ok { return web.error(500, "Could not load user") }
+    return web.data(status, identity.value)
+}
+
+fn signOut(request: web.Request) -> web.Response {
+    status = authLogout(submitted(request))
+    if status == 403 { return web.error(403, "Invalid CSRF token") }
+    if status != 200 { return web.error(500, "Could not sign out") }
+    return web.data(200, "{\"ok\":true}")
+}
+
+fn profile(permission: string) -> web.Response {
+    identity = user()
+    if !identity.ok {
+        web.setHeader("WWW-Authenticate", "Bearer")
+        return web.error(401, identity.error)
+    }
+    if permission != "" && !allows(permission) { return web.error(403, "Forbidden") }
+    return web.data(200, identity.value)
+}
+
+fn tokens(request: web.Request, id: string) -> web.Response {
+    if !verify(request) { return web.error(403, "Invalid CSRF token") }
+    key = id
+    permission = ""
+    abilities = ""
+    if request.method == "POST" {
+        name = web.required(request.body, "name", 80)
+        if !name.ok { return web.error(422, name.error) }
+        key = name.value
+        scopes = json.raw(request.body, "abilities")
+        if scopes.ok { abilities = scopes.value }
+        raw = json.raw(request.body, "permission")
+        if raw.ok {
+            scope = web.required(request.body, "permission", 80)
+            if !scope.ok { return web.error(422, scope.error) }
+            permission = scope.value
+        }
+    }
+    reply = authTokens(request.method, key, permission, abilities, submitted(request))
+    if reply == "" { return web.error(500, "Token service unavailable") }
+    if reply == "invalid" { return web.error(422, "Choose one permission or an array of up to 16 distinct abilities") }
+    if reply == "recent" { return web.error(403, "Sign in again before creating a token") }
+    if reply == "guest" { return web.error(401, "Sign in required") }
+    if reply == "forbidden" { return web.error(403, "Forbidden") }
+    if reply == "missing" { return web.error(404, "Token not found") }
+    if reply == "limit" { return web.error(429, "Revoke a token before creating another") }
+    if request.method == "POST" { return web.data(201, reply) }
+    return web.data(200, reply)
+}
+
+fn verified() -> bool {
+    return authEmailStatus() == 2
+}
+
+fn recovery(status: u64) -> web.Response {
+    if status == 202 { return web.data(202, "{\"message\":\"If eligible, the account will receive a message.\"}") }
+    if status == 200 { return web.data(200, "{\"ok\":true}") }
+    if status == 403 { return web.error(403, "Invalid CSRF token") }
+    if status == 422 { return web.error(422, "Invalid request or expired token") }
+    if status == 429 {
+        web.setHeader("Retry-After", "60")
+        return web.error(429, "Too many attempts")
+    }
+    return web.error(500, "Account service unavailable")
+}
+
+fn sendCode(request: web.Request, reset: u64) -> web.Response {
+    if !verify(request) { return recovery(403) }
+    email = json.getString(request.body, "email")
+    if !email.ok { return recovery(422) }
+    return recovery(authSendCode(email.value, submitted(request), reset))
+}
+
+fn confirmCode(request: web.Request, reset: u64) -> web.Response {
+    if !verify(request) { return recovery(403) }
+    code = json.getString(request.body, "token")
+    if !code.ok { return recovery(422) }
+    password = ""
+    if reset == 1 {
+        field = json.getString(request.body, "password")
+        if !field.ok { return recovery(422) }
+        password = field.value
+    }
+    return recovery(authConfirmCode(code.value, password, submitted(request), reset))
+}
+
+fn challenge(request: web.Request) -> web.Response {
+    result = authFactors.perform(request, "challenge")
+    if result.status == 200 { return profile("") }
+    return result
+}
+
+fn dispatch(request: web.Request) -> web.Response {
+    if request.method == "--routes" {
+        authFactors.dispatch(request)
+        authProviders.dispatch(request)
+    }
+    if router.group(request.path, "/auth/oauth") { return authProviders.dispatch(request) }
+    if router.group(request.path, "/auth/two-factor") { return authFactors.dispatch(request) }
+    r = router.start(request)
+    r = router.get(r, "/auth/csrf")
+    if r.matched {
+        if authHasAuthorization() == 1 { return web.error(403, "Browser session required") }
+        token = csrf()
+        if token == "" { return web.error(500, "Session unavailable") }
+        return web.data(200, "{\"csrf\":" + json.quote(token) + "}")
+    }
+    r = router.post(r, "/auth/register")
+    if r.matched { return signIn(request, 1) }
+    r = router.post(r, "/auth/login")
+    if r.matched { return signIn(request, 0) }
+    r = router.post(r, "/auth/logout")
+    if r.matched { return signOut(request) }
+    r = router.get(r, "/auth/me")
+    if r.matched { return profile("") }
+    r = router.get(r, "/auth/admin")
+    if r.matched { return profile("admin") }
+    r = router.get(r, "/auth/tokens")
+    if r.matched { return tokens(request, "") }
+    r = router.post(r, "/auth/tokens")
+    if r.matched { return tokens(request, "") }
+    r = router.delete(r, "/auth/tokens/{id}")
+    if r.matched { return tokens(request, router.param(r, "id")) }
+    r = router.get(r, "/auth/email/status")
+    if r.matched {
+        state = authEmailStatus()
+        if state == 0 { return web.error(401, "Sign in required") }
+        if state == 2 { return web.data(200, "{\"verified\":true}") }
+        return web.data(200, "{\"verified\":false}")
+    }
+    r = router.post(r, "/auth/email/send")
+    if r.matched { return sendCode(request, 0) }
+    r = router.post(r, "/auth/email/verify")
+    if r.matched { return confirmCode(request, 0) }
+    r = router.post(r, "/auth/password/forgot")
+    if r.matched { return sendCode(request, 1) }
+    r = router.post(r, "/auth/password/reset")
+    if r.matched { return confirmCode(request, 1) }
+    return router.unmatched(r)
+}

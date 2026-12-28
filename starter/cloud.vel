@@ -1,0 +1,62 @@
+import web
+
+// Object keys come from the application after it authorizes the caller.
+extern fn cloudRequest(action: string, key: string, value: string) -> Result
+extern fn cloudWrite(key: string, data: u8[]) -> Result
+extern fn cloudRead(key: string, mut output: u8[]) -> Result
+
+fn put(key: string, value: string) -> Result {
+    return cloudRequest("put", key, value)
+}
+
+fn putBytes(key: string, value: u8[]) -> Result {
+    return cloudWrite(key, value)
+}
+
+fn get(key: string) -> Result {
+    return cloudRequest("get", key, "")
+}
+
+fn fetch(key: string, mut output: u8[]) -> Result {
+    return cloudRead(key, mut output)
+}
+
+fn save(key: string, field: string) -> Result {
+    return cloudRequest("save", key, field)
+}
+
+fn exists(key: string) -> Result {
+    return cloudRequest("exists", key, "")
+}
+
+fn delete(key: string) -> Result {
+    return cloudRequest("delete", key, "")
+}
+
+fn download(key: string) -> web.Response {
+    result = cloudRequest("download", key, "")
+    if result.ok { return web.Response(200, "file", "", "") }
+    if result.error == "Object not found" { return web.error(404, "File not found") }
+    return web.error(502, "Storage unavailable")
+}
+
+// S3 multipart operations take one bounded buffer at a time. Persist each
+// receipt and send the ordered JSON array to complete.
+extern fn cloudPart(key: string, upload: string, number: u64, data: u8[]) -> Result
+extern fn cloudMultipart(action: string, key: string, upload: string, receipts: string) -> Result
+
+fn initiate(key: string) -> Result {
+    return cloudMultipart("initiate", key, "", "")
+}
+
+fn putPart(key: string, upload: string, number: u64, data: u8[]) -> Result {
+    return cloudPart(key, upload, number, data)
+}
+
+fn complete(key: string, upload: string, receipts: string) -> Result {
+    return cloudMultipart("complete", key, upload, receipts)
+}
+
+fn abortUpload(key: string, upload: string) -> Result {
+    return cloudMultipart("abort", key, upload, "")
+}

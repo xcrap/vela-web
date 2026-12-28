@@ -1,0 +1,17 @@
+// Provide a canonical, origin-relative path. Verification uses the active GET.
+extern fn signedUrl(path: string, seconds: u64) -> Result
+extern fn authValidSignature() -> u64
+extern fn authCipher(input: string, purpose: string, decrypt: u64) -> Result
+
+fn validSignature() -> bool {
+    return authValidSignature() == 1
+}
+
+// Use a fixed, application-defined purpose such as "profiles.contacts".
+fn encrypt(text: string, purpose: string) -> Result {
+    return authCipher(text, purpose, 0)
+}
+
+fn decrypt(ciphertext: string, purpose: string) -> Result {
+    return authCipher(ciphertext, purpose, 1)
+}

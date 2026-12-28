@@ -1,0 +1,22 @@
+import json
+
+extern fn taskBatch(tasks: string, milliseconds: u64) -> Result
+
+// Commands use a fixed argument list from config/processes.json.
+// Supply private user data via stdin, never through an executable name.
+fn process(name: string, input: string) -> string {
+    return "{\"kind\":\"process\",\"name\":" + json.quote(name) + ",\"input\":" + json.quote(input) + "}"
+}
+
+fn job(name: string, payload: string) -> string {
+    return "{\"kind\":\"job\",\"name\":" + json.quote(name) + ",\"input\":" + json.quote(payload) + "}"
+}
+
+fn run(task: string, milliseconds: u64) -> Result {
+    batch = taskBatch("[" + task + "]", milliseconds)?
+    return json.at(batch, 0)
+}
+
+fn join(first: string, second: string, milliseconds: u64) -> Result {
+    return taskBatch("[" + first + "," + second + "]", milliseconds)
+}

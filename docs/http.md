@@ -1,0 +1,125 @@
+# HTTP and views
+
+## Dispatch
+
+The [entry point](../starter/main.vel) passes a [web.Request](../starter/web.vel) to [middleware](../starter/middleware.vel). `before` can return a response immediately. A zero status continues to the router. `after` can add headers before `web.send`.
+
+[router.vel](../starter/router.vel) matches routes in declaration order. Use `router.get`, `post`, `put`, `patch`, `delete` or `router.route(r, "OPTIONS", pattern)`. A placeholder such as `{id}` captures exactly one nonempty segment. Use a distinct name for each placeholder. Read it with `router.param(r, "id")` after checking `r.matched`. The adapter decodes percent escapes once and rejects encoded path separators. Paths are case sensitive, including trailing slashes. HEAD follows GET without sending the body. An unmatched method on a known route returns 405 with an Allow header.
+
+Use `router.group(request.path, "/account")` to delegate a prefix to another module. Pass the `--routes` inspection request through all subrouters for the CLI listing. Guard side effects behind a successful route match.
+
+| API | Behavior |
+| --- | --- |
+| `request.method`, `request.path` | Method and decoded path without the query string |
+| `request.body` | JSON object text. Form fields become strings. No body gives `{}`. |
+| `request.database` | Absolute path to this application's local SQLite database |
+| `web.query("q")`, `web.header("Accept")` | One query value or header, empty when absent |
+| `web.setHeader(name, value)` | Write a response header. The host owns transport and safety headers. |
+| `web.cookie("locale")` | A decoded value as `Result`. Missing or duplicate names fail. |
+| `web.setCookie("locale", "pt", 3600)` | Returns `Result`. Age in seconds, up to a year. Zero expires the cookie. Preferences use HttpOnly and SameSite=Lax. |
+| `web.data(status, document)`, `web.html(status, markup)` | JSON and HTML responses |
+| `web.redirect("/account")`, `web.noContent()` | Local 303 redirect or empty 204 |
+
+Production preference cookies use authenticated encryption and require libsodium. Loopback preference cookies are plain by default. See [account cookies](auth.md) for explicit signed and encrypted APIs. The separate session cookie is an opaque random ID.
+
+Use [OpenAPI](development.md#openapi) to enumerate the running application's HTTP routes. For scoped model binding, pass a query to `orm.bind` as in [controller.show](../starter/controller.vel). The handler decides which ID formats and scopes are appropriate.
+
+## Validate input
+
+Use `web.required(request.body, "title", 120)` for a required single-line string up to 120 UTF-8 bytes. For several checks, accumulate [rules](../starter/validate.vel) in order.
+
+```vela
+rules = validate.check(request.body)
+rules = validate.field(rules, "name", 1, 100)
+rules = validate.integer(rules, "count", 1, 20)
+rules = validate.choice(rules, "color", "[\"red\",\"blue\"]")
+rules = validate.boolean(rules, "visible")
+rules = validate.confirmed(rules, "email", "email_confirmation")
+if rules.first != "" { return web.data(422, validate.errors(rules)) }
+```
+
+Boolean expects a JSON boolean. Integer accepts an unsigned decimal string or integer with no leading zeroes, and rejects overflow. `validate.errors` returns an object with an `errors` array of field names and messages. Select explicitly which fields to send to a model.
+
+### Nested forms and live validation
+
+For an object containing a list of contacts, use [forms.vel](../starter/forms.vel) to validate the list and each field.
+
+```vela
+form = forms.start(request.body)
+form = forms.field(form, "contacts", "required|array|between:1,20")
+form = forms.field(form, "contacts.*.email", "trim|lower|bail|required|email")
+checked = forms.validate(form)
+if checked.status != 0 { return checked }
+```
+
+`forms.validate` returns status zero after ordinary success, 422 with an error map on invalid input, or 500 for an invalid schema. `forms.report(form)?` returns a JSON object with `errors` and `values`. Values contain only checked scalar fields keyed by path, such as `contacts.0.email`. An error empties the values map. An array or object rule alone does not whitelist its children. The validator accepts up to 128 definitions, 32 rules per field, 512 paths in a wildcard expansion and 2,048 checks across all expanded fields.
+
+| Check | Rules |
+| --- | --- |
+| Presence | `required`, `sometimes`, `nullable`, `present`, `missing`, `prohibited`, `required_if:mode,ship`, `required_unless`, `required_with`, `required_without`, `prohibited_if` |
+| Types and size | `string`, `object`, `array`, `distinct`, `integer`, `numeric`, `boolean`, `accepted`, `digits:6`, `min`, `max`, `between`, `max_bytes` |
+| Format | `line`, `email`, `url`, `uuid`, `ip`, `json`, `alpha`, `alpha_num`, `date`, `before`, `after`, `starts_with`, `ends_with` |
+| Comparison | `in`, `not_in`, `same`, `different`, `confirmed`, `password` |
+| Files and processing | `file`, `extensions:png,jpg`, `trim`, `upper`, `lower`, `bail` |
+
+Use ISO calendar dates such as `2026-12-27`. Length checks count Unicode scalar values for strings, elements for lists and numeric values with `integer` or `numeric`. File extensions are only a client-supplied label. `forms.record(scopedQuery, true)` checks that a record exists. Pass `false` to require its absence. Keep the corresponding database constraint to prevent competing inserts.
+
+Send `Precognition: true` to `POST /api/notes` or `POST /notes` for validation without saving. `Precognition-Validate-Only: title` selects fields. Successful preflight returns 204 with `Precognition-Success: true`. Middleware still checks authentication and CSRF. To add more endpoints, explicitly allow them in middleware and return the validation response before doing any work.
+
+## Streaming responses
+
+[stream.vel](../starter/stream.vel) exposes `open` and `finish`. Set headers, authenticate and validate before opening. Each piece waits for the supervisor to write it. The handler deadline covers the entire stream.
+
+| Mode | Write a piece |
+| --- | --- |
+| `"text"` | `stream.chunk("hello")?` |
+| `"json"` | `stream.item(document)?` appends one JSON value to a streamed array |
+| `"events"` | `stream.event("update", data, "42")?` emits a server-sent event |
+| `"bytes"` | `stream.streamBytes(buffer)?` sends a binary attachment piece |
+
+A successful handler returns `stream.finish()`. The maximum encoded piece is 64 KiB. See [exportNotes](../starter/controller.vel) for an example that reads 50 rows at a time using increasing IDs. The export can include concurrent changes. An interrupted HTTP/1.1 response lacks its final chunk. Treat it as incomplete and discard partial output. Do not retry writes automatically.
+
+## Templates
+
+[template.view](../starter/template.vel) reads `views/NAME.html`, with a simple view name and a JSON object. `template.render` takes a template string directly. Both return `Result`. The notebook uses the same helpers for [notes](../starter/views/index.html) and [private files](../starter/views/files.html).
+
+```html
+<h1>{{title}}</h1>
+{{?active}}<p>Active</p>{{/active}}
+{{#items}}<a href="/items/{{id}}">{{label}}</a>{{/items}}
+{{^items}}<p>No entries.</p>{{/items}}
+```
+
+A field expands to HTML-escaped text. An array section runs once per object in its own scope. `?` renders when a field is truthy and `^` when it is empty, false, zero or null. Use exact field names without spaces. A referenced missing field is an error. Nest up to 16 sections. Use interpolation in HTML text and quoted attributes. URL schemes, scripts and CSS need their own context-specific validation. There is no raw interpolation directive.
+
+Include a trusted partial with `{{>note-row}}`. It receives the current scope. Includes count toward the same nesting limit as sections. `template.layout("frame", "body", data)` renders `views/body.html` at the top-level `{{@content}}` slot of `views/frame.html`. The layout and child share data. The renderer never reparses text inserted by a field.
+
+The [head module](../starter/head.vel) supports `head.social(title, description)?`, `head.meta("robots", "noindex")?`, `head.link("canonical", "/notes")?` and `head.structured("post", document)?`. Named defaults set in middleware can be replaced by the route or page. The starter renders the tags for initial Inertia documents and ordinary HTML. JSON-LD input must be an array or object. Link targets must use HTTPS or a root-relative path.
+
+## Files
+
+Visit `/account` to use the browser flow. The [file API](../starter/uploads.vel) accepts a browser session with CSRF on writes or an authenticated bearer token. See [account setup](auth.md). Send `multipart/form-data` with a binary field named `file` to `POST /api/files`. The 201 response includes a random `key`. Use `GET /api/files/{key}` to download or `DELETE /api/files/{key}` to delete it. The caller must own the key.
+
+Use `storage.save(owner, field)`, `storage.storedFiles(owner)`, `storage.download(owner, key)` and `storage.delete(owner, key)` in your own controller. Derive the owner from the authenticated identity. The starter stores files under the database directory in `uploads/OWNER/`. Only the generated key becomes a disk name. The display label is optional filesystem metadata. Downloads use attachment disposition and a binary content type. Use the separate [S3 adapter](cloud.md) for private cloud objects. The starter has no malware scanning or per-user storage quota. Use separate storage directories for independent apps.
+
+## Live updates
+
+When a client upgrades `GET /ws/notes`, `web.socket("notes")` subscribes it to a process-local channel. The starter publishes `{"event":"created"}` after a successful insert. `web.broadcast(channel, message)` returns the number of subscribers reached. Protect private channels before returning the socket response.
+
+The [WebSocket adapter](../native/socket.m) implements the [RFC 6455 handshake and text framing](https://www.rfc-editor.org/rfc/rfc6455.html). It supports masked text fragments, ping, pong and close. A client's text echoes only to that client. Only server handlers publish to a channel. Text input is limited to 16 KiB, with a 60-second socket receive timeout. All workers publish through their supervisor. Subscribers survive an application worker crash. The optional broker forwards events to other supervisors.
+
+`GET /ws/team` requires sign-in. `web.presence("team", memberId)` joins the account to a room. Membership changes emit `{"event":"presence","members":["1","2"]}`. Duplicate tabs count once. `web.publish(channel, text)` returns a `Result` with the local delivery count or a delivery error. `web.broadcast` returns zero on failure.
+
+Set `VELA_BROADCAST_DRIVER=redis` and a shared `VELA_REDIS_NAMESPACE` with the [Redis connection settings](services.md). The listener reads a bounded Redis Stream from the current tail. Live messages are best effort. A disconnected subscriber can miss them. Redis presence entries expire after ten seconds without refresh. Each supervisor coalesces membership changes, limits in-flight deliveries and stops waiting at the handler deadline. A started broadcast may still be delivered after a timeout.
+
+### Pusher clients
+
+The starter accepts [Channels protocol 7](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol/) on `/app/{key}?protocol=7` when `VELA_PUSHER_KEY` and `VELA_PUSHER_SECRET` are set. Use a public application key of 1–64 letters, digits, hyphens or underscores and a separate random secret of at least 32 bytes. Keep the secret on the server. Point the client at the same origin and enable the WebSocket transport. Production needs a proxy that supports upgrades.
+
+The public `notes` channel receives `note.created` after an insert. See [channels.vel](../starter/channels.vel) for `channels.send(room, event, json)`. Signed-in users can subscribe to `private-team` or `presence-team` via `POST /broadcasting/auth`. Pass the session's `X-CSRF-Token` or a bearer credential with the subscription request. Signatures cover the socket, channel and any presence identity. Authorization happens at subscription time. Closing a login session does not close existing sockets automatically.
+
+The server supports subscribe, unsubscribe, ping, pong, server events and membership deltas. It limits each socket to 16 subscriptions and 20 incoming application frames per second. It has no client-published events, encrypted-channel protocol, multi-app key registry, HTTP publishing API or fallback polling transport.
+
+## Limits
+
+The [HTTP adapter](../native/request.m) uses one request per connection. The development listener accepts a local Host. The private listener requires the configured HTTPS host and proxy protocol. Both check Origin when supplied and close the connection after each ordinary response. It bounds header and body reads to five seconds total. Request targets can use up to 2,048 bytes. Headers and ordinary JSON or URL-encoded bodies can each use up to 16 KiB. Multipart bodies can use up to 2 MiB including boundaries and up to 32 parts. The host rejects duplicate input keys, malformed UTF-8, chunked requests and compressed request bodies. There are up to 32 simultaneous connections, including at most 16 WebSocket subscribers. A worker handles one request at a time. The supervisor enforces a separate [handler deadline](deployment.md#worker-lifecycle).

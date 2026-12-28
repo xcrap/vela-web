@@ -1,0 +1,8 @@
+{
+  "board.title": "Field notes",
+  "board.refresh": "Refresh notes",
+  "board.description": "The latest observations from the shared notebook.",
+  "notes.0": "No notes",
+  "notes.one": "One note",
+  "notes.other": "{{count}} notes"
+}

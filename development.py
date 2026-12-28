@@ -1,0 +1,95 @@
+"""Development tools for source reload and local provider packages."""
+
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from build import SCRATCH, compile_app
+from transport import local_server
+
+
+def add_commands(commands, *, packaged=False):
+    if not packaged:
+        watch = commands.add_parser("dev", help="recompile .vel changes and serve the latest successful build")
+        watch.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+        watch.add_argument("--port", type=int, default=8000)
+        package = commands.add_parser("package:new", help="create a local Vela provider")
+        package.add_argument("directory", type=Path)
+        install = commands.add_parser("package:add", help="copy a reviewed provider into an app")
+        install.add_argument("app", type=Path)
+        install.add_argument("directory", type=Path)
+        discover = commands.add_parser("package:discover", help="resolve and register local provider directories")
+        discover.add_argument("app", type=Path)
+        discover.add_argument("directory", type=Path)
+        show = commands.add_parser("package:list", help="show provider boot order and versions")
+        show.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+    call = commands.add_parser("call", help="invoke a command registered in commands.vel")
+    call.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+    call.add_argument("name")
+    call.add_argument("--input", type=Path)
+    call.add_argument("--storage", type=Path)
+
+
+def call(args, app, program, database):
+    payload = args.input.read_bytes() if args.input else b"{}"
+    if len(payload) > 16384 or b"\0" in payload:
+        raise ValueError("Command input must be NUL-free UTF-8 of at most 16 KiB")
+    payload.decode()
+    subprocess.run([program, "--command", args.name, database], input=payload, cwd=app, check=True)
+
+
+def signature(app):
+    return [(p.name, sha256(p.read_bytes()).digest()) for p in sorted(app.glob("*.vel"))]
+
+
+def watch(app, database, port):
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    SCRATCH.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="reload-", dir=SCRATCH) as tmp, ExitStack() as live:
+        previous = None
+        slot = 0
+        while True:
+            changed = signature(app)
+            if changed != previous:
+                previous = changed
+                binary = Path(tmp) / f"server-{slot}"
+                try:
+                    compile_app(app, binary)
+                except subprocess.CalledProcessError:
+                    print("Build failed. Watching for the next edit.", file=sys.stderr, flush=True)
+                else:
+                    # An existing process must never spawn a worker from a different build.
+                    live.close()
+                    address, port = live.enter_context(local_server(app, binary, database, port))
+                    print(f"Serving http://{address}:{port}/", flush=True)
+                    slot = 1 - slot
+            time.sleep(0.35)
+
+
+def provider_name(name):
+    if not re.fullmatch(r"[a-z][a-z_0-9]{0,47}", name):
+        raise ValueError("Use a lowercase provider name with letters, digits and underscores")
+    return name
+
+
+def new_provider(directory):
+    name = provider_name(directory.name)
+    directory.mkdir(parents=True)
+    (directory / "vela-web.json").write_text(json.dumps({"provider": name, "version": "1.0.0", "requires": {}}) + "\n")
+    (directory / f"{name}.vel").write_text(f'''import context
+
+fn register() -> Result {{
+    return context.bind("{name}", context.configValue("{name.upper()}", "ready"))
+}}
+''')
+    print(f"Created {directory}")

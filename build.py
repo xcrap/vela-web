@@ -1,0 +1,85 @@
+"""Link Vela's ordinary entry point into the native web host."""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+NATIVE = HERE / "native"
+INCLUDE = HERE.parent / "vela" / "src"
+SCRATCH = ROOT / ".build"
+CC = ["/usr/bin/clang", "-arch", "arm64", "-O2", "-fobjc-arc", "-Wall"]
+
+
+def adapters(work, compiler):
+    # A sibling prebuilt driver ships its matching adapter ABI in the same tree.
+    binary = Path(compiler).resolve()
+    sibling = binary.parent.parent / "packages/vela/src"
+    include = sibling if binary.parent.name == ".build" and (sibling / "vela.h").is_file() else INCLUDE
+    cc = [*CC, "-I", str(include)]
+    # Sources and headers are the only native inputs. Publish completed objects
+    # atomically so concurrent CLI invocations never observe half-written files.
+    cache = SCRATCH / "web-objects"
+    cache.mkdir(exist_ok=True)
+    inputs = sha256(repr(cc).encode())
+    inputs.update((include / "vela.h").read_bytes())
+    for header in ("libpq/include/libpq-fe.h", "mariadb/include/mysql/mysql.h"):
+        path = Path("/opt/homebrew/opt") / header
+        if path.is_file():
+            inputs.update(str(path.resolve()).encode())
+            inputs.update(path.read_bytes())
+    for source in sorted(NATIVE.glob("*.m")):
+        fingerprint = inputs.copy()
+        pending, seen = [source], set()
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            body = path.read_bytes()
+            fingerprint.update(body)
+            for name in re.findall(rb'^#(?:include|import) "([A-Za-z0-9._-]+)"', body, re.MULTILINE):
+                header = NATIVE / name.decode()
+                if header.is_file():
+                    pending.append(header)
+        dest = cache / f"{source.stem}-{fingerprint.hexdigest()}.o"
+        if not dest.exists():
+            obj = work / (source.stem + ".o")
+            subprocess.run([*cc, "-c", source, "-o", obj], check=True)
+            obj.replace(dest)
+        yield dest
+
+
+def compile_app(app, program):
+    app = Path(app).resolve()
+    program = Path(program).absolute()
+    if program.is_symlink() or (app / "storage").resolve() in program.resolve().parents:
+        raise ValueError(f"Unsafe destination for executable {program}")
+    if program.exists():
+        if not program.is_file():
+            raise ValueError(f"Expected an output file at {program}")
+        with program.open("rb") as old:
+            if old.read(4) != b"\xcf\xfa\xed\xfe" or b"_vw_server_main" not in old.read():
+                raise ValueError(f"Refusing to overwrite an unrelated file at {program}")
+    if program.suffix.lower() in (".vel", ".sql", ".json", ".html"):
+        raise ValueError(f"Refusing to overwrite source file {program}")
+    SCRATCH.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="web-link-", dir=SCRATCH) as staging:
+        work = Path(staging)
+        asm = work / "app.s"
+        compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
+        subprocess.run([compiler, "asm", app / "main.vel", "-o", asm], check=True)
+        # Keep _main callable. Darwin launches the host, which calls _main once
+        # per request, or exactly once for a command such as --routes.
+        with tempfile.TemporaryDirectory(dir=program.parent) as output:
+            executable = Path(output) / "web"
+            subprocess.run([CC[0], "-arch", "arm64", asm, *adapters(work, compiler),
+                            "-framework", "Foundation", "-framework", "CoreImage",
+                            "-framework", "CoreGraphics", "-framework", "Security",
+                            "-lcurl", "-lsqlite3", "-Wl,-e,_vw_server_main",
+                            "-o", executable], check=True)
+            executable.replace(program)

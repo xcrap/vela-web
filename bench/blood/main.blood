@@ -1,0 +1,86 @@
+namespace notes
+
+@repr(C)
+struct Handle { raw: u64 }
+
+@repr(C)
+struct Title { bytes: [u8; 120] }
+
+extern service Host {
+    fn open(@ptr path: [u8], mut db: Handle, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn prepare(db: u64, query: std.ffi.CStr, len: i32, mut stmt: Handle, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn id(stmt: u64, i: i32) -> i64 = "sqlite3_column_int64"
+    fn title(stmt: u64, mut out: Title) -> i32 = "note_title"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn close(db: u64) -> i32 = "sqlite3_close"
+    fn send(bytes: [u8]) -> u64 = "note_send"
+}
+
+priv fn append_title(mut out: std.bytes.Bytes, title: Title, n: u64) {
+    let digits = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i: u64 in 0..n {
+        let c = title.bytes[i]
+        if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(digits.byte(c.to_u64() >> 4))
+            out.push_byte(digits.byte(c.to_u64() & 15))
+        } else {
+            if c == 34u8 || c == 92u8 { out.push_byte(92u8) }
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn recent(stmt: u64, mut out: std.bytes.Bytes) -> bool needs { Host } {
+    let title = Title { bytes: [0u8; 120] }
+    let status = Host.step(stmt)
+    out.push_byte(91u8)
+    while status == 100 {
+        let id = Host.id(stmt, 0)
+        let n = Host.title(stmt, mut title)
+        if n < 0 { return false }
+        if out.len() > 1 { out.push_byte(44u8) }
+        out.push_str("{\"id\":")
+        if id < 0 {
+            out.push_byte(45u8)
+            out.push_u64(0u64.wrapping_sub(id.to_u64()))
+        } else {
+            out.push_u64(id.to_u64())
+        }
+        out.push_str(",\"title\":")
+        append_title(mut out, title, n.to_u64())
+        out.push_byte(125u8)
+        status = Host.step(stmt)
+    }
+    out.push_byte(93u8)
+    status == 101
+}
+
+@export("notes_get")
+pub fn notes_get(method: [u8], path: [u8], database: [u8]) -> u64 {
+    provide { Host } {
+        if !std.bytes.eq(path, "/api/notes") { return 404 }
+        if !std.bytes.eq(method, "GET") { return 405 }
+        let db = Handle { raw: 0 }
+        if Host.open(database, mut db, 1, 0) != 0 {
+            let _ = Host.close(db.raw)
+            return 500
+        }
+        let query = c"SELECT id, title FROM notes ORDER BY id DESC LIMIT 20"
+        let stmt = Handle { raw: 0 }
+        if Host.timeout(db.raw, 2000) != 0 || Host.prepare(db.raw, query, -1, mut stmt, 0) != 0 {
+            let _ = Host.close(db.raw)
+            return 500
+        }
+        let bytes = std.bytes.Bytes.with_capacity(3072)
+        let ok = recent(stmt.raw, mut bytes)
+        let finish = Host.finalize(stmt.raw)
+        let closed = Host.close(db.raw)
+        if !ok || finish != 0 || closed != 0 { return 500 }
+        Host.send(bytes.view_of())
+    }
+}

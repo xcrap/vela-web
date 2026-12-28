@@ -1,0 +1,111 @@
+import channels
+import providers
+import json
+import commands
+import inertia
+import services
+import account
+import auth
+import controller
+import jobs
+import middleware
+import router
+import schema
+import uploads
+import web
+
+fn dispatch(request: web.Request) -> web.Response {
+    if router.group(request.path, "/account") { return account.dispatch(request) }
+    if router.group(request.path, "/auth") { return auth.dispatch(request) }
+    if request.method == "--routes" {
+        auth.dispatch(request)
+        account.dispatch(request)
+    }
+    r = router.start(request)
+
+    r = router.get(r, "/board")
+    if r.matched { return controller.board(request) }
+
+    r = router.get(r, "/assets/{name}")
+    if r.matched { return inertia.asset(router.param(r, "name")) }
+
+    r = router.get(r, "/ready")
+    if r.matched { return controller.ready(request) }
+
+    r = router.get(r, "/")
+    if r.matched { return controller.index(request) }
+
+    r = router.get(r, "/notes/{id}")
+    if r.matched { return controller.show(request, router.param(r, "id")) }
+
+    r = router.post(r, "/notes")
+    if r.matched { return controller.store(request, true) }
+
+    r = router.get(r, "/api/notes/export")
+    if r.matched { return controller.download(request) }
+
+    r = router.get(r, "/api/notes")
+    if r.matched { return controller.listNotes(request) }
+
+    r = router.post(r, "/api/notes")
+    if r.matched { return controller.store(request, false) }
+
+    r = router.get(r, "/app/{key}")
+    if r.matched { return channels.connect(router.param(r, "key")) }
+
+    r = router.post(r, "/broadcasting/auth")
+    if r.matched { return channels.authorize(request) }
+
+    r = router.get(r, "/ws/team")
+    if r.matched {
+        identity = auth.user()
+        if !identity.ok { return web.error(401, "Sign in required") }
+        member = json.get(identity.value, "id")
+        if !member.ok { return web.error(403, "Member unavailable") }
+        return web.presence("team", member.value)
+    }
+
+    r = router.get(r, "/ws/notes")
+    if r.matched { return web.socket("notes") }
+
+    r = router.post(r, "/api/files")
+    if r.matched { return uploads.create() }
+
+    r = router.get(r, "/api/files/{key}")
+    if r.matched { return uploads.show(router.param(r, "key")) }
+
+    r = router.delete(r, "/api/files/{key}")
+    if r.matched { return uploads.destroy(router.param(r, "key")) }
+
+    return router.unmatched(r)
+}
+
+fn main() {
+    if arg(1) == "--command" {
+        print(commands.run(arg(3), arg(2), services.jobInput()?)?)
+        return
+    }
+    if arg(1) == "--setup-db" {
+        schema.bootstrapNotes()?
+        return
+    }
+    if arg(1) == "--job" {
+        print(jobs.run(arg(4), arg(2), arg(3))?)
+        return
+    }
+    if arg(1) == "--job-stdin" {
+        print(jobs.run(arg(4), arg(2), services.jobInput()?)?)
+        return
+    }
+    request = web.request()
+    if request.method != "--routes" {
+        booted = providers.boot()
+        if !booted.ok {
+            web.send(web.error(503, "Service provider unavailable"))
+            return
+        }
+    }
+    response = middleware.before(request)
+    if response.status == 0 { response = dispatch(request) }
+    if request.method != "--routes" { web.send(middleware.after(response)) }
+}

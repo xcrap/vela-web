@@ -1,0 +1,112 @@
+import json
+import web
+
+struct Router {
+    method: string
+    path: string
+    matched: bool
+    params: string
+    allow: string
+}
+
+fn start(request: web.Request) -> Router {
+    return Router(request.method, request.path, false, "{}", "")
+}
+
+fn endOfSegment(path: string, start: u64) -> u64 {
+    i = start
+    while i < path.len && path[i] != 47 { i = i + 1 }
+    return i
+}
+
+// Walk the two paths together. Braces capture exactly one nonempty segment.
+fn capture(pattern: string, path: string) -> Result {
+    if !contains(pattern, "{") {
+        if pattern == path { return success("{}") }
+        return failure("no match")
+    }
+    params = "{"
+    a = 1
+    b = 1
+    while a < pattern.len && b < path.len {
+        end = endOfSegment(pattern, a)
+        stop = endOfSegment(path, b)
+        if end == a || stop == b { return failure("empty segment") }
+        value = slice(path, b, stop)?
+        if pattern[a] == 123 && pattern[end - 1] == 125 && end - a > 2 {
+            key = slice(pattern, a + 1, end - 1)?
+            if params != "{" { params = params + "," }
+            params = params + json.quote(key) + ":" + json.quote(value)
+        } else if slice(pattern, a, end)? != value {
+            return failure("no match")
+        }
+        a = end + 1
+        b = stop + 1
+    }
+    if a != pattern.len + 1 || b != path.len + 1 { return failure("no match") }
+    return success(params + "}")
+}
+
+fn route(router: Router, method: string, pattern: string) -> Router {
+    next = router
+    if router.method == "--routes" {
+        print(method + "\t" + pattern)
+        return next
+    }
+    match = capture(pattern, router.path)
+    next.matched = match.ok && router.method == method
+    if next.matched {
+        next.params = match.value
+    } else if match.ok {
+        if next.allow != "" { next.allow = next.allow + ", " }
+        next.allow = next.allow + method
+        if method == "GET" { next.allow = next.allow + ", HEAD" }
+    }
+    return next
+}
+
+fn get(router: Router, pattern: string) -> Router {
+    return route(router, "GET", pattern)
+}
+
+fn post(router: Router, pattern: string) -> Router {
+    return route(router, "POST", pattern)
+}
+
+fn param(router: Router, key: string) -> string {
+    value = json.getString(router.params, key)
+    if !value.ok { fail("Missing route parameter " + key) }
+    return value.value
+}
+
+fn unmatched(router: Router) -> web.Response {
+    if router.allow == "" { return web.error(404, "Not found") }
+    response = web.error(405, "Method not allowed")
+    response.allow = router.allow
+    return response
+}
+
+fn put(router: Router, pattern: string) -> Router {
+    return route(router, "PUT", pattern)
+}
+
+fn patch(router: Router, pattern: string) -> Router {
+    return route(router, "PATCH", pattern)
+}
+
+fn delete(router: Router, pattern: string) -> Router {
+    return route(router, "DELETE", pattern)
+}
+
+fn group(path: string, prefix: string) -> bool {
+    if path == prefix { return true }
+    if path.len <= prefix.len || path[prefix.len] != '/' { return false }
+    start = slice(path, 0, prefix.len)
+    return start.ok && start.value == prefix
+}
+
+extern fn webPath(pattern: string, parameters: string) -> Result
+
+fn path(pattern: string, parameters: string) -> Result {
+    return webPath(pattern, parameters)
+}

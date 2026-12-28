@@ -1,0 +1,36 @@
+import auth
+import json
+import web
+
+// Policy functions may inspect their own resource before returning a decision.
+// This response convention matches middleware.before's zero status on success.
+fn allow() -> web.Response {
+    return web.Response(0, "", "", "")
+}
+
+fn deny(message: string) -> web.Response {
+    return web.error(403, message)
+}
+
+fn hidden() -> web.Response {
+    return web.error(404, "Not found")
+}
+
+fn require(ability: string) -> web.Response {
+    actor = auth.user()
+    if !actor.ok { return web.error(401, "Sign in required") }
+    if !auth.allows(ability) { return deny("Forbidden") }
+    return allow()
+}
+
+// Both owners and administrators must pass the named ability check.
+// Read ownerId from a trusted record rather than a request field.
+fn resource(ownerId: string, ability: string, overrideAbility: string) -> web.Response {
+    actor = auth.user()
+    if !actor.ok { return web.error(401, "Sign in required") }
+    if overrideAbility != "" && auth.allows(overrideAbility) { return allow() }
+    id = json.get(actor.value, "id")
+    if !id.ok || id.value != ownerId { return hidden() }
+    if !auth.allows(ability) { return deny("Forbidden") }
+    return allow()
+}

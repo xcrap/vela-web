@@ -1,0 +1,32 @@
+// Set defaults in middleware. Later values replace earlier entries with
+// the same name. The adapter only accepts supported metadata and links.
+extern fn headSet(kind: string, key: string, value: string) -> Result
+extern fn headTags() -> string
+
+fn meta(name: string, content: string) -> Result {
+    return headSet("meta", name, escapeHtml(content))
+}
+
+fn link(relation: string, url: string) -> Result {
+    return headSet("link", relation, url)
+}
+
+fn social(title: string, description: string) -> Result {
+    meta("og:title", title)?
+    meta("og:description", description)?
+    meta("twitter:card", "summary")?
+    meta("twitter:title", title)?
+    return meta("twitter:description", description)
+}
+
+fn structured(name: string, document: string) -> Result {
+    return headSet("json", name, document)
+}
+
+fn render(title: string, description: string) -> string {
+    tags = "<title>" + escapeHtml(title) + "</title>"
+    if description != "" {
+        tags = tags + "<meta name='description' content='" + escapeHtml(description) + "'>"
+    }
+    return tags + headTags()
+}

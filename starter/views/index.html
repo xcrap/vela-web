@@ -1,0 +1,13 @@
+<h1>Field notes</h1>
+{{?editable}}<label for="title">New note</label>
+<form method="post" action="/notes">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <input id="title" name="title" required maxlength="120" placeholder="What did you notice?">
+  <button>Add note</button>
+</form>{{/editable}}
+{{^editable}}<p><a href="/account">Sign in</a> to add a note.</p>{{/editable}}
+{{#notes}}
+{{>note-row}}
+{{/notes}}
+{{^notes}}<p>No notes yet.</p>{{/notes}}
+<footer>Latest notes <a href="/api/notes">View JSON</a></footer>

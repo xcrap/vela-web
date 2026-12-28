@@ -1,0 +1,57 @@
+import support
+
+extern fn dateParse(input: string) -> Result
+extern fn dateShift(timestamp: u64, zone: string, unit: string, amount: u64, subtract: u64) -> Result
+extern fn clockMilliseconds() -> u64
+extern fn clockChange(action: string, amount: u64) -> Result
+extern fn pauseMilliseconds(amount: u64) -> Result
+
+fn now() -> u64 { return support.unixTime() }
+fn nowMs() -> u64 { return clockMilliseconds() }
+
+fn parse(input: string) -> Result { return dateParse(input) }
+
+// Convert the already checked decimal output of parse/add/subtract to a word.
+fn seconds(decimal: string) -> u64 {
+    if decimal == "" || decimal.len > 12 { fail("expected date seconds") }
+    value = 0
+    for byte in decimal {
+        if byte < '0' || byte > '9' { fail("expected date seconds") }
+        value = value * 10 + byte - '0'
+    }
+    if value > 253402300799 { fail("date outside supported range") }
+    return value
+}
+
+fn iso(timestamp: u64) -> Result { return support.iso(timestamp) }
+
+fn format(timestamp: u64, zone: string, pattern: string) -> Result {
+    if zone.len > 128 { return failure("invalid time zone") }
+    return support.dateText(timestamp, zone, pattern)
+}
+
+fn add(timestamp: u64, unit: string, amount: u64, zone: string) -> Result {
+    return dateShift(timestamp, zone, unit, amount, 0)
+}
+
+fn subtract(timestamp: u64, unit: string, amount: u64, zone: string) -> Result {
+    return dateShift(timestamp, zone, unit, amount, 1)
+}
+
+fn startOfDay(timestamp: u64, zone: string) -> Result { return dateShift(timestamp, zone, "start", 0, 0) }
+fn endOfDay(timestamp: u64, zone: string) -> Result { return dateShift(timestamp, zone, "end", 0, 0) }
+
+fn difference(a: u64, b: u64) -> u64 {
+    if a < b { return b - a }
+    return a - b
+}
+
+fn between(timestamp: u64, first: u64, last: u64) -> bool {
+    return timestamp >= first && timestamp <= last
+}
+
+fn freezeAt(timestamp: u64) -> Result { return clockChange("freeze", timestamp) }
+fn advance(seconds: u64) -> Result { return clockChange("advance", seconds) }
+fn rewind(seconds: u64) -> Result { return clockChange("rewind", seconds) }
+fn reset() -> Result { return clockChange("reset", 0) }
+fn pause(milliseconds: u64) -> Result { return pauseMilliseconds(milliseconds) }

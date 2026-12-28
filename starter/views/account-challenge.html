@@ -1,0 +1,11 @@
+<small>Two-factor authentication</small>
+<h1>Confirm sign in</h1>
+{{?error}}<p role="alert">{{error}}</p>{{/error}}
+<form class="login" method="post" action="/account/challenge">
+  <input type='hidden' name='_token' value='{{csrf}}'>
+  <label for="code">Authenticator or recovery code</label>
+  <input id="code" name="code" autocomplete="one-time-code" required>
+  <p>Use the six digits from your authenticator, or enter an unused recovery code.</p>
+  <button>Sign in</button>
+</form>
+<footer><a href="/account">Start over</a></footer>

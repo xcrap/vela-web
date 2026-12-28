@@ -1,0 +1,29 @@
+import context
+import json
+import orm
+import scan
+import validate
+import web
+
+// Typed dependencies stay inside Vela. The provider can return an error
+// before we run a query or start a response.
+struct Feed {
+    source: string
+    title: string
+    limit: u64
+}
+
+fn resolve(request: web.Request) -> Result<Feed> {
+    raw = context.configValue("FEED_SIZE", "10")
+    if !validate.number(raw, 1, 50) { return failure("Invalid feed size") }
+    size = scan.integer(raw, 0)
+    title = context.configValue("FEED_TITLE", "Field notes")
+    return success(Feed(orm.connection(request.database), title, u64(size.value)))
+}
+
+fn index(feed: Feed) -> web.Response {
+    notes = orm.orderBy(orm.table(feed.source, "notes"), "id", true)
+    rows = orm.select(orm.page(notes, 1, feed.limit), "id, title")
+    if !rows.ok { return web.error(503, "Feed unavailable") }
+    return web.data(200, "{\"title\":" + json.quote(feed.title) + ",\"notes\":" + rows.value + "}")
+}

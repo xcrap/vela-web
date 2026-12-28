@@ -1,0 +1,49 @@
+import json
+
+fn styles() -> string {
+    return "*{box-sizing:border-box}body{max-width:760px;margin:auto;padding:0 24px 64px;background:#faf9f3;color:#193e3c;font:17px/1.5 system-ui,sans-serif}" +
+        "a{color:inherit;text-underline-offset:4px}header,.row,form,footer{display:flex;align-items:center;gap:14px}" +
+        "header,footer,small,label{font:600 12px/1.5 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em}" +
+        "header{border-bottom:2px solid;padding:26px 0;margin-bottom:48px}header b{margin-right:auto}header i{background:#d54b24;width:14px;height:14px;border-radius:50%}" +
+        "h1{font:normal clamp(40px,8vw,72px)/1.07 Georgia,serif;letter-spacing:-.04em;margin:12px 0 36px;overflow-wrap:anywhere}" +
+        "form{margin:8px 0 40px;gap:8px}input,button{padding:14px 16px;font:inherit;border:1px solid #75908b;border-radius:6px;min-width:0}" +
+        "input{flex:1;background:#fff;color:inherit}button{background:#193e3c;color:white;border-color:transparent;cursor:pointer}button:hover{background:#275e55}" +
+        ".row{padding:17px 0;border-top:1px solid #c5d0ca;text-decoration:none}.row span{flex:1;overflow-wrap:anywhere}.row:hover span{text-decoration:underline}" +
+        "small{color:#536962;min-width:36px}footer{border-top:2px solid;margin-top:8px;padding:18px 0;justify-content:space-between}" +
+        ":focus-visible{outline:3px solid #d54b24;outline-offset:3px}@media(max-width:440px){form{align-items:stretch;flex-direction:column}header{margin-bottom:28px}}"
+}
+
+fn page(title: string, content: string) -> string {
+    return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>" +
+        "<title>" + escapeHtml(title) + " · Field notes</title><style>" + styles() + "</style></head>" +
+        "<body><header><i></i><b>Vela</b>Local notebook</header><main>" + content + "</main></body></html>"
+}
+
+fn index(rows: string) -> Result {
+    content = "<h1>Field notes</h1><label for='title'>New note</label>" +
+        "<form method='post' action='/notes'><input id='title' name='title' required maxlength='120' placeholder='What did you notice?'>" +
+        "<button>Add note</button></form>"
+    i = 0
+    row = json.at(rows, i)
+    while row.ok {
+        id = escapeHtml(json.get(row.value, "id")?)
+        title = escapeHtml(json.getString(row.value, "title")?)
+        content = content + "<a class='row' href='/notes/" + id + "'><small>#" + id + "</small><span>" +
+            title + "</span><b aria-hidden='true'>↗</b></a>"
+        i = i + 1
+        row = json.at(rows, i)
+    }
+    if i == 0 { content = content + "<p>No notes yet.</p>" }
+    content = content + "<footer>Latest notes <a href='/api/notes'>View JSON</a></footer>"
+    return success(page("Index", content))
+}
+
+fn show(id: string, title: string) -> string {
+    return page(title, "<small>Note #" + escapeHtml(id) + "</small><h1>" + escapeHtml(title) +
+        "</h1><a href='/'>← All notes</a>")
+}
+
+fn invalid(message: string) -> string {
+    return page("Review note", "<h1>Review your note</h1><p>" + escapeHtml(message) +
+        "</p><a href='/'>← Back to notes</a>")
+}

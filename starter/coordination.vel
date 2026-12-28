@@ -1,0 +1,55 @@
+import sqlite
+import json
+import services
+
+extern fn leaseOwner() -> string
+extern fn redisLease(op: string, key: string, owner: string, ttl: u64) -> Result
+
+fn valid(key: string, ttl: u64) -> bool {
+    return key.len > 0 && key.len <= 512 && ttl > 0 && ttl <= 31_536_000
+}
+
+fn update(db: string, op: string, key: string, owner: string, ttl: u64) -> Result {
+    if !valid(key, ttl) || owner.len != 32 { return failure("invalid lock key, owner or TTL") }
+    if services.distributed() {
+        if redisLease(op, key, owner, ttl)? != "1" { return failure("lock unavailable") }
+        return success(owner)
+    }
+    rows = ""
+    if op == "acquire" {
+        rows = sqlite.batch(db, "INSERT INTO _vx_locks(key,owner,expires_at) VALUES (?,?,unixepoch()+?) " +
+            "ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at " +
+            "WHERE expires_at<=unixepoch(); SELECT changes() AS changed", key, owner, text(ttl))?
+    } else if op == "refresh" {
+        rows = sqlite.batch(db, "UPDATE _vx_locks SET expires_at=unixepoch()+? WHERE key=? AND owner=? " +
+            "AND expires_at>unixepoch(); SELECT changes() AS changed", text(ttl), key, owner)?
+    } else if op == "release" {
+        rows = sqlite.batch(db, "DELETE FROM _vx_locks WHERE key=? AND owner=? AND expires_at>unixepoch(); " +
+            "SELECT changes() AS changed", key, owner)?
+    } else { return failure("invalid lock command") }
+    if json.get(json.at(rows, 0)?, "changed")? != "1" { return failure("lock unavailable") }
+    return success(owner)
+}
+
+fn acquire(db: string, key: string, ttl: u64) -> Result {
+    return update(db, "acquire", key, leaseOwner(), ttl)
+}
+
+fn refresh(db: string, key: string, owner: string, ttl: u64) -> Result {
+    return update(db, "refresh", key, owner, ttl)
+}
+
+fn release(db: string, key: string, owner: string) -> Result {
+    return update(db, "release", key, owner, 1)
+}
+
+// The first increment opens the window. Later increments keep its deadline.
+fn increment(db: string, key: string, ttl: u64) -> Result {
+    if !valid(key, ttl) { return failure("invalid counter key or TTL") }
+    if services.distributed() { return redisLease("increment", key, "", ttl) }
+    rows = sqlite.batch(db, "BEGIN IMMEDIATE; INSERT INTO _vx_counters(key,n,expires_at) VALUES (?,1,unixepoch()+?) " +
+        "ON CONFLICT(key) DO UPDATE SET n=n+1; " +
+        "CREATE TEMP TABLE snapshot AS SELECT n FROM _vx_counters WHERE key=?; COMMIT; SELECT n FROM snapshot",
+        key, text(ttl), key)?
+    return json.get(json.at(rows, 0)?, "n")
+}

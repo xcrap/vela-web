@@ -1,0 +1,29 @@
+import web
+import json
+
+extern fn streamOpen(mode: string) -> Result
+extern fn streamText(mode: string, value: string) -> Result
+extern fn streamEvent(name: string, data: string, id: string) -> Result
+extern fn streamBytes(data: u8[]) -> Result
+
+// Set response headers before open. The first call commits the HTTP status.
+fn open(mode: string) -> Result {
+    return streamOpen(mode)
+}
+
+fn chunk(value: string) -> Result {
+    return streamText("text", value)
+}
+
+fn item(document: string) -> Result {
+    json.parse(document)?
+    return streamText("json", document)
+}
+
+fn event(name: string, data: string, id: string) -> Result {
+    return streamEvent(name, data, id)
+}
+
+fn finish() -> web.Response {
+    return web.Response(200, "stream", "", "")
+}

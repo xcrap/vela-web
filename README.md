@@ -1,0 +1,101 @@
+# Vela Web
+
+Vela Web builds MVC applications for Apple Silicon Macs. Routes, middleware, models, validation, templates and jobs live in `.vel` files. The [starter notebook](starter/) has a shared notes feed, a JSON API, account registration and private binary uploads. The native HTTP listener dispatches each handler to a supervised worker. The supervisor replaces a failed worker and returns a generic error if headers have not been sent. A failing stream closes early.
+
+For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The tested target is a single Mac behind an HTTPS proxy. The framework is still under development.
+
+## Choose the application
+
+| Project | Command | Supported host |
+| --- | --- | --- |
+| [Framework starter](starter/) with accounts, providers, jobs, files and templates | `./vela web new APP` | Apple Silicon macOS |
+| [Portable notebook](PORTABLE.md) with the C worker and SQLite routes | `./vela web --portable new APP` | Apple Silicon macOS and Linux ARM64 |
+
+Linux selects the portable commands automatically. On macOS, portable projects have a `.vela-portable` marker. Keep it when moving an app. Run `./vela web --portable --help` to see the portable commands. The [server benchmarks](bench/README.md) continue to use [example/](example/) and the portable [llhttp worker](native/README.md) for all three languages. The [Linux guide](../../docs/linux.md) covers cross-building that worker. The framework host uses macOS system frameworks.
+
+## Run the notebook
+
+Use the [Vela toolchain](../../README.md) with Python 3.9 or newer. The default app uses the system SQLite library and needs no Python package installation. Run these commands from the workspace root with a new directory.
+
+```sh
+app=.build/field-book
+./vela web new "$app"
+./vela web routes "$app"
+./vela web test "$app"
+./vela web migrate "$app"
+./vela web serve "$app" --port 8000
+```
+
+Open [the notebook](http://127.0.0.1:8000/). Add a note, open it and inspect **View JSON**. Follow **Private files** to register a synthetic account, upload a small file, download it and sign out. On loopback, anyone can read and add notes. In production, the shared feed is public and writes require sign-in. Files belong to individual accounts.
+
+```sh
+curl -i http://127.0.0.1:8000/api/notes \
+  -H 'Content-Type: application/json' -d '{"title":"Sunset at Capelinhos"}'
+curl http://127.0.0.1:8000/api/notes
+```
+
+`new` and `scaffold` are aliases. Choose a directory outside `.build` for projects you intend to keep. Other commands default to the current directory. Use `--port 0` for a free port. Use `./vela web dev "$app"` to watch Vela files. The last successful build keeps running while you fix a compile error. Templates reload on the next request. Stop with Ctrl-C.
+
+For a version with checked dependency injection and middleware callbacks, use [the Vela 0.5 starter](docs/development.md#typed-providers-and-middleware). The default scaffold remains compatible with the original toolchain.
+
+The checked-in [framework starter](starter/) runs in place too. From `packages/vela-web` run `../../vela web test starter` or `python3 framework_tests.py`.
+
+## Build a feature
+
+| Guide | What it covers |
+| --- | --- |
+| [Running a release](docs/deployment.md) | Build, migration, TLS proxy, supervision, health, error isolation and recovery |
+| [Application development](docs/development.md) | Package discovery, typed callbacks, OpenAPI, request scope, commands and concurrent tasks |
+| [Frontend starters](docs/frontend.md) | Inertia with React, Vue or Svelte, server rendering, deferred props and translation catalogs |
+| [Testing](docs/testing.md) | Isolated HTTP fixtures, redirects, file uploads, JSON paths and saved values |
+| [Dates and strings](docs/utilities.md) | Formatting, time zones, test clocks, Unicode and identifiers |
+| [Logging](docs/logging.md) | Application events, levels, request context and redaction |
+| [HTTP and views](docs/http.md) | Routing, middleware, query parameters, cookies, validation rules, escaped templates, uploads, streamed responses and WebSockets |
+| [Accounts](docs/auth.md) | Browser sessions, CSRF, permissions, API tokens, throttling, authenticator apps, linked social accounts, recovery, signed URLs and encryption |
+| [Models and databases](docs/database.md) | Queries, relationships, pagination and choosing SQLite, PostgreSQL, MySQL or MariaDB |
+| [Cloud files](docs/cloud.md) | Signed S3-compatible multipart uploads and bounded downloads |
+| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis, SMTP, Slack, SMS, the HTTPS client and AI helpers |
+
+A new project contains editable sibling modules. For example, put the following inside `dispatch` in [main.vel](starter/main.vel) before the final `router.unmatched` call.
+
+```vela
+r = router.get(r, "/hello/{name}")
+if r.matched {
+    name = router.param(r, "name")
+    return web.html(200, "<h1>Hello " + escapeHtml(name) + "</h1>")
+}
+```
+
+Use `./vela web --help` for every command. These generators create one file each, refuse overwrites and print the registration steps. Names use lowercase snake case.
+
+```sh
+./vela web make:migration "$app" articles
+./vela web make:model "$app" articles
+./vela web make:controller "$app" articles
+./vela web make:view "$app" articles
+./vela web make:job "$app" digest
+./vela web make:factory "$app" articles
+```
+
+Register routes in `main.vel` and jobs in [jobs.vel](starter/jobs.vel). Review generated SQL before applying it. Web libraries are copied into a new app, so package updates leave existing applications unchanged. For projects from the earlier Python bridge, scaffold a fresh app and port the application's routes, controllers, models and custom migrations. Keep the original data backed up.
+
+## Database and tests
+
+Add numbered UTF-8 SQL files under [migrations/](starter/migrations/). `web migrate` applies pending files in filename order, in one transaction. It records file names and checksums in `_migrations`. The runner owns transaction control. Editing, removing or reordering applied files stops migration. The local database lives in `storage/app.sqlite3`. Serving requires an up-to-date database. The optional `db:setup` command initializes the notebook table on the selected external server. Sessions and outboxes remain local. The [Redis driver](docs/services.md) can coordinate queues, schedules, workflows and feature flags across hosts.
+
+`web test` builds the app once, migrates a fresh temporary database and runs [tests.json](starter/tests.json) in order over loopback HTTP. Each case needs `method`, `path` and expected `status`. Use `body` for a JSON object and `headers` for request headers. Check response content with `json`, `contains` or `location`. Cookies persist between cases. Setting `"csrf":true` requests a fresh token before dispatch. The test server drops inherited `VELA_*` settings, including database credentials.
+
+`python3 packages/vela-web/framework_tests.py` runs the framework suite from the workspace root. The [database](docs/database.md) and [services](docs/services.md) guides describe optional disposable server tests. The default suite also exercises a local Redis protocol fixture and a TLS mail fixture. No external email is required.
+
+## Native build and limits
+
+```sh
+./vela web build "$app" -o .build/field-book-server
+(cd "$app" && ../field-book-server --serve 8000 "$PWD/storage/app.sqlite3")
+```
+
+[build.py](build.py) invokes `vela asm` and Apple Clang. The linked [host](native/server.m) accepts concurrent connections and calls the compiled Vela entry point once per request. `web.request()` and `web.send()` access the active worker's request and response. HTTP data never passes through process arguments. Run the binary from the application directory so it can find `views/`. Use `web build` for linking native adapters. Ordinary `vela check` and `vela map` work on the source.
+
+Python handles project generation, building, migration management, the test client and service commands. `web serve` replaces the launcher process with the native executable. Background workers run their own job process per attempt.
+
+`serve` and `dev` bind to loopback. Keep development accounts synthetic. For a relocatable bundle use `./vela web release "$app" -o .build/field-book-release`. Its `web` launcher manages migrations, background workers and a private production listener. Review [the deployment guide](docs/deployment.md) before exposing any application.

@@ -1,0 +1,30 @@
+import json
+import services
+
+fn run(database: string, name: string, payload: string) -> Result {
+    if name == "welcome" {
+        recipient = json.getString(payload, "recipient")?
+        person = json.getString(payload, "name")?
+        return success("{\"recipient\":" + json.quote(recipient) +
+            ",\"message\":" + json.quote("Welcome, " + person + "!") + "}")
+    }
+    if name == "slack" {
+        return services.slackOnce(database, json.getString(payload, "message")?, services.jobId())
+    }
+    if name == "sms" {
+        return services.smsOnce(database, json.getString(payload, "phone")?,
+            json.getString(payload, "message")?, services.jobId())
+    }
+    if name == "notify" {
+        recipient = json.getString(payload, "recipient")?
+        message = json.getString(payload, "message")?
+        return services.notifyOnce(database, recipient, message, services.jobId())
+    }
+    if name == "mail" {
+        to = json.getString(payload, "to")?
+        subject = json.getString(payload, "subject")?
+        body = json.getString(payload, "body")?
+        return services.mailOnce(database, to, subject, body, services.jobId())
+    }
+    return failure("Unknown job name")
+}

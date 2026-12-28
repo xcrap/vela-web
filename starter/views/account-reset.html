@@ -1,0 +1,17 @@
+<small>Account recovery</small>
+<h1>Reset your password</h1>
+{{?notice}}<p role="status">{{notice}}</p>{{/notice}}
+<form class="login" method="post" action="/account/reset">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="token">Reset code</label>
+  <input id="token" name="token" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required>
+  <p>Paste the code from your latest email. It expires in 15 minutes.</p>
+  <label for="password">New password</label>
+  <input id="password" type="password" name="password" minlength="15" autocomplete="new-password" required>
+  <p>Choose a unique password of at least 15 characters.</p>
+  <label for="confirmation">Repeat password</label>
+  <input id="confirmation" type="password" name="confirmation" minlength="15" autocomplete="new-password" required>
+  <p>This signs you out on all devices, revokes API tokens and removes linked providers. Two-factor authentication stays active.</p>
+  <button>Reset password</button>
+</form>
+<footer><a href="/account">Back to account</a><a href="/account/forgot">Request a new code</a></footer>

@@ -1,0 +1,8 @@
+# Target headers and libraries come from the explicitly chosen sysroot.
+input server.c
+input listener.c
+input body.c
+input json.c
+input request.c
+input response.c
+library llhttp

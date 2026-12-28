@@ -1,0 +1,20 @@
+import web
+import feed
+
+// Callbacks take named functions. The compiler checks each signature and
+// keeps the borrowed request alive until the middleware chain returns.
+fn serve(request: web.Request, before: fn(web.Request) -> web.Response,
+    dispatch: fn(web.Request) -> web.Response, after: fn(web.Response) -> web.Response) {
+    response = before(request)
+    if response.status == 0 { response = dispatch(request) }
+    if request.method != "--routes" { web.send(after(response)) }
+}
+
+// Separate construction from use. Tests can pass another provider or
+// handler without changing request state or introducing a global registry.
+fn inject(request: web.Request, provider: fn(web.Request) -> Result<feed.Feed>,
+    action: fn(feed.Feed) -> web.Response) -> web.Response {
+    service = provider(request)
+    if !service.ok { return web.error(503, "Feed configuration invalid") }
+    return action(service.value)
+}

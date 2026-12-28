@@ -1,0 +1,36 @@
+import json
+
+// Application-owned tool registry. Keep these functions narrow, read-only and
+// scoped to the current user. The model never chooses a function dynamically.
+fn parameters(name: string) -> Result {
+    if name == "catalog_lookup" {
+        return success("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}," +
+            "\"required\":[\"key\"],\"additionalProperties\":false}")
+    }
+    if name == "text_bytes" {
+        return success("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}," +
+            "\"required\":[\"text\"],\"additionalProperties\":false}")
+    }
+    return failure("unregistered AI tool")
+}
+
+fn description(name: string) -> string {
+    if name == "catalog_lookup" { return "Get one public record from the supplied catalog by exact key." }
+    if name == "text_bytes" { return "Return the UTF-8 byte length of a string." }
+    return ""
+}
+
+fn invoke(name: string, arguments: string, catalog: string) -> Result {
+    if name == "catalog_lookup" {
+        key = json.getString(arguments, "key")?
+        if key == "" || key.len > 256 { return failure("invalid catalog key") }
+        record = json.raw(catalog, key)
+        if !record.ok { return success("{\"found\":false}") }
+        return success("{\"found\":true,\"record\":" + record.value + "}")
+    }
+    if name == "text_bytes" {
+        input = json.getString(arguments, "text")?
+        return success("{\"bytes\":" + text(input.len) + "}")
+    }
+    return failure("unregistered AI tool")
+}

@@ -1,0 +1,18 @@
+[
+  {"method":"GET", "path":"/", "status":200, "contains":"Sketch the Pico skyline"},
+  {"method":"GET", "path":"/notes/1", "status":200, "contains":"Check the tide at Porto Pim"},
+  {"method":"GET", "path":"/notes/999", "status":404, "json":{"error":"Note not found"}},
+  {"method":"GET", "path":"/notes/abc", "status":422, "json":{"error":"Invalid note id"}},
+  {"method":"POST", "path":"/api/notes", "body":{"title":"   "}, "status":422, "json":{"error":"title is required"}},
+  {"method":"POST", "path":"/api/notes", "body":{"title":"Café <br> & mar"}, "status":201, "json":{"title":"Café <br> & mar"}},
+  {"method":"GET", "path":"/notes/3", "status":200, "contains":"Café &lt;br&gt; &amp; mar"},
+  {"method":"GET", "path":"/api/notes", "status":200, "json":[
+    {"id":3, "title":"Café <br> & mar"},
+    {"id":2, "title":"Sketch the Pico skyline"},
+    {"id":1, "title":"Check the tide at Porto Pim"}
+  ]},
+  {"method":"POST", "path":"/notes", "body":{"title":"Evening walk"}, "status":303, "location":"/"},
+  {"method":"GET", "path":"/", "status":200, "contains":"Evening walk"},
+  {"method":"DELETE", "path":"/api/notes", "status":405},
+  {"method":"GET", "path":"/missing", "status":404}
+]

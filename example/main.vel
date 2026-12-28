@@ -1,0 +1,30 @@
+import controller
+import router
+import web
+
+fn dispatch(request: web.Request) -> web.Response {
+    r = router.start(request)
+
+    r = router.get(r, "/")
+    if r.matched { return controller.index(request) }
+
+    r = router.get(r, "/notes/{id}")
+    if r.matched { return controller.show(request, router.param(r, "id")) }
+
+    r = router.post(r, "/notes")
+    if r.matched { return controller.store(request, true) }
+
+    r = router.get(r, "/api/notes")
+    if r.matched { return controller.listNotes(request) }
+
+    r = router.post(r, "/api/notes")
+    if r.matched { return controller.store(request, false) }
+
+    return router.unmatched(r)
+}
+
+fn main() {
+    request = web.request()
+    response = dispatch(request)
+    if request.method != "--routes" { web.send(response) }
+}

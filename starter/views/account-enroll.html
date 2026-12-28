@@ -1,0 +1,21 @@
+<small>Two-factor authentication · Step 1 of 2</small>
+<h1>Set up authenticator</h1>
+<p>Scan this QR code with your authenticator app. Keep the setup key private.</p>
+<img src="data:image/png;base64,{{qr}}" alt="Authenticator setup QR code" width="270" style="max-width:100%;image-rendering:pixelated">
+<details>
+  <summary style="cursor:pointer">Enter a setup key instead</summary>
+  <p><code style="overflow-wrap:anywhere">{{secret}}</code></p>
+</details>
+<form class="login" method="post" action="/account/two-factor/confirm">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="code">Six-digit code</label>
+  <input name="code" id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+  <p>Confirm within ten minutes. This signs out other devices and revokes existing API tokens.</p>
+  <button>Confirm and enable</button>
+</form>
+<footer>
+  <form method="post" action="/account/two-factor/cancel">
+    <input type="hidden" name="_token" value="{{csrf}}">
+    <button class="link">Cancel setup</button>
+  </form>
+</footer>

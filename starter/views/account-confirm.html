@@ -1,0 +1,10 @@
+<small>Two-factor authentication · Step 1 of 2</small>
+<h1>Check your code</h1>
+<p role="alert">That code was invalid or expired. Enter the latest six digits from your authenticator app. If ten minutes have passed, restart setup.</p>
+<form class="login" method="post" action="/account/two-factor/confirm">
+  <input type="hidden" name="_token" value="{{csrf}}">
+  <label for="code">Six-digit code</label>
+  <input id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required>
+  <button>Confirm and enable</button>
+</form>
+<footer><a href="/account/security">Restart setup</a></footer>

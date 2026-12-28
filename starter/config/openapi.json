@@ -1,0 +1,50 @@
+{
+  "info": {"title": "Field notes", "version": "1.0.0"},
+  "components": {
+    "schemas": {
+      "Note": {
+        "type": "object",
+        "required": ["id", "title"],
+        "properties": {"id": {"type": "integer"}, "title": {"type": "string"}}
+      }
+    },
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"}
+    }
+  },
+  "operations": {
+    "GET /api/notes": {
+      "operationId": "notesIndex",
+      "summary": "List the 20 most recent matches",
+      "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+      "responses": {
+        "200": {"description": "Recent notes", "content": {"application/json": {
+          "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Note"}}
+        }}},
+        "422": {"description": "Search exceeds 120 UTF-8 bytes"}
+      }
+    },
+    "POST /api/notes": {
+      "operationId": "notesStore",
+      "description": "Requires an authenticated session and CSRF token or bearer authentication in production.",
+      "requestBody": {"required": true, "content": {"application/json": {
+        "schema": {"type": "object", "required": ["title"], "properties": {
+          "title": {"type": "string", "description": "One nonempty line of at most 120 UTF-8 bytes"}
+        }}
+      }}},
+      "responses": {
+        "201": {"description": "Saved title"},
+        "204": {"description": "Live validation passed without saving"},
+        "401": {"description": "Authentication required"},
+        "403": {"description": "CSRF token rejected"},
+        "422": {"description": "Invalid title"}
+      }
+    },
+    "GET /api/notes/export": {
+      "operationId": "notesExport",
+      "responses": {"200": {"description": "Streamed notes", "content": {"application/json": {
+        "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Note"}}
+      }}}}
+    }
+  }
+}

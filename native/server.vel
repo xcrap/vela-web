@@ -1,0 +1,21 @@
+// The HTTP adapter owns the socket. Each handler invocation gets fresh,
+// independently owned strings and drops them before receiving another request.
+import main
+import web
+
+extern fn startServer(port: string)
+extern fn nextRequest() -> u64
+extern fn method() -> string
+extern fn path() -> string
+extern fn body() -> string
+extern fn reply(status: u64, format: string, allow: string, body: string)
+
+fn main() {
+    database = arg(2)
+    startServer(arg(1))
+    while nextRequest() == 1 {
+        request = web.Request(method(), path(), body(), database)
+        response = main.dispatch(request)
+        reply(response.status, response.format, response.allow, response.body)
+    }
+}

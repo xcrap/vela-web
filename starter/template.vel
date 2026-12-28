@@ -1,0 +1,126 @@
+import json
+
+// Local view names and field names, never file paths supplied by a client.
+fn valid(name: string) -> bool {
+    if name.len == 0 { return false }
+    for c in name {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            return false
+        }
+    }
+    return true
+}
+
+fn marker(source: string, start: u64, byte: u64) -> u64 {
+    i = start
+    while i + 1 < source.len {
+        if source[i] == byte && source[i + 1] == byte { return i }
+        i = i + 1
+    }
+    return source.len
+}
+
+// Find the matching close, ignoring complete nested sections.
+fn closeAt(source: string, start: u64) -> u64 {
+    depth = 0
+    i = start
+    while i < source.len {
+        open = marker(source, i, '{')
+        if open + 2 >= source.len { return source.len }
+        kind = source[open + 2]
+        if kind == '/' {
+            if depth == 0 { return open }
+            depth = depth - 1
+        } else if kind == '#' || kind == '^' || kind == '?' {
+            depth = depth + 1
+        }
+        end = marker(source, open + 2, '}')
+        i = end + 2
+    }
+    return source.len
+}
+
+fn section(kind: u64, content: string, data: string, key: string, depth: u64) -> Result {
+    value = json.raw(data, key)?
+    empty = value == "[]" || value == "false" || value == "null" || value == "\"\"" || value == "0"
+    if kind != '#' {
+        if empty == (kind == '^') { return renderBlock(content, data, depth) }
+        return success("")
+    }
+    if value.len == 0 || value[0] != '[' { return failure("Expected an array for " + key) }
+    html = ""
+    i = 0
+    row = json.at(value, i)
+    while row.ok {
+        html = html + renderBlock(content, row.value, depth)?
+        i = i + 1
+        row = json.at(value, i)
+    }
+    return success(html)
+}
+
+fn renderBlock(source: string, data: string, depth: u64) -> Result {
+    if depth > 16 { return failure("Too many nested template sections") }
+    html = ""
+    i = 0
+    while i < source.len {
+        open = marker(source, i, '{')
+        html = html + slice(source, i, open)?
+        if open == source.len { return success(html) }
+        end = marker(source, open + 2, '}')
+        if end == source.len || end == open + 2 { return failure("Invalid template field") }
+        kind = source[open + 2]
+        i = end + 2
+        if kind == '>' {
+            include = slice(source, open + 3, end)?
+            if !valid(include) { return failure("Invalid include") }
+            part = readFile("views/" + include + ".html")?
+            html = html + renderBlock(part, data, depth + 1)?
+        } else if kind == '#' || kind == '^' || kind == '?' {
+            key = slice(source, open + 3, end)?
+            if !valid(key) { return failure("Invalid section name") }
+            close = closeAt(source, i)
+            stop = marker(source, close + 2, '}')
+            if stop == source.len || slice(source, close + 3, stop)? != key {
+                return failure("Missing close for " + key)
+            }
+            html = html + section(kind, slice(source, i, close)?, data, key, depth + 1)?
+            i = stop + 2
+        } else {
+            key = slice(source, open + 2, end)?
+            if !valid(key) { return failure("Invalid template name") }
+            html = html + escapeHtml(json.get(data, key)?)
+        }
+    }
+    return success(html)
+}
+
+fn render(source: string, data: string) -> Result {
+    return renderBlock(source, data, 0)
+}
+
+fn view(name: string, data: string) -> Result {
+    if !valid(name) { return failure("Invalid view name") }
+    return render(readFile("views/" + name + ".html")?, data)
+}
+
+// Split the trusted layout before rendering. HTML produced by a child view
+// is never parsed as a second template, even if a field contains {{tags}}.
+fn layout(parent: string, child: string, data: string) -> Result {
+    if !valid(parent) || !valid(child) { return failure("Invalid view name") }
+    source = readFile("views/" + parent + ".html")?
+    slot = "{{@content}}"
+    i = 0
+    while i + slot.len <= source.len {
+        open = marker(source, i, '{')
+        if open + slot.len > source.len { return failure("Missing content slot") }
+        if slice(source, open, open + slot.len)? == slot {
+            head = render(slice(source, 0, open)?, data)?
+            body = view(child, data)?
+            tail = render(slice(source, open + slot.len, source.len)?, data)?
+            return success(head + body + tail)
+        }
+        i = open + 2
+    }
+    return failure("Missing content slot")
+}

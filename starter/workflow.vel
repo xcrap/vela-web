@@ -1,0 +1,45 @@
+import services
+import sqlite
+import json
+
+// A key identifies one immutable ordered plan across restarts.
+fn start(database: string, key: string, plan: string) -> Result {
+    if services.serviceFake("workflow") == 1 { return services.serviceRecord("workflow", key, "", plan) }
+    if services.distributed() { return services.queueCall("workflow:start", key, plan, "", "") }
+    json.parse(plan)?
+    return sqlite.exec(database, "INSERT INTO _vx_runs(run_key,plan) VALUES (?,?) " +
+        "ON CONFLICT(run_key) DO UPDATE SET plan=excluded.plan", key, plan)
+}
+
+fn resume(database: string, key: string, signal: string, payload: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:resume", key, signal, payload, "") }
+    return sqlite.exec(database, "INSERT INTO _vx_signals(run_key,name,payload) VALUES (?,?,?)",
+        key, signal, payload)
+}
+
+fn status(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:status", key, "", "", "") }
+    rows = sqlite.query(database, "SELECT state,position,attempts,waiting_for,error FROM _vx_runs WHERE run_key=?", key)?
+    if rows == "[]" { return failure("unknown workflow") }
+    return json.at(rows, 0)
+}
+
+fn result(database: string, key: string, position: u64) -> Result {
+    if services.distributed() { return services.queueCall("workflow:result", key, text(position), "", "") }
+    rows = sqlite.query(database, "SELECT result FROM _vx_steps WHERE run_key=? AND position=?", key, text(position))?
+    if rows == "[]" { return failure("step not completed") }
+    row = json.at(rows, 0)?
+    return json.getString(row, "result")
+}
+
+// A batch is one durable step with up to eight independent jobs.
+fn batch(database: string, key: string, jobs: string) -> Result {
+    json.at(jobs, 0)?
+    return start(database, key, "[{\"parallel\":" + jobs + "}]")
+}
+
+fn cancel(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("workflow:cancel", key, "", "", "") }
+    return sqlite.exec(database, "UPDATE _vx_runs SET generation=generation+1,state='cancelled' " +
+        "WHERE run_key=? AND state NOT IN ('cancelled','done')", key)
+}

@@ -1,0 +1,97 @@
+import json
+
+// Profiles select deployment-owned HTTPS origins and credentials.
+extern fn clientRequest(profile: string, method: string, path: string, headers: string, data: string, seconds: u64) -> Result
+
+fn request(method: string, path: string, headers: string, data: string, seconds: u64) -> Result {
+    return clientRequest("http", method, path, headers, data, seconds)
+}
+
+fn get(path: string) -> Result {
+    return request("GET", path, "{}", "", 10)
+}
+
+fn head(path: string) -> Result {
+    return request("HEAD", path, "{}", "", 10)
+}
+
+fn delete(path: string) -> Result {
+    return request("DELETE", path, "{}", "", 10)
+}
+
+fn sendJson(method: string, path: string, data: string) -> Result {
+    json.parse(data)?
+    return request(method, path, "{\"Content-Type\":\"application/json\"}", data, 10)
+}
+
+fn post(path: string, data: string) -> Result {
+    return sendJson("POST", path, data)
+}
+
+fn put(path: string, data: string) -> Result {
+    return sendJson("PUT", path, data)
+}
+
+fn patch(path: string, data: string) -> Result {
+    return sendJson("PATCH", path, data)
+}
+
+// HTTP statuses stay available, including redirects and error responses.
+fn status(response: string) -> u64 {
+    code = json.get(response, "status")
+    if !code.ok { return 0 }
+    digits = code.value
+    if digits.len != 3 { return 0 }
+    value = 0
+    for byte in digits {
+        if byte < '0' || byte > '9' { return 0 }
+        value = value * 10 + byte - '0'
+    }
+    return value
+}
+
+fn successful(response: string) -> bool {
+    code = status(response)
+    return code >= 200 && code <= 299
+}
+
+fn header(response: string, lowercaseName: string) -> Result {
+    return json.getString(json.raw(response, "headers")?, lowercaseName)
+}
+
+fn body(response: string) -> Result {
+    return json.getString(response, "body")
+}
+
+fn requireSuccess(response: string) -> Result {
+    if !successful(response) { return failure("HTTP status " + text(status(response))) }
+    return body(response)
+}
+
+extern fn clientEvents(profile: string, method: string, path: string, headers: string, data: string, seconds: u64) -> Result
+extern fn nextEvent(handle: string) -> Result
+extern fn closeEvents(handle: string) -> Result
+extern fn clientPool(paths: string, seconds: u64) -> Result
+extern fn httpDelay(milliseconds: u64)
+
+fn events(path: string, seconds: u64) -> Result {
+    return clientEvents("http", "GET", path, "{}", "", seconds)
+}
+
+fn pool(paths: string, seconds: u64) -> Result {
+    return clientPool(paths, seconds)
+}
+
+// Automatic retries are deliberately limited to safe reads.
+fn retry(path: string, attempts: u64, delayMs: u64) -> Result {
+    if attempts == 0 || attempts > 5 || delayMs > 5000 { return failure("invalid HTTP retry policy") }
+    for i in 1..attempts {
+        response = get(path)
+        if response.ok {
+            code = status(response.value)
+            if code < 500 && code != 408 && code != 429 { return response }
+        }
+        httpDelay(delayMs)
+    }
+    return get(path)
+}

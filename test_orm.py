@@ -1,0 +1,343 @@
+"""Model tests with a private SQLite file and optional Unix-socket-only database servers."""
+
+from contextlib import contextmanager
+import getpass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote
+
+from build import compile_app
+from checks import request
+from transport import local_server
+from test_orm_schema import verify_tools
+from test_orm_relations import verify_relations
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+SERVERS = os.environ.get("VELA_WEB_TEST_SERVERS") == "1"
+PG = Path(os.environ.get("VELA_TEST_PGBIN", "/opt/homebrew/opt/libpq/bin"))
+MARIA = Path("/opt/homebrew/opt/mariadb")
+TITLE = "Café '\"; DROP TABLE notes; -- 🐋 " * 18
+
+FIXTURE = r'''import orm
+import web
+import json
+import schema
+
+fn reject(outcome: Result) {
+    if outcome.ok { fail("Unexpected query success") }
+}
+
+fn transactions(db: string) -> Result {
+    q = orm.where(orm.table(db, "authors"), "id", "3")
+    reject(orm.commit(db))
+    reject(orm.rollback(db))
+    orm.begin(db)?
+    orm.insert(db, "authors", "{\"id\":3,\"name\":\"Initial\"}")?
+    orm.begin(db)?
+    orm.update(q, "{\"name\":\"Nested\"}")?
+    orm.rollback(db)?
+    if json.getString(orm.first(q)?, "name")? != "Initial" { return failure("Nested rollback failed") }
+    orm.begin(db)?
+    orm.update(q, "{\"name\":\"Saved\"}")?
+    orm.commit(db)?
+    orm.commit(db)?
+    if json.getString(orm.first(q)?, "name")? != "Saved" { return failure("Nested commit failed") }
+    orm.begin(db)?
+    orm.delete(q)?
+    orm.rollback(db)?
+    if orm.count(q)? != "1" { return failure("Outer rollback failed") }
+    orm.begin(db)?
+    orm.begin(db)?
+    reject(orm.insert(db, "authors", "{\"id\":3,\"name\":\"Duplicate\"}"))
+    reject(orm.commit(db))
+    orm.rollback(db)?
+    reject(orm.find("other.db", "authors", "1"))
+    orm.rollback(db)?
+    orm.begin(db)?
+    orm.delete(q)?
+    reject(orm.finish(db, failure("Cancel")))
+    if orm.count(q)? != "1" { return failure("Failed transaction was committed") }
+    orm.begin(db)?
+    orm.finish(db, orm.delete(q))?
+    if orm.count(q)? != "0" { return failure("Successful transaction was lost") }
+    return success("")
+}
+
+fn queries(db: string) -> Result {
+    q = orm.table(db, "articles")
+    times = orm.whereIn(q, "id", "[4,5]")
+    reject(orm.forUpdate(times))
+    reject(orm.increment(q, "points", i64(1)))
+    reject(orm.sum(q, "points) FROM articles --"))
+    reject(orm.all(orm.whereIn(q, "id", "[1,null]")))
+    reject(orm.all(orm.whereIn(q, "id", "[1],[]")))
+    reject(orm.insertMany(db, "articles", "[{\"id\":4},{\"title\":\"missing\"}]"))
+    if orm.exists(times)? != "false" { return failure("Unexpected existing articles") }
+    orm.begin(db)?
+    rows = "[{\"id\":4,\"points\":1.0},{\"points\":2.0,\"id\":5}]"
+    if orm.insertMany(db, "articles", rows)? != "2" { return failure("Bulk insert failed") }
+    if orm.exists(times)? != "true" { return failure("Missing new articles") }
+    if orm.forUpdate(times)? == "[]" { return failure("Missing locked rows") }
+    if orm.count(orm.whereNotNull(times, "points"))? != "2" { return failure("Missing points") }
+    if orm.count(orm.whereIn(q, "id", "[]"))? != "0" { return failure("Empty list matched") }
+    if orm.increment(times, "points", i64(1))? != "2" { return failure("Increment failed") }
+    if orm.min(times, "id")? != "4" || orm.max(times, "id")? != "5" { return failure("Min/max failed") }
+    if orm.avg(times, "points")? != "2.5" { return failure("Average failed") }
+    if orm.sum(times, "points")? != "5" { return failure("Sum failed") }
+    orm.rollback(db)?
+    return success("")
+}
+
+fn handle(req: web.Request) -> Result {
+    db = req.database
+    orm.schema(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY)")?
+    if req.path == "/watch" {
+        orm.observe(db, "events")?
+        orm.insert(db, "events", "{\"id\":2}")?
+    }
+    if req.path == "/next" {
+        orm.insert(db, "events", "{\"id\":3}")?
+        return orm.events(db)
+    }
+    if req.path == "/abandon" {
+        orm.begin(db)?
+        orm.insert(db, "events", "{\"id\":1}")?
+    }
+    return orm.count(orm.table(db, "events"))
+}
+
+fn main() {
+    req = web.request()
+    if req.method == "GET" {
+        web.send(web.data(200, handle(req)?))
+        return
+    }
+    if arg(1) == "--setup-db" {
+        schema.bootstrapNotes()?
+        return
+    }
+    orm.schema(":memory:", "CREATE TABLE entries (id INTEGER PRIMARY KEY)")?
+    orm.insert(":memory:", "entries", "{\"id\":1}")?
+    reject(orm.insert(":memory:", "entries", "{\"id\":1}"))
+    if orm.count(orm.table(":memory:", "entries"))? != "1" { fail("Session reuse failed") }
+    db = orm.connection(arg(1))
+    if arg(3) == "server" {
+        schema.bootstrapNotes()?
+        orm.insert(db, "notes", "{\"title\":\"Lagoa 🐋\"}")?
+        schema.bootstrapNotes()?
+        print(orm.find(db, "notes", "1")?)
+        reject(orm.insert(db, "notes", "{\"title\":\"\"}"))
+    }
+    orm.schema(db, "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    orm.schema(db, "CREATE TABLE articles (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id), title TEXT, points REAL)")?
+    transactions(db)?
+    queries(db)?
+    print(orm.insert(db, "authors", "{\"id\":1,\"name\":\"Ana\"}")?)
+    print(orm.insert(db, "articles", "{\"id\":1,\"author_id\":1,\"points\":1.5,\"title\":" + json.quote(arg(2)) + "}")?)
+    orm.insert(db, "articles", "{\"id\":2,\"author_id\":1,\"title\":\"Pico\"}")?
+    orm.insert(db, "articles", "{\"id\":3,\"author_id\":null,\"title\":\"\"}")?
+    author = orm.find(db, "authors", "1")?
+    children = orm.hasMany(db, "articles", "author_id", author)?
+    print(children)
+    print(orm.belongsTo(db, "authors", "author_id", json.at(children, 0)?)?)
+    articles = orm.table(db, "articles")
+    print(orm.belongsTo(db, "authors", "author_id", orm.first(orm.whereNull(articles, "author_id"))?)?)
+    print(orm.find(db, "articles", "999")?)
+    print(orm.all(orm.page(orm.orderBy(articles, "id", true), 2, 1))?)
+    print(orm.count(orm.where(articles, "title", arg(2)))?)
+    print(orm.count(orm.where(articles, "title", "' OR 1=1 --"))?)
+    filtered = orm.where(orm.where(articles, "author_id", "1"), "id", "2")
+    print(orm.update(filtered, "{\"title\":\"Revised\",\"points\":2.5}")?)
+    print(orm.first(filtered)?)
+    print(orm.delete(filtered)?)
+    print(orm.count(articles)?)
+    print(orm.hasOne(db, "articles", "author_id", author)?)
+    print(orm.select(orm.filter(articles, orm.compare("points", ">", "1")), "id, points")?)
+    print(orm.count(orm.filter(articles, orm.compare("title", "LIKE", "Caf%")))?)
+    reject(orm.all(orm.filter(articles, orm.compare("title", "= 0 OR 1 = ", "1"))))
+    reject(orm.select(articles, "id FROM articles;--"))
+    reject(orm.select(articles, "id,id"))
+    reject(orm.hasMany(db, "articles", "author_id", "{\"id\":null}"))
+    unsafe = orm.delete(articles)
+    if unsafe.ok || unsafe.error != "A write requires a filter" { fail("Unexpected database diagnostic") }
+    reject(orm.update(articles, "{\"title\":\"unsafe\"}"))
+    reject(orm.delete(orm.page(filtered, 1, 1)))
+    reject(orm.all(orm.table(db, "articles; DROP TABLE authors")))
+    reject(orm.all(orm.orderBy(articles, "id desc", false)))
+    reject(orm.all(orm.where(articles, "id OR 1", "1")))
+    reject(orm.insert(db, "articles", "{\"id\":1}"))
+    reject(orm.insert(db, "articles", "{\"id\":[],\"title\":\"no\"}"))
+    reject(orm.insert(db, "articles", "{\"id) --\":5}"))
+    reject(orm.all(orm.page(articles, 0, 0)))
+    reject(orm.all(orm.page(articles, 1, 1001)))
+    reject(orm.all(orm.page(articles, 18446744073709551615, 2)))
+    reject(orm.schema(db, "CREATE TABLE a (id INTEGER); DROP TABLE articles"))
+    print(orm.count(articles)?)
+}
+'''
+
+
+class Models(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = ROOT / ".build"
+        scratch.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(prefix="orm-", dir=scratch)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.base = Path(tmp.name)
+        cls.env = {"PATH": os.environ["PATH"], "TMPDIR": tmp.name, "HOME": tmp.name, "LC_ALL": "C"}
+        for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel"):
+            shutil.copyfile(HERE / "starter" / module, cls.base / module)
+        (cls.base / "main.vel").write_text(FIXTURE)
+        cls.exe = cls.base / "models"
+        compile_app(cls.base, cls.exe)
+
+    def verify_database(self, database):
+        env = dict(self.env, VELA_DATABASE_URL=str(database), VELA_ENV="production")
+        server = isinstance(database, str)
+        output = subprocess.run([self.exe, "invalid://fallback", TITLE, "server" if server else "sqlite"],
+                                cwd=self.base, env=env,
+                                capture_output=True, timeout=30)
+        self.assertEqual(output.returncode, 0, output.stderr.decode())
+        actual = [json.loads(line) for line in output.stdout.splitlines()]
+        if server:
+            self.assertEqual(actual.pop(0), {"id": 1, "title": "Lagoa 🐋"})
+        one = {"id": 1, "author_id": 1, "title": TITLE, "points": 1.5}
+        two = {"id": 2, "author_id": 1, "title": "Pico", "points": None}
+        self.assertEqual(actual, [1, 1, [one, two], {"id": 1, "name": "Ana"}, None, None,
+                                  [two], 1, 0, 1, dict(two, title="Revised", points=2.5), 1, 2,
+                                  one, [{"id": 1, "points": 1.5}], 1, 2])
+
+        verify_relations(self, env)
+        verify_tools(self, database)
+        if server:
+            self.verify_notebook(database)
+
+    def verify_notebook(self, database):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("VELA_", "PG", "MYSQL"))}
+        env["VELA_DATABASE_URL"] = database
+        with tempfile.TemporaryDirectory(dir=self.base) as directory:
+            app = Path(directory) / "notebook"
+            for command in ("new", "migrate", "db:setup"):
+                subprocess.run([ROOT / "vela", "web", command, app], cwd=HERE, env=env,
+                               check=True, stdout=subprocess.DEVNULL, timeout=90)
+            exe = Path(directory) / "native"
+            compile_app(app, exe)
+            local = app / "storage/app.sqlite3"
+            with patch.dict(os.environ, env, clear=True), local_server(app, exe, local) as address:
+                response, text = request(address, {}, "GET", "/api/notes")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(text), [{"id": 1, "title": "Lagoa 🐋"}])
+                title = "Olá à terra"
+                response, _ = request(address, {}, "POST", "/api/notes", {"title": title})
+                self.assertEqual(response.status, 201)
+                _, text = request(address, {}, "GET", "/api/notes")
+                # A rejected insert can consume an auto-generated ID.
+                latest = json.loads(text)[0]
+                self.assertEqual(latest["title"], title)
+                response, text = request(address, {}, "GET", f"/notes/{latest['id']}")
+                self.assertEqual(response.status, 200)
+                self.assertIn(title, text)
+
+    def test_setup_requires_server(self):
+        local = self.base / "absent.sqlite3"
+        for env in (self.env, dict(self.env, VELA_DATABASE_URL=str(local))):
+            result = subprocess.run([self.exe, "--setup-db"], cwd=self.base, env=env,
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"VELA_DATABASE_URL", result.stderr)
+            self.assertFalse(local.exists())
+
+    def test_worker_discards_uncommitted_writes(self):
+        env = dict(self.env, VELA_WORKERS="1")
+        with patch.dict(os.environ, env, clear=True), local_server(self.base, self.exe, self.base / "worker.db") as address:
+            for path, expected in (("/abandon", "1"), ("/count", "0"), ("/watch", "1"), ("/next", "[]")):
+                response, text = request(address, {}, "GET", path)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(text, expected)
+
+    def test_sqlite(self):
+        self.verify_database(self.base / "isolated.sqlite3")
+
+    @contextmanager
+    def server(self, command, ping):
+        # The daemon and client each receive the same explicit private Unix socket.
+        log = self.base / "server.log"
+        with log.open("wb") as stream:
+            proc = subprocess.Popen(command, env=self.env, cwd=self.base, stdout=stream, stderr=stream)
+            try:
+                for _ in range(150):
+                    if proc.poll() is not None:
+                        self.fail(log.read_text())
+                    if subprocess.run(ping, env=self.env, cwd=self.base, capture_output=True,
+                                      timeout=5).returncode == 0:
+                        yield
+                        return
+                    time.sleep(0.1)
+                self.fail(log.read_text())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+    @unittest.skipUnless(SERVERS, "set VELA_WEB_TEST_SERVERS=1 for disposable servers")
+    def test_postgres(self):
+        data = self.base / "pgdata"
+        subprocess.run([PG / "initdb", "-D", data, "-U", "orm", "--no-locale", "--encoding=UTF8",
+                        "--auth-local=trust", "--auth-host=reject", "--no-sync"],
+                       env=self.env, cwd=self.base, stdout=subprocess.DEVNULL, check=True, timeout=30)
+        with self.server([PG / "postgres", "-D", data, "-k", self.base, "-c", "listen_addresses=", "-F"],
+                         [PG / "pg_isready", "-h", self.base, "-U", "orm", "-d", "postgres"]):
+            self.verify_database(f"postgresql://orm@/postgres?host={quote(str(self.base), safe='')}")
+
+    @unittest.skipUnless(os.environ.get("VELA_TEST_MYSQL_HOME"), "point VELA_TEST_MYSQL_HOME at Oracle MySQL")
+    def test_oracle_mysql(self):
+        mysql = Path(os.environ["VELA_TEST_MYSQL_HOME"]).resolve()
+        socket = self.base / "oracle.sock"
+        daemon = [mysql / "bin/mysqld", "--no-defaults", f"--basedir={mysql}",
+                  f"--datadir={self.base}/oracle", f"--tmpdir={self.base}", "--skip-networking",
+                  "--mysqlx=OFF", "--skip-log-bin", "--secure-file-priv=NULL", "--innodb-buffer-pool-size=16M"]
+        # The private directory is mode 0700, and both TCP interfaces stay disabled.
+        subprocess.run([*daemon, "--initialize-insecure"], cwd=self.base, env=self.env,
+                       check=True, timeout=45, stderr=subprocess.PIPE)
+        client = [mysql / "bin/mysql", "--no-defaults", "--protocol=socket", f"--socket={socket}",
+                  "--user=root", "-e"]
+        with self.server([*daemon, f"--socket={socket}", f"--pid-file={self.base}/oracle.pid"],
+                         [*client, "SELECT 1"]):
+            subprocess.run([*client, "CREATE DATABASE ormtest CHARACTER SET utf8mb4"],
+                           env=self.env, cwd=self.base, check=True, timeout=10)
+            self.verify_database(f"mysql://root@localhost/ormtest?socket={quote(str(socket))}")
+
+    @unittest.skipUnless(SERVERS, "set VELA_WEB_TEST_SERVERS=1 for disposable servers")
+    def test_mariadb(self):
+        data = self.base / "mydata"
+        socket = self.base / "db.sock"
+        user = getpass.getuser()
+        options = ["--no-defaults", f"--basedir={MARIA}", f"--datadir={data}"]
+        subprocess.run([MARIA / "bin/mariadb-install-db", *options, "--skip-test-db",
+                        "--auth-root-authentication-method=socket", f"--auth-root-socket-user={user}"],
+                       env=self.env, cwd=self.base, stdout=subprocess.DEVNULL, check=True, timeout=30)
+        client = [MARIA / "bin/mariadb", "--no-defaults", "--protocol=socket", f"--socket={socket}",
+                  f"--user={user}", "-e"]
+        with self.server([MARIA / "bin/mariadbd", *options, "--skip-networking", f"--socket={socket}",
+                          f"--pid-file={self.base}/db.pid", "--innodb-buffer-pool-size=16M"],
+                         [*client, "SELECT 1"]):
+            subprocess.run([*client, "CREATE DATABASE ormtest CHARACTER SET utf8mb4"],
+                           env=self.env, cwd=self.base, check=True, timeout=10)
+            self.verify_database(f"mysql://{quote(user)}@localhost/ormtest?socket={quote(str(socket))}")
+
+
+if __name__ == "__main__":
+    unittest.main()

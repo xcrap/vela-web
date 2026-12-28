@@ -1,0 +1,12 @@
+extern fn unixTime() -> u64
+extern fn dateText(timestamp: u64, zone: string, pattern: string) -> Result
+extern fn lottery(wins: u64, total: u64) -> u64
+extern fn slug(input: string) -> string
+
+fn chance(wins: u64, total: u64) -> bool {
+    return lottery(wins, total) == 1
+}
+
+fn iso(timestamp: u64) -> Result {
+    return dateText(timestamp, "UTC", "yyyy-MM-dd'T'HH:mm:ss'Z'")
+}

@@ -1,0 +1,19 @@
+import web
+
+extern fn storeFile(owner: string, field: string) -> Result
+extern fn loadFile(owner: string, key: string, remove: u64) -> u64
+
+fn save(owner: string, field: string) -> Result {
+    return storeFile(owner, field)
+}
+
+fn download(owner: string, key: string) -> web.Response {
+    if loadFile(owner, key, 0) == 0 { return web.error(404, "File not found") }
+    return web.Response(200, "file", "", "")
+}
+
+fn delete(owner: string, key: string) -> bool {
+    return loadFile(owner, key, 1) == 1
+}
+
+extern fn storedFiles(owner: string) -> Result

@@ -1,0 +1,173 @@
+import sqlite
+import json
+
+// The production worker supplies the payload on a pipe.
+extern fn jobInput() -> Result
+extern fn jobId() -> string
+extern fn jobAttempt() -> u64
+extern fn serviceFake(kind: string) -> u64
+extern fn serviceRecord(kind: string, name: string, target: string, data: string) -> Result
+extern fn queueRemote() -> u64
+extern fn queueCall(operation: string, a: string, b: string, c: string, d: string) -> Result
+
+fn distributed() -> bool {
+    return queueRemote() == 1
+}
+
+// Pass a handler name known to the app. A worker never evaluates the payload.
+fn enqueue(database: string, name: string, payload: string) -> Result {
+    if serviceFake("queue") == 1 { return serviceRecord("queue", name, "", payload) }
+    if distributed() { return queueCall("queue:push", name, payload, "0", "") }
+    return sqlite.exec(database, "INSERT INTO _vx_jobs(name, payload) VALUES (?, ?)", name, payload)
+}
+
+// Re-registering an existing schedule preserves its next execution time.
+fn schedule(database: string, name: string, payload: string, seconds: u64) -> Result {
+    if distributed() { return queueCall("schedule:add", name, payload, text(seconds), "") }
+    return sqlite.exec(database,
+        "INSERT INTO _vx_schedules(name, payload, period) VALUES (?, ?, ?) " +
+        "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload, period=excluded.period",
+        name, payload, text(seconds))
+}
+
+fn unschedule(database: string, name: string) -> Result {
+    if distributed() { return queueCall("schedule:remove", name, "", "", "") }
+    return sqlite.exec(database, "DELETE FROM _vx_schedules WHERE name=?", name)
+}
+
+// The local outbox has no automatic sender. Explicit mail:work and mail:send commands contact SMTP.
+fn mail(database: string, to: string, subject: string, body: string) -> Result {
+    return mailOnce(database, to, subject, body, "")
+}
+
+fn mailOnce(database: string, to: string, subject: string, body: string, operation: string) -> Result {
+    if serviceFake("mail") == 1 { return serviceRecord("mail", subject, to, body) }
+    if !contains(to, "@") || contains(to, "\r") || contains(to, "\n") ||
+        contains(subject, "\r") || contains(subject, "\n") {
+        return failure("invalid mail recipient or subject")
+    }
+    return sqlite.exec(database,
+        "INSERT INTO _vx_mail(recipient,subject,body,operation) VALUES (?,?,?,NULLIF(?,'')) " +
+        "ON CONFLICT(operation) DO NOTHING", to, subject, body, operation)
+}
+
+fn notify(database: string, recipient: string, message: string) -> Result {
+    return notifyOnce(database, recipient, message, "")
+}
+
+fn notifyOnce(database: string, recipient: string, message: string, operation: string) -> Result {
+    if serviceFake("notification") == 1 { return serviceRecord("notification", "inbox", recipient, message) }
+    return sqlite.exec(database,
+        "INSERT INTO _vx_notifications(recipient,message,operation) VALUES (?,?,NULLIF(?,'')) " +
+        "ON CONFLICT(operation) DO NOTHING", recipient, message, operation)
+}
+
+fn notifications(database: string, recipient: string) -> Result {
+    return sqlite.query(database,
+        "SELECT id, message, created_at, read_at FROM _vx_notifications " +
+        "WHERE recipient=? ORDER BY id DESC LIMIT 100", recipient)
+}
+
+fn markRead(database: string, recipient: string, id: u64) -> Result {
+    return sqlite.exec(database,
+        "UPDATE _vx_notifications SET read_at=unixepoch() WHERE recipient=? AND id=? AND read_at IS NULL",
+        recipient, text(id))
+}
+
+fn put(database: string, key: string, value: string, ttl: u64) -> Result {
+    if ttl == 0 || ttl > 31_536_000 { return failure("invalid cache TTL") }
+    return sqlite.exec(database,
+        "INSERT INTO _vx_cache(key, value, expires_at) VALUES (?, ?, unixepoch()+?) " +
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at",
+        key, value, text(ttl))
+}
+
+fn get(database: string, key: string) -> Result {
+    rows = sqlite.query(database, "SELECT value FROM _vx_cache WHERE key=? AND expires_at>unixepoch()", key)?
+    if rows == "[]" { return failure("cache miss") }
+    row = json.at(rows, 0)?
+    return json.getString(row, "value")
+}
+
+fn forget(database: string, key: string) -> Result {
+    return sqlite.exec(database, "DELETE FROM _vx_cache WHERE key=?", key)
+}
+
+// Redis is an explicit alternative to the local cache. Length framing keeps
+// namespaces disjoint even if a key includes colons, spaces or newlines.
+extern fn redisCommand(command: string, key: string, value: string, ttl: u64) -> Result
+
+fn redis(command: string, scope: string, key: string, value: string, ttl: u64) -> Result {
+    if scope == "" || key == "" { return failure("expected a Redis namespace and key") }
+    name = "vela:" + text(scope.len) + ":" + scope + ":" + key
+    return redisCommand(command, name, value, ttl)
+}
+
+fn redisPut(scope: string, key: string, value: string, ttl: u64) -> Result {
+    return redis("SET", scope, key, value, ttl)
+}
+
+fn redisGet(scope: string, key: string) -> Result {
+    return redis("GET", scope, key, "", 0)
+}
+
+fn redisForget(scope: string, key: string) -> Result {
+    return redis("DEL", scope, key, "", 0)
+}
+
+// These write to the outbox. Only an explicitly started channel worker sends them.
+fn slack(database: string, message: string) -> Result {
+    return slackOnce(database, message, "")
+}
+
+fn slackOnce(database: string, message: string, operation: string) -> Result {
+    if serviceFake("notification") == 1 { return serviceRecord("notification", "slack", "", message) }
+    if message == "" || message.len > 4000 { return failure("invalid Slack message length") }
+    return sqlite.exec(database, "INSERT INTO _vx_mail(channel,recipient,subject,body,operation) " +
+        "VALUES ('slack','configured webhook','Slack',?,NULLIF(?,'')) ON CONFLICT(operation) DO NOTHING",
+        message, operation)
+}
+
+fn sms(database: string, phone: string, message: string) -> Result {
+    return smsOnce(database, phone, message, "")
+}
+
+fn smsOnce(database: string, phone: string, message: string, operation: string) -> Result {
+    if serviceFake("notification") == 1 { return serviceRecord("notification", "sms", phone, message) }
+    if phone.len < 8 || phone.len > 16 || phone[0] != '+' || phone[1] == '0' {
+        return failure("expected an international phone number")
+    }
+    for i in 1..phone.len {
+        if phone[i] < '0' || phone[i] > '9' { return failure("invalid phone number") }
+    }
+    if message == "" || message.len > 1600 { return failure("invalid SMS message length") }
+    return sqlite.exec(database, "INSERT INTO _vx_mail(channel,recipient,subject,body,operation) " +
+        "VALUES ('sms',?,'SMS',?,NULLIF(?,'')) ON CONFLICT(operation) DO NOTHING", phone, message, operation)
+}
+
+fn delayed(database: string, name: string, payload: string, seconds: u64) -> Result {
+    if serviceFake("queue") == 1 { return serviceRecord("queue", name, text(seconds), payload) }
+    if distributed() { return queueCall("queue:push", name, payload, text(seconds), "") }
+    if seconds > 31_536_000 { return failure("invalid job delay") }
+    return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload,available_at) VALUES (?,?,unixepoch()+?)",
+        name, payload, text(seconds))
+}
+
+fn unique(database: string, name: string, payload: string, key: string) -> Result {
+    if serviceFake("queue") == 1 { return serviceRecord("queue", name, key, payload) }
+    if key == "" { return failure("missing job key") }
+    if distributed() { return queueCall("queue:push", name, payload, "0", key) }
+    return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload,dedupe) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        name, payload, "job:" + key)
+}
+
+// Replace an unstarted occurrence and move its due time. A running job keeps
+// its original payload and retry schedule.
+fn debounce(database: string, name: string, payload: string, key: string, seconds: u64) -> Result {
+    if serviceFake("queue") == 1 { return serviceRecord("queue", name, key, payload) }
+    if key == "" || seconds > 31_536_000 { return failure("invalid debounce key or delay") }
+    if distributed() { return queueCall("queue:debounce", name, payload, text(seconds), key) }
+    return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload,dedupe,available_at) VALUES (?,?,?,unixepoch()+?) " +
+        "ON CONFLICT DO UPDATE SET payload=excluded.payload,available_at=excluded.available_at " +
+        "WHERE attempts=0 AND name=excluded.name", name, payload, "job:" + key, text(seconds))
+}
