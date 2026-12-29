@@ -149,7 +149,13 @@ def sources(directory, discover):
     for path in paths:
         if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
             raise ValueError("Expected a regular provider manifest")
-        yield manifest(json.loads(path.read_text())), path.parent
+        raw = json.loads(path.read_text())
+        if isinstance(raw, dict) and raw.get("service") == "auto":
+            if not isinstance(raw.get("provider"), str):
+                raise ValueError("Expected a provider manifest")
+            name = provider_name(raw.get("provider"))
+            raw = provider_services.discover(raw, path.parent, name)
+        yield manifest(raw), path.parent
 
 
 def files(root, name):

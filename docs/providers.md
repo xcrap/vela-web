@@ -47,6 +47,12 @@ if r.matched {
 
 Run `./vela web migrate APP`, then `VELA_CONFIG_RATES=EUR ./vela web serve APP`. Visiting `/quote` returns `EUR /quote`. To inspect errors in application code, call `providers.resolve_quote(request)` directly and handle its `Result<quote.Quote>`. The injection wrapper returns a generic 503 on failure and skips the handler.
 
+### Discover a service from its factory
+
+For a local package, set `"service": "auto"` in `vela-web.json`. Keep the dependency version constraints in `requires`. Discovery reads one ordinary `fn resolve(... ) -> Result<Quote>` signature from the provider module. It infers the service record and the injection order from qualified parameters such as `table: rates.Rates`. The resolver checks each dependency's record type when choosing versions. Unused requirements stay available without being injected.
+
+A leading `web.Request` argument makes the service scoped when it defines both `encodeService` and `decodeService`, or transient when it defines neither. A factory without a request must define both codecs and produces a singleton. Declare a service explicitly for other conventions. Discovery accepts regular files up to 1 MiB, never executes the module and writes ordinary explicit metadata into locks and published catalogs. The compiler checks the generated calls. The [discovery tests](../test_provider_discovery.py) cover incompatible versions, incomplete codecs and catalog round trips.
+
 ### Factory and lifetime rules
 
 | Lifetime | Factory parameters | Reuse |

@@ -76,3 +76,32 @@ vx_result VWFakeHTTP(NSString *profile, NSString *method, NSString *path, NSStri
     }
     return vx_error("unexpected HTTP request in test");
 }
+
+// A nested test can replace one fake without losing its parent's calls or
+// consuming the replies prepared by the surrounding test.
+vx_result vx_ext_serviceScope(const char *kind, uint64_t enter) {
+    NSMutableDictionary *state = registry();
+    if (!state || vx_len(kind) != strlen(kind) || !known(@(kind)))
+        return vx_error("expected a known fake service in testing");
+    NSMutableArray *stack = state[@"scopes"];
+    if (enter) {
+        if (stack.count >= 16) return vx_error("too many nested fake scopes");
+        if (!stack) state[@"scopes"] = stack = [NSMutableArray array];
+        [stack addObject:@[@(kind), state[@(kind)] ?: NSNull.null]];
+        return vx_ext_serviceReset(kind, 1);
+    }
+    NSArray *prior = stack.lastObject;
+    if (![prior.firstObject isEqual:@(kind)]) return vx_error("mismatched fake scope");
+    if (prior[1] == NSNull.null) [state removeObjectForKey:@(kind)];
+    else state[@(kind)] = prior[1];
+    [stack removeLastObject];
+    return vx_ok("", 0);
+}
+
+vx_result vx_ext_serviceConsumed(const char *kind) {
+    if (vx_len(kind) != strlen(kind) || (strcmp(kind, "ai") && strcmp(kind, "http")))
+        return vx_error("expected an HTTP or AI fake");
+    NSArray *pending = registry()[@(kind)][@"responses"];
+    if (!pending) return vx_error("service is not faked");
+    return pending.count ? vx_error("unused fake responses") : vx_ok("", 0);
+}

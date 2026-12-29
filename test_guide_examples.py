@@ -36,7 +36,13 @@ class GuideExamples(unittest.TestCase):
             if reactor:
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
-                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch", "ormSearchBatch",
+                "model-lifecycle": {"ormModel"},
+                "search-profiles": {"ormSearchProfile"},
+                "redis-data": {"redis"},
+                "slack-apps": {"slackApps"},
+                "ai-tools": {"aiDynamic", "aiHosted", "aiSimilarity"},
+                "storage-streams": {"cloud"},
+                "database": {"ormConnections", "ormStream", "db", "ormVector", "ormAsync", "ormBatch", "ormsearch", "ormSearchBatch",
                              "ormHooks", "ormHybrid", "ormSearchQuery", "ormSemantic", "routeModels"},
                 "http": {"domains", "jsonStream"},
                 "services": {"redis", "agentSteps", "slack", "slackJobs", "mail", "aiImages"},

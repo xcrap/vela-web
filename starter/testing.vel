@@ -52,3 +52,32 @@ fn toolCalls(requests: string) -> Result {
         "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":" +
         requests + "},\"finish_reason\":\"tool_calls\"}]}")
 }
+
+extern fn serviceScope(kind: string, enter: u64) -> Result
+extern fn serviceConsumed(kind: string) -> Result
+
+// Restore calls and replies on success and on a returned failure.
+fn fakeFor(kind: string, run: scoped fn() -> Result) -> Result {
+    serviceScope(kind, 1)?
+    result = run()
+    serviceScope(kind, 0)?
+    return result
+}
+
+fn assertConsumed(kind: string) -> Result {
+    return serviceConsumed(kind)
+}
+
+fn assertRecorded(kind: string, name: string, matches: scoped fn(string, string) -> Result<bool>) -> Result {
+    calls = recorded(kind, name)?
+    at = json.skip(calls, 1)
+    while at < calls.len && calls[at] != ']' {
+        end = json.next(calls, at)
+        if end == 0 { return failure("invalid fake call") }
+        item = slice(calls, at, end)?
+        if matches(json.getString(item, "target")?, json.getString(item, "payload")?)? { return success("") }
+        at = json.skip(calls, end)
+        if at < calls.len && calls[at] == ',' { at = json.skip(calls, at + 1) }
+    }
+    return failure("no matching call for " + kind + " " + name)
+}

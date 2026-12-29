@@ -306,7 +306,7 @@ events.dispatch(database, "post.edited", payload, "post-" + id, 0)?
 
 A new event replaces the pending payload and restarts the delay. A running job keeps its existing payload. Choose keys that identify the edited resource. `events.emitLater(database, "order.paid", payload, 600)?` delays every listener by ten minutes. For an atomic group, stage entries with `events.stage` and submit them with `events.commit`. Use `events.fakeOnly` to record selected events while the others still reach their listeners.
 
-Delayed, keyed and grouped dispatch require SQLite. An immediate, unkeyed event also works with Redis. See the [event tests](../test_event_listeners.py) for retries, staged writes and test doubles.
+Delayed, keyed and grouped dispatch work on SQLite and Redis. Reinstall Redis functions with `queue:install` before using them. A Redis group accepts up to 256 events and 1 MiB of encoded input. The worker validates the whole group before inserting at most 1,024 jobs with at most 4 MiB of total payload. See the [event tests](../test_event_listeners.py) for retries, staged writes and test doubles.
 
 ## Cache
 
@@ -372,7 +372,7 @@ fn recordVisit() -> Result {
 }
 ```
 
-The [command list](../native/services_redis_data.m) accepts only single-key data operations. Each plan contains 1 to 64 commands. Keys accept 1 to 1024 UTF-8 bytes. Arguments cannot contain embedded NULs. Requests and replies are each limited to 1 MiB. The reply parser accepts up to 4096 elements including nested arrays. Keep full-collection reads small.
+The [command list](../native/services_redis_data.m) covers single-key and [scoped multi-key operations](redis-data.md). Use standalone Redis for blocking pops and Pub/Sub. Each plan contains 1 to 64 commands. Keys accept 1 to 1024 UTF-8 bytes. Arguments cannot contain embedded NULs. Requests and replies are each limited to 1 MiB. The reply parser accepts up to 4096 elements including nested arrays. Keep full-collection reads small.
 
 Vela validates every command before sending. The host writes the batch before reading data replies. Authentication happens first. Cluster connections also use a read-only `EXISTS` probe to locate the slot. A moving slot can reject the batch before dispatch. After dispatch, command errors, oversized replies and connection failures can leave some writes applied, even inside a transaction. The client never automatically replays a dispatched batch. Check application state before retrying. The [integration tests](../test_redis_data.py) cover these cases with isolated Redis and TLS fixtures.
 
@@ -642,7 +642,7 @@ The queue fake records attempts without storing receipts.
 [Loopback tests](../test_slack_actions.py) cover verification, menu choices,
 replay, worker dispatch, SQLite rollback and remote errors. Set
 `VELA_TEST_REDIS_SERVER` to a TLS-enabled Redis executable to include the
-shared queue test. Workspace installation via OAuth is outside this helper.
+shared queue test. Use [Slack installations](slack-apps.md) for workspace OAuth and per-account delivery.
 
 ### Reply to a Slack action
 
@@ -696,7 +696,7 @@ on `127.0.0.1` in that mode. See the [response tests](../test_slack_responses.py
 
 ### Reply from a queued Slack job
 
-For slower work on SQLite, import `slackJobs`. In the [signed action
+For slower work on SQLite or Redis, import `slackJobs`. In the [signed action
 handler](#slack-interactions), after checking the installation, action and
 user, replace the `slack.queueAction` call with
 `slackJobs.queue(request.database, a, "reviewInvoice")`. Return an empty
@@ -704,7 +704,7 @@ HTTP 200 within three seconds after a successful handoff. Use one response
 path per action. The existing `slack.queueAction` API never grants a reply.
 
 Enable `VELA_SLACK_RESPONSES=1` and `VELA_SLACK_JOB_RESPONSES=1` in both the
-HTTP and queue workers. They need the same SQLite database, an application
+HTTP and queue workers. They need the same SQLite database or [Redis queue](slack-apps.md#delayed-action-replies-across-hosts), an application
 key (`VELA_APP_KEY`) and libsodium. Keep the signing secret in the HTTP
 worker. Run `./vela web queue:work APP --watch` and register the fixed job
 name in `jobs.run`. It receives the same eight action fields as
@@ -724,20 +724,20 @@ fn reviewComplete(database: string) -> Result {
 message, choose `slackJobs.update(database, m)` or `slackJobs.delete(database)`.
 The receipt, job and a separately encrypted response path commit together.
 The path uses XChaCha20-Poly1305 with a dedicated key domain and is bound
-to the job ID, name, action data, database, destination and expiry. The job
+to the job name, action data, storage scope, destination and expiry. SQLite also binds the job ID. The job
 payload and command line never carry the response URL. Protect the worker
 environment, storage and backups.
 
 The grant expires 30 minutes after the earlier of the signed request time
 and acceptance. A repeat within that window adds no job. Only the current
-local reservation can claim the response before its own deadline.
+reservation can claim the response before its own deadline.
 Cancellation, completion and exhausted attempts discard unused grants.
 New submissions clear expired grants. A retry before the claim can still
 reply. The worker commits the claim **before** the HTTPS POST. A crash or
 an unconfirmed result can cost the reply. Job retries cannot send it again,
 and cancellation after the claim cannot recall it.
 
-Redis, SQS and queue, HTTP or notification fakes cannot issue or exercise
+SQS and queue, HTTP or notification fakes cannot issue or exercise
 these grants. In testing, use the same explicit [TLS loopback
 settings](#reply-to-a-slack-action) in both processes. See the [queued
 response tests](../test_slack_jobs.py).
@@ -1016,6 +1016,8 @@ The [tests](../test_conversations.py) run a compiled program against real SQLite
 
 ### Model tool calls
 
+See [AI tools](ai-tools.md) for dynamic tool registration, scoped similarity search and hosted tools on OpenAI or Gemini.
+
 [agent.vel](../starter/agent.vel) runs OpenAI-compatible function requests against an [application registry](../starter/aiTools.vel) in Vela. Use an explicit allowlist per request and supply only catalog entries the current user may see. The example registry contains two read-only functions. `catalog_lookup` retrieves one JSON record by exact key. `text_bytes` counts UTF-8 bytes.
 
 ```vela
@@ -1119,6 +1121,8 @@ transcript = media.elevenlabsTranscribe("scribe_v1", "mp3", audio.base64)?
 The [media API](../starter/media.vel) validates voice options, upload formats and size limits. [Integration tests](../test_elevenlabs.py) cover the wire format, headers and error responses with a private TLS server. Check voice permissions, available models and account limits with your provider before deployment.
 
 ## Test doubles
+
+Use `testing.fakeFor(kind, callback)` to isolate one service during a callback. It restores the outer calls and pending replies after success or a returned failure. Nest up to 16 scopes. Use `testing.assertConsumed(kind)?` to reject unused HTTP or AI replies. `testing.assertRecorded(kind, name, matches)?` passes the target and payload to a callback returning `Result<bool>` and succeeds on the first match. See the [scope tests](../test_fake_scopes.py).
 
 [testing.vel](../starter/testing.vel) enables request-local or command-local fakes only with `VELA_ENV=testing`. The built-in isolated web test runner selects this environment. Choose a service by name with `testing.fake(kind)`. Supported names are `queue`, `workflow`, `event`, `notification`, `mail`, `http` and `ai`. Restore one with `testing.restore(kind)`. Queue dispatch, workflow starts, event emission and outgoing message calls are recorded instead of persisted while faked. Use `testing.recorded(kind, name)` to read JSON records with name, target and payload. An empty name selects all calls. Use only synthetic payloads. The AI fake covers all six providers and needs no base or key. In production, fakes are refused. For a provider-specific reply, use `testing.serviceReply("ai", "POST", path, status, body)` with the exact path, such as `/messages`, `/models/demo-1:generateContent` or `/models/demo-1:embedContent`. `openai`, `groq`, `mistral` and `deepseek` share `/chat/completions`, so their replies are consumed in call order. Each recorded payload includes the model. A faked stream reply is an event-stream body and must still end with the provider's completion marker. Media fakes use `/images/generations`, `/audio/speech` and `/audio/transcriptions`. A faked speech reply's UTF-8 text stands in for the audio bytes and is returned as base64. A recorded transcription lists its fields and the upload's name, type and size, never the audio.
 
