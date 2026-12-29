@@ -1,0 +1,183 @@
+import json
+import orm
+import ormsearch
+import scan
+import strings
+
+// The application supplies the two field lists. They describe the index's
+// capabilities, independently of the SQL projection returned to the caller.
+struct Options {
+    filterable: string
+    sortable: string
+    clauses: string
+}
+
+// Public: start a Meilisearch query with comma-separated public fields.
+fn options(filterable: string, sortable: string) -> Options {
+    return Options(filterable, sortable, "")
+}
+
+// Keep structured operands until execution. No public option is interpreted
+// as a filter expression, even if a caller constructs Options directly.
+fn add(options: Options, kind: string, field: string, op: string, value: string) -> Options {
+    result = options
+    existing = options.clauses
+    if existing.len > 65536 { return result }
+    if existing != "" { existing = existing + "," }
+    result.clauses = existing + "[" + json.quote(kind) + "," + json.quote(field) + "," +
+        json.quote(op) + "," + json.quote(value) + "]"
+    return result
+}
+
+fn whereText(options: Options, field: string, op: string, value: string) -> Options {
+    return add(options, "text", field, op, value)
+}
+
+fn whereInteger(options: Options, field: string, op: string, value: i64) -> Options {
+    return add(options, "integer", field, op, text(value))
+}
+
+fn whereBoolean(options: Options, field: string, op: string, value: bool) -> Options {
+    if value { return add(options, "boolean", field, op, "true") }
+    return add(options, "boolean", field, op, "false")
+}
+
+fn whereIn(options: Options, field: string, values: string) -> Options {
+    return add(options, "list", field, "IN", values)
+}
+
+fn whereNotIn(options: Options, field: string, values: string) -> Options {
+    return add(options, "list", field, "NOT IN", values)
+}
+
+fn orderBy(options: Options, field: string, descending: bool) -> Options {
+    if descending { return add(options, "sort", field, "desc", "") }
+    return add(options, "sort", field, "asc", "")
+}
+
+fn fields(names: string, mut allowed: dict) -> Result {
+    if names == "" { return success("") }
+    if names.len > 4096 { return failure("Too many search fields") }
+    start = 0
+    while start <= names.len {
+        end = start
+        while end < names.len && names[end] != ',' { end = end + 1 }
+        name = strings.trim(slice(names, start, end)?)?
+        if name == "" || name.len > 63 || name[0] >= '0' && name[0] <= '9' || hasKey(allowed, name) {
+            return failure("Invalid search field")
+        }
+        for c in name {
+            if !ormsearch.nameByte(c) || c == '-' { return failure("Invalid search field") }
+        }
+        allowed[name] = 1
+        start = end + 1
+    }
+    return success("")
+}
+
+fn literal(value: string) -> Result {
+    if value == "" || value.len > 512 { return failure("Invalid search text filter") }
+    for c in value {
+        if c < 32 || c == 127 || c == '"' || c == 39 || c == '\\' {
+            return failure("Invalid search text filter")
+        }
+    }
+    return success("\"" + value + "\"")
+}
+
+fn integer(value: string) -> Result {
+    number = scan.integer(value, 0)
+    if number.end != value.len || text(number.value) != value { return failure("Invalid search integer") }
+    return success(value)
+}
+
+fn members(values: string) -> Result {
+    problem = "Expected 1 to 100 text or integer search values"
+    json.parse(values)?
+    start = json.skip(values, 0)
+    if values[start] != '[' { return failure(problem) }
+    items = stringVector()
+    i = json.skip(values, start + 1)
+    while i < values.len && values[i] != ']' {
+        if items.len == 100 { return failure(problem) }
+        end = json.next(values, i)
+        if values[i] == '"' {
+            push(mut items, literal(json.stringAt(values, i)?)?)
+        } else {
+            push(mut items, integer(slice(values, i, end)?)?)
+        }
+        i = json.skip(values, end)
+        if i < values.len && values[i] == ',' { i = json.skip(values, i + 1) }
+    }
+    if items.len == 0 { return failure(problem) }
+    return success("[" + joinText(items, ", ") + "]")
+}
+
+fn operand(kind: string, op: string, value: string) -> Result {
+    equal = op == "=" || op == "!="
+    if kind == "text" && equal { return literal(value) }
+    if kind == "boolean" && equal && (value == "true" || value == "false") { return success(value) }
+    if kind == "integer" && (equal || op == "<" || op == "<=" || op == ">" || op == ">=") {
+        return integer(value)
+    }
+    if kind == "list" && (op == "IN" || op == "NOT IN") { return members(value) }
+    return failure("Invalid search filter")
+}
+
+fn render(options: Options, words: string) -> Result {
+    raw = options.clauses
+    if raw.len > 65536 || words.len > 4096 { return failure("Search query too large") }
+    filterable = dict()
+    sortable = dict()
+    fields(options.filterable, mut filterable)?
+    fields(options.sortable, mut sortable)?
+    filterable["id"] = 1
+    clauses = json.parse("[" + raw + "]")?
+    filters = stringVector()
+    sorts = stringVector()
+    sorted = dict()
+    i = json.skip(clauses, 1)
+    while i < clauses.len && clauses[i] != ']' {
+        end = json.next(clauses, i)
+        clause = slice(clauses, i, end)?
+        kind = json.at(clause, 0)?
+        field = json.at(clause, 1)?
+        op = json.at(clause, 2)?
+        value = json.at(clause, 3)?
+        extra = json.at(clause, 4)
+        if extra.ok { return failure("Invalid search clause") }
+        if kind == "sort" {
+            if !hasKey(sortable, field) || hasKey(sorted, field) || sorts.len == 8 ||
+                (op != "asc" && op != "desc") || value != "" { return failure("Invalid search sort") }
+            sorted[field] = 1
+            push(mut sorts, json.quote(field + ":" + op))
+        } else {
+            if !hasKey(filterable, field) || filters.len == 16 { return failure("Invalid search filter field or count") }
+            filter = field + " " + op + " " + operand(kind, op, value)?
+            push(mut filters, json.quote(filter))
+        }
+        i = json.skip(clauses, end)
+        if i < clauses.len && clauses[i] == ',' { i = json.skip(clauses, i + 1) }
+    }
+    return success("{\"q\":" + json.quote(words) + ",\"filter\":[" + joinText(filters, ",") +
+        "],\"sort\":[" + joinText(sorts, ",") + "]}")
+}
+
+// Public: filter and order in Meilisearch before taking the requested page.
+// Only return current SQL rows, preserving the visibility query and hit rank.
+fn models(scope: orm.Query, index: string, columns: string, words: string, options: Options,
+    offset: u64, limit: u64) -> Result {
+    if ormsearch.provider()? != "meilisearch" { return failure("Search options require Meilisearch") }
+    ormsearch.checkScope(scope, index, columns, "check")?
+    reply = ormsearch.ormSearch("query", index, render(options, words)?, offset, limit)?
+    ids = ormsearch.documentKeys(json.raw(reply, "hits")?)?
+    return ormsearch.loadKeys(scope, columns, ids, limit, false)
+}
+
+// Public: batch-load the relationship only for visible, rehydrated parents.
+fn eager(scope: orm.Query, index: string, columns: string, words: string, options: Options,
+    offset: u64, limit: u64, relation: orm.Relation) -> Result {
+    rows = models(scope, index, columns, words, options, offset, limit)?
+    if rows == "[]" { return success(rows) }
+    return orm.load(scope.database, rows, relation)
+}

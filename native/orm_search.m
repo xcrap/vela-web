@@ -106,6 +106,23 @@ static vx_result taskReply(NSDictionary *reply, NSString *index, NSString *reque
     return vx_ok(encoded.bytes, encoded.length);
 }
 
+// Typed queries are rendered in Vela. Accept only the query text and the
+// two bounded string lists. Keep pagination and returned fields host-owned.
+static NSData *queryBody(NSString *value, uint64_t offset, uint64_t limit) {
+    NSDictionary *input = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
+    if (![input isKindOfClass:NSDictionary.class] || input.count != 3 ||
+        ![input[@"q"] isKindOfClass:NSString.class] || VWUTF8(input[@"q"]).length > 4096) return nil;
+    NSMutableDictionary *request = [@{@"q":input[@"q"], @"limit":@(limit), @"offset":@(offset),
+                                      @"attributesToRetrieve":@[@"id"]} mutableCopy];
+    for (NSString *name in @[@"filter", @"sort"]) {
+        NSArray *items = input[name];
+        if (![items isKindOfClass:NSArray.class] || items.count > ([name isEqual:@"filter"] ? 16 : 8)) return nil;
+        for (id item in items) if (![item isKindOfClass:NSString.class] || ![item length]) return nil;
+        if (items.count) request[name] = items;
+    }
+    return [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
+}
+
 static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_t offset, uint64_t limit) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     // Another selected provider never receives or unlocks Meilisearch credentials.
@@ -113,7 +130,7 @@ static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_
     if (provider && ![provider isEqual:@"meilisearch"]) return vx_error("Invalid VELA_SEARCH_PROVIDER");
     NSString *origin = env[@"VELA_MEILI_ENDPOINT"];
     NSString *ca = env[@"VELA_MEILI_CA"];
-    BOOL search = [op isEqual:@"search"], task = [op isEqual:@"task"];
+    BOOL query = [op isEqual:@"query"], search = query || [op isEqual:@"search"], task = [op isEqual:@"task"];
     NSString *key = search && env[@"VELA_MEILI_SEARCH_KEY"] ? env[@"VELA_MEILI_SEARCH_KEY"] : env[@"VELA_MEILI_API_KEY"];
     if (!VWSearchOrigin(origin, [env[@"VELA_ENV"] isEqual:@"testing"]) ||
         (ca.length && !ca.isAbsolutePath) || !VWMatch(key, @"[!-~]{1,4096}"))
@@ -123,12 +140,14 @@ static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_
     NSString *url, *method;
     NSData *body = nil;
     if (search) {
-        if (!limit || limit > 100 || offset > 1000000 || VWUTF8(value).length > 4096)
+        if (!limit || limit > 100 || offset > 1000000 || (!query && VWUTF8(value).length > 4096))
             return vx_error("Invalid search query, limit or offset");
         url = [base stringByAppendingString:@"/search"];
         method = @"POST";
-        body = [NSJSONSerialization dataWithJSONObject:@{@"q":value, @"limit":@(limit), @"offset":@(offset)}
-                                               options:0 error:NULL];
+        body = query ? queryBody(value, offset, limit)
+                     : [NSJSONSerialization dataWithJSONObject:@{@"q":value, @"limit":@(limit), @"offset":@(offset)}
+                                                       options:0 error:NULL];
+        if (!body) return vx_error("Invalid search options");
     } else if (task) {
         if (!taskId(value)) return vx_error("Invalid search task ID");
         url = [NSString stringWithFormat:@"%@/tasks/%@", origin, value];
