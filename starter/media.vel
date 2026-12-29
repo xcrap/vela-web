@@ -8,6 +8,12 @@ extern fn mediaSpeech(payload: string) -> Result
 extern fn mediaTranscribe(model: string, format: string, audio: string, language: string, prompt: string,
     temperature: string) -> Result
 
+// ElevenLabs uses its own profile: VELA_ELEVENLABS_BASE (https://api.elevenlabs.io),
+// VELA_ELEVENLABS_KEY, sent as xi-api-key, and optional VELA_ELEVENLABS_CA.
+extern fn mediaElevenSpeech(voice: string, format: string, payload: string) -> Result
+extern fn mediaElevenTranscribe(model: string, format: string, audio: string, language: string, diarize: string,
+    events: string) -> Result
+
 // Empty text keeps the provider default for that field.
 struct ImageOptions {
     size: string
@@ -201,6 +207,114 @@ fn transcribeWith(model: string, format: string, audio: string, options: Transcr
     }
     // Both hosts use the same JSON decoder, including for escaped NUL.
     reply = mediaTranscribe(model, format, audio, code, hint, options.temperature)?
+    transcript = json.getString(reply, "text")
+    if !transcript.ok { return failure("expected transcription text") }
+    return transcript
+}
+
+// ElevenLabs output format such as mp3_44100_128, and voice settings. Empty
+// text keeps the provider default. stability, similarity and style range from
+// 0 to 1 and speed from 0.7 to 1.2. language is an ISO-639-1 code.
+struct VoiceOptions {
+    format: string
+    language: string
+    stability: string
+    similarity: string
+    style: string
+    speed: string
+}
+
+// language is an ISO-639-1 or ISO-639-3 code. Empty detects it.
+struct ScribeOptions {
+    language: string
+    diarize: bool
+    tagEvents: bool
+}
+
+fn voiceOptions() -> VoiceOptions { return VoiceOptions("mp3_44100_128", "", "", "", "", "") }
+fn scribeOptions() -> ScribeOptions { return ScribeOptions("", false, true) }
+
+// ElevenLabs voice IDs such as 21m00Tcm4TlvDq8ikWAM.
+fn validVoiceId(voice: string) -> bool {
+    if voice == "" || voice.len > 64 { return false }
+    for c in voice {
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    return true
+}
+
+// pcm is raw 16-bit signed little-endian mono samples at the named rate.
+fn voiceType(format: string) -> string {
+    mp3 = "mp3_22050_32,mp3_44100_32,mp3_44100_64,mp3_44100_96,mp3_44100_128,mp3_44100_192"
+    pcm = "pcm_8000,pcm_16000,pcm_22050,pcm_24000,pcm_44100,pcm_48000"
+    if format == "" || contains(format, ",") { return "" }
+    if contains("," + mp3 + ",", "," + format + ",") { return "audio/mpeg" }
+    if contains("," + pcm + ",", "," + format + ",") { return "audio/pcm" }
+    if format == "ulaw_8000" { return "audio/basic" }
+    return ""
+}
+
+// One voice setting in hundredths from low to high, or nothing when empty.
+fn setting(field: string, label: string, raw: string, low: u64, high: u64) -> Result {
+    if raw == "" { return success("") }
+    value = hundredths(raw)
+    if value < low || value > high { return failure("expected " + label) }
+    return success(",\"" + field + "\":" + raw)
+}
+
+fn lowercase(code: string, low: u64, high: u64) -> bool {
+    if code.len < low || code.len > high { return false }
+    for c in code {
+        if c < 'a' || c > 'z' { return false }
+    }
+    return true
+}
+
+fn elevenlabsSpeech(model: string, input: string, voice: string) -> Result<Audio> {
+    return elevenlabsSpeechWith(model, input, voice, voiceOptions())
+}
+
+// POST /v1/text-to-speech/{voice} with a model such as eleven_multilingual_v2.
+// Input is 1 to 10000 characters, the limit of the multilingual model.
+fn elevenlabsSpeechWith(model: string, input: string, voice: string, options: VoiceOptions) -> Result<Audio> {
+    if !validModel(model) { return failure("invalid speech model") }
+    if input == "" || input.len > 40000 || characters(input) > 10000 {
+        return failure("expected speech input of 1 to 10000 characters")
+    }
+    if !validVoiceId(voice) { return failure("invalid ElevenLabs voice") }
+    format = options.format
+    if format == "" { format = "mp3_44100_128" }
+    mime = voiceType(format)
+    if mime == "" { return failure("unsupported speech format") }
+    data = "{\"text\":" + json.quote(input) + ",\"model_id\":" + json.quote(model)
+    if options.language != "" {
+        if !lowercase(options.language, 2, 2) { return failure("expected a two-letter ISO-639-1 language") }
+        data = data + ",\"language_code\":" + json.quote(options.language)
+    }
+    tuning = setting("stability", "stability from 0 to 1", options.stability, 0, 100)?
+    tuning = tuning + setting("similarity_boost", "similarity from 0 to 1", options.similarity, 0, 100)?
+    tuning = tuning + setting("style", "style from 0 to 1", options.style, 0, 100)?
+    tuning = tuning + setting("speed", "speed from 0.7 to 1.2", options.speed, 70, 120)?
+    if tuning != "" { data = data + ",\"voice_settings\":{" + slice(tuning, 1, tuning.len)? + "}" }
+    return success(Audio(mediaElevenSpeech(voice, format, data + "}")?, mime))
+}
+
+fn elevenlabsTranscribe(model: string, format: string, audio: string) -> Result {
+    return elevenlabsTranscribeWith(model, format, audio, scribeOptions())
+}
+
+// POST /v1/speech-to-text with model_id, such as scribe_v1, and one file in
+// the formats transcribeWith accepts, up to 16 MiB. Returns the text.
+fn elevenlabsTranscribeWith(model: string, format: string, audio: string, options: ScribeOptions) -> Result {
+    if !validModel(model) { return failure("invalid transcription model") }
+    if options.language != "" && !lowercase(options.language, 2, 3) {
+        return failure("expected an ISO-639-1 or ISO-639-3 language")
+    }
+    diarize = "false"
+    if options.diarize { diarize = "true" }
+    events = "false"
+    if options.tagEvents { events = "true" }
+    reply = mediaElevenTranscribe(model, format, audio, options.language, diarize, events)?
     transcript = json.getString(reply, "text")
     if !transcript.ok { return failure("expected transcription text") }
     return transcript

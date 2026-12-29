@@ -1,0 +1,290 @@
+import agent
+import ai
+import aiTools
+import json
+import scan
+
+// Public. Bounds for one run, shared by every sub-agent it delegates to.
+// rounds: root tool-bearing turns, 1 to 8. steps: tool and sub-agent
+// invocations across the whole run, 1 to 64. depth: sub-agent nesting, 0 to 3.
+// messages and bytes: what one turn may send after pruning, 4 to 256 messages
+// and 1024 to 524288 bytes.
+struct Limits {
+    rounds: u64
+    steps: u64
+    depth: u64
+    messages: u64
+    bytes: u64
+}
+
+// Public. Four rounds, sixteen steps, one level of sub-agents, 32 messages, 128 KiB.
+fn defaults() -> Limits {
+    return Limits(4, 16, 1, 32, 131072)
+}
+
+fn checkLimits(limits: Limits) -> Result {
+    if limits.rounds == 0 || limits.rounds > 8 { return failure("expected one to eight tool rounds") }
+    if limits.steps == 0 || limits.steps > 64 { return failure("expected one to sixty-four agent steps") }
+    if limits.depth > 3 { return failure("sub-agent depth is at most three") }
+    if limits.messages < 4 || limits.messages > 256 { return failure("expected four to 256 kept messages") }
+    if limits.bytes < 1024 || limits.bytes > 524288 { return failure("expected 1024 to 524288 conversation bytes") }
+    return success("")
+}
+
+fn validName(name: string) -> bool {
+    if name == "" || name.len > 64 { return false }
+    for c in name {
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' { return false }
+    }
+    return true
+}
+
+fn roundsOf(spec: string) -> Result<u64> {
+    raw = json.raw(spec, "rounds")?
+    n = scan.integer(raw, 0)
+    if n.end != raw.len || n.value < 1 || n.value > 8 { return failure("sub-agent rounds must be one to eight") }
+    return success(u64(n.value))
+}
+
+// Validate every sub-agent, its allowlist and the nesting depth reachable from
+// the root allowlist before any model receives input.
+fn checkAgents(agents: string, allowed: string, depth: u64) -> Result {
+    if agents.len > 65536 { return failure("sub-agent list too large") }
+    schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" +
+        "\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}," +
+        "\"instructions\":{\"type\":\"string\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," +
+        "\"rounds\":{\"type\":\"integer\"}},\"required\":[\"name\",\"description\",\"model\",\"instructions\"," +
+        "\"tools\",\"rounds\"],\"additionalProperties\":false}}"
+    checked = ai.aiCheck(schema, json.parse(agents)?)
+    if !checked.ok { return failure("invalid sub-agent list") }
+    seen = dict()
+    count = 0
+    for i in 0..9 {
+        item = json.at(agents, i)
+        if item.ok {
+            if i == 8 { return failure("allow at most eight sub-agents") }
+            name = json.getString(item.value, "name")?
+            if !validName(name) { return failure("invalid sub-agent name") }
+            if hasKey(seen, name) { return failure("duplicate sub-agent name") }
+            registered = aiTools.parameters(name)
+            if registered.ok { return failure("sub-agent name shadows a registered tool") }
+            seen[name] = 1
+            if json.getString(item.value, "model")? == "" { return failure("missing sub-agent model") }
+            description = json.getString(item.value, "description")?
+            if description == "" || description.len > 1024 { return failure("invalid sub-agent description") }
+            instructions = json.getString(item.value, "instructions")?
+            if instructions.len > 8192 { return failure("sub-agent instructions too large") }
+            roundsOf(item.value)?
+            count = count + 1
+        }
+    }
+    for i in 0..count {
+        item = json.at(agents, i)?
+        agent.definitionsWith(json.raw(item, "tools")?, agents)?
+    }
+    // Height counts the levels an agent reaches, including itself.
+    height = dict()
+    pass = 0
+    while pass <= count {
+        for i in 0..count {
+            item = json.at(agents, i)?
+            name = json.getString(item, "name")?
+            if height[name] == 0 {
+                tools = json.raw(item, "tools")?
+                level = 1
+                ready = true
+                for j in 0..8 {
+                    tool = json.at(tools, j)
+                    if tool.ok && hasKey(seen, tool.value) {
+                        below = height[tool.value]
+                        if below == 0 { ready = false }
+                        if below + 1 > level { level = below + 1 }
+                    }
+                }
+                if ready { height[name] = level }
+            }
+        }
+        pass = pass + 1
+    }
+    for i in 0..count {
+        item = json.at(agents, i)?
+        name = json.getString(item, "name")?
+        if height[name] == 0 { return failure("sub-agent cycle") }
+    }
+    agent.definitionsWith(allowed, agents)?
+    for i in 0..8 {
+        entry = json.at(allowed, i)
+        if entry.ok && height[entry.value] > depth { return failure("sub-agent depth limit exceeded") }
+    }
+    return success("")
+}
+
+fn render(messages: stringVector, pinned: u64, from: u64) -> string {
+    parts = stringVector()
+    for i in 0..messages.len {
+        if i < pinned || i >= from { push(mut parts, messages[i]) }
+    }
+    return "[" + joinText(parts, ",") + "]"
+}
+
+fn over(messages: stringVector, pinned: u64, from: u64, limits: Limits) -> bool {
+    if pinned + messages.len - from > limits.messages { return true }
+    history = render(messages, pinned, from)
+    return history.len > limits.bytes
+}
+
+// Drop the oldest whole tool groups, an assistant request with its results,
+// after the pinned instructions and task. The newest group is always kept.
+fn prune(messages: stringVector, starts: vector, pinned: u64, from: u64, limits: Limits) -> Result<u64> {
+    at = from
+    while over(messages, pinned, at, limits) {
+        next = at + 1
+        while next < messages.len && starts[next] == 0 { next = next + 1 }
+        if next >= messages.len { return failure("conversation exceeds the agent message limits") }
+        at = next
+    }
+    return success(at)
+}
+
+// Public. Run an agent with registered tools and callable sub-agents.
+// agents is a JSON array of {"name","description","model","instructions",
+// "tools","rounds"}; a name in any allowlist that matches one is offered as a
+// function taking {"task"}. progress(event, detail) observes "turn", "prune",
+// "tool", "agent", "result" and "answer"; a failure cancels the run.
+// middleware(caller, name, arguments) sees every call of a turn before any of
+// them runs. It returns "" to proceed, JSON output to use instead, or a failure
+// that stops the run.
+fn run(model: string, instructions: string, input: string, allowed: string, catalog: string,
+       agents: string, limits: Limits, progress: scoped fn(string, string) -> Result,
+       middleware: scoped fn(string, string, string) -> Result) -> Result {
+    checkLimits(limits)?
+    if instructions.len > 8192 { return failure("agent instructions too large") }
+    fields = dict()
+    json.index(catalog, mut fields)?
+    checkAgents(agents, allowed, limits.depth)?
+    used = vector()
+    push(mut used, 0)
+    return drive(model, instructions, input, allowed, catalog, agents, limits, limits.rounds, 0, "",
+        mut used, progress, middleware)
+}
+
+// Public. run without instructions or hooks.
+fn ask(model: string, input: string, allowed: string, catalog: string, agents: string, limits: Limits) -> Result {
+    return run(model, "", input, allowed, catalog, agents, limits,
+        fn[](event, detail) { return success("") },
+        fn[](caller, name, arguments) { return success("") })
+}
+
+fn drive(model: string, instructions: string, input: string, allowed: string, catalog: string,
+         agents: string, limits: Limits, rounds: u64, depth: u64, caller: string, mut used: vector,
+         progress: scoped fn(string, string) -> Result,
+         middleware: scoped fn(string, string, string) -> Result) -> Result {
+    messages = stringVector()
+    starts = vector()
+    if instructions != "" {
+        push(mut messages, "{\"role\":\"system\",\"content\":" + json.quote(instructions) + "}")
+        push(mut starts, 0)
+    }
+    push(mut messages, "{\"role\":\"user\",\"content\":" + json.quote(input) + "}")
+    push(mut starts, 0)
+    pinned = messages.len
+    from = pinned
+    ids = dict()
+    who = "{\"agent\":" + json.quote(caller) + ",\"depth\":" + text(depth)
+    for i in 0..rounds + 1 {
+        kept = prune(messages, starts, pinned, from, limits)?
+        if kept > from {
+            progress("prune", who + ",\"dropped\":" + text(kept - from) + "}")?
+            from = kept
+        }
+        progress("turn", who + ",\"round\":" + text(i) + "}")?
+        message = agent.turnWith(model, render(messages, pinned, from), allowed, agents)?
+        calls = json.raw(message, "tool_calls")
+        if !calls.ok {
+            answer = json.getString(message, "content")?
+            progress("answer", who + "}")?
+            return success(answer)
+        }
+        if i == rounds { return failure("tool round limit reached") }
+        replies = runSteps(calls.value, allowed, catalog, agents, limits, depth, caller, mut ids, mut used,
+            progress, middleware)?
+        push(mut messages, message)
+        push(mut starts, 1)
+        for j in 0..8 {
+            reply = json.at(replies, j)
+            if reply.ok {
+                push(mut messages, reply.value)
+                push(mut starts, 0)
+            }
+        }
+    }
+    return failure("tool round limit reached")
+}
+
+// Validate the turn, charge the shared budget and pass every call through
+// middleware before invoking any tool or sub-agent.
+fn runSteps(calls: string, allowed: string, catalog: string, agents: string, limits: Limits, depth: u64,
+            caller: string, mut ids: dict, mut used: vector,
+            progress: scoped fn(string, string) -> Result,
+            middleware: scoped fn(string, string, string) -> Result) -> Result {
+    agent.validateWith(calls, allowed, agents, mut ids)?
+    count = 0
+    for i in 0..8 {
+        entry = json.at(calls, i)
+        if entry.ok { count = count + 1 }
+    }
+    if used[0] + count > limits.steps { return failure("agent step limit reached") }
+    used[0] = used[0] + count
+    outputs = stringVector()
+    for i in 0..count {
+        entry = json.at(calls, i)?
+        spec = json.raw(entry, "function")?
+        output = middleware(caller, json.getString(spec, "name")?, json.getString(spec, "arguments")?)?
+        if output != "" {
+            parsed = json.parse(output)
+            if !parsed.ok || output.len > 16384 { return failure("middleware output must be JSON up to 16384 bytes") }
+        }
+        push(mut outputs, output)
+    }
+    list = "["
+    for i in 0..count {
+        entry = json.at(calls, i)?
+        id = json.getString(entry, "id")?
+        spec = json.raw(entry, "function")?
+        name = json.getString(spec, "name")?
+        step = "{\"agent\":" + json.quote(caller) + ",\"id\":" + json.quote(id) + ",\"name\":" + json.quote(name)
+        progress("tool", step + "}")?
+        output = outputs[i]
+        if output == "" {
+            sub = agent.subagent(agents, name)
+            if sub.ok {
+                output = delegate(sub.value, json.getString(spec, "arguments")?, catalog, agents, limits,
+                    depth + 1, mut used, progress, middleware)?
+            } else {
+                output = aiTools.invoke(name, json.getString(spec, "arguments")?, catalog)?
+            }
+        }
+        progress("result", step + ",\"bytes\":" + text(output.len) + "}")?
+        if i > 0 { list = list + "," }
+        list = list + agent.toolResult(id, output)?
+    }
+    return success(list + "]")
+}
+
+// A sub-agent starts a fresh conversation from its own instructions and the
+// delegated task. Only its final answer returns to the caller.
+fn delegate(spec: string, arguments: string, catalog: string, agents: string, limits: Limits, depth: u64,
+            mut used: vector, progress: scoped fn(string, string) -> Result,
+            middleware: scoped fn(string, string, string) -> Result) -> Result {
+    if depth > limits.depth { return failure("sub-agent depth limit exceeded") }
+    task = json.getString(arguments, "task")?
+    if task == "" || task.len > 16384 { return failure("invalid sub-agent task") }
+    name = json.getString(spec, "name")?
+    progress("agent", "{\"agent\":" + json.quote(name) + ",\"depth\":" + text(depth) + "}")?
+    answer = drive(json.getString(spec, "model")?, json.getString(spec, "instructions")?, task,
+        json.raw(spec, "tools")?, catalog, agents, limits, roundsOf(spec)?, depth, name, mut used,
+        progress, middleware)?
+    output = "{\"agent\":" + json.quote(name) + ",\"answer\":" + json.quote(answer) + "}"
+    if output.len > 16384 { return failure("sub-agent answer too large") }
+    return success(output)
+}

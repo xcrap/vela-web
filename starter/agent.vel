@@ -2,9 +2,42 @@ import ai
 import aiTools
 import json
 
+// Look up one trusted sub-agent definition by name in a JSON array of specs.
+fn subagent(agents: string, name: string) -> Result {
+    for i in 0..9 {
+        item = json.at(agents, i)
+        if !item.ok { return failure("unknown sub-agent") }
+        found = json.getString(item.value, "name")
+        if found.ok && found.value == name { return success(item.value) }
+    }
+    return failure("unknown sub-agent")
+}
+
+fn taskSchema() -> string {
+    return "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"}}," +
+        "\"required\":[\"task\"],\"additionalProperties\":false}"
+}
+
+// A sub-agent is offered to the model as a function taking one task string.
+fn parametersFor(name: string, agents: string) -> Result {
+    spec = subagent(agents, name)
+    if spec.ok { return success(taskSchema()) }
+    return aiTools.parameters(name)
+}
+
+fn descriptionFor(name: string, agents: string) -> Result {
+    spec = subagent(agents, name)
+    if spec.ok { return json.getString(spec.value, "description") }
+    return success(aiTools.description(name))
+}
+
 // Create the provider's function definitions solely from registered names
 // selected by trusted application code.
 fn definitions(allowed: string) -> Result {
+    return definitionsWith(allowed, "[]")
+}
+
+fn definitionsWith(allowed: string, agents: string) -> Result {
     if allowed.len > 1024 { return failure("tool allowlist too large") }
     ai.aiCheck("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", json.parse(allowed)?)?
     seen = dict()
@@ -19,11 +52,11 @@ fn definitions(allowed: string) -> Result {
         name = item.value
         if hasKey(seen, name) { return failure("duplicate tool name") }
         seen[name] = 1
-        schema = aiTools.parameters(name)?
+        schema = parametersFor(name, agents)?
         ai.aiValidate(schema)?
         if i > 0 { tools = tools + "," }
         tools = tools + "{\"type\":\"function\",\"function\":{\"name\":" + json.quote(name) +
-            ",\"description\":" + json.quote(aiTools.description(name)) +
+            ",\"description\":" + json.quote(descriptionFor(name, agents)?) +
             ",\"strict\":true,\"parameters\":" + schema + "}}"
     }
     return failure("invalid tool allowlist")
@@ -49,6 +82,10 @@ fn validId(id: string) -> bool {
 
 // Validate every request in a multi-tool turn before invoking any of them.
 fn validate(calls: string, allowed: string, mut ids: dict) -> Result {
+    return validateWith(calls, allowed, "[]", mut ids)
+}
+
+fn validateWith(calls: string, allowed: string, agents: string, mut ids: dict) -> Result {
     if calls.len > 131072 { return failure("tool request too large") }
     schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" +
         "\"id\":{\"type\":\"string\"},\"type\":{\"type\":\"string\",\"enum\":[\"function\"]}," +
@@ -71,7 +108,7 @@ fn validate(calls: string, allowed: string, mut ids: dict) -> Result {
         if !permits(allowed, name) { return failure("tool is not allowed") }
         arguments = json.getString(spec, "arguments")?
         if arguments.len > 16384 { return failure("tool arguments too large") }
-        ai.aiCheck(aiTools.parameters(name)?, json.parse(arguments)?)?
+        ai.aiCheck(parametersFor(name, agents)?, json.parse(arguments)?)?
     }
     return failure("invalid tool request")
 }
@@ -117,10 +154,14 @@ fn approvedResults(calls: string, allowed: string, catalog: string, mut ids: dic
 
 // One model turn. Return only normalized text or validated function requests.
 fn turn(model: string, history: string, allowed: string) -> Result {
+    return turnWith(model, history, allowed, "[]")
+}
+
+fn turnWith(model: string, history: string, allowed: string, agents: string) -> Result {
     if model == "" || history.len > 524288 { return failure("invalid model or conversation size") }
     json.at(history, 0)?
     data = "{\"model\":" + json.quote(model) + ",\"messages\":" + history +
-        ",\"tools\":" + definitions(allowed)? + ",\"tool_choice\":\"auto\"}"
+        ",\"tools\":" + definitionsWith(allowed, agents)? + ",\"tool_choice\":\"auto\"}"
     reply = ai.call("/chat/completions", data)?
     choice = json.at(json.raw(reply, "choices")?, 0)?
     reason = json.getString(choice, "finish_reason")?
@@ -129,7 +170,7 @@ fn turn(model: string, history: string, allowed: string) -> Result {
     requests = json.raw(message, "tool_calls")
     if reason == "tool_calls" && requests.ok {
         ids = dict()
-        calls = validate(requests.value, allowed, mut ids)?
+        calls = validateWith(requests.value, allowed, agents, mut ids)?
         return success("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":" + calls + "}")
     }
     if reason != "stop" || (requests.ok && requests.value != "null" && requests.value != "[]") {

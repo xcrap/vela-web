@@ -180,16 +180,18 @@ static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeou
 
 // Each profile has its own base, credential and CA variables. Groq, Mistral,
 // DeepSeek, xAI and Ollama use the OpenAI-compatible protocol but never read
-// VELA_AI_* settings.
+// VELA_AI_* settings. ElevenLabs serves only the media routes below.
 static NSString *settings(const char *profile) {
     NSString *name = @(profile);
     return name ? @{@"http":@"VELA_HTTP", @"ai":@"VELA_AI", @"anthropic":@"VELA_ANTHROPIC",
                     @"gemini":@"VELA_GEMINI", @"groq":@"VELA_GROQ", @"mistral":@"VELA_MISTRAL",
-                    @"deepseek":@"VELA_DEEPSEEK", @"xai":@"VELA_XAI", @"ollama":@"VELA_OLLAMA"}[name] : nil;
+                    @"deepseek":@"VELA_DEEPSEEK", @"xai":@"VELA_XAI", @"ollama":@"VELA_OLLAMA",
+                    @"elevenlabs":@"VELA_ELEVENLABS"}[name] : nil;
 }
 
 // Fixed operation paths per provider. Embeddings use VELA_AI or Gemini only.
 static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
+    if ([prefix isEqual:@"VELA_ELEVENLABS"]) return NO;
     if ([prefix isEqual:@"VELA_ANTHROPIC"]) return !strcmp(path, "/messages");
     if ([prefix isEqual:@"VELA_GEMINI"])
         return VWMatch(@(path), [@"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:" stringByAppendingString:
@@ -197,8 +199,15 @@ static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
     return !strcmp(path, "/chat/completions") || (!stream && [prefix isEqual:@"VELA_AI"] && !strcmp(path, "/embeddings"));
 }
 
+// ElevenLabs output formats with a known container, matched against the whole query.
+#define VWElevenFormats @"(?:mp3_(?:22050_32|44100_(?:32|64|96|128|192))|pcm_(?:8000|16000|22050|24000|44100|48000)|ulaw_8000)"
+
 // Only services_media.m, which builds and checks each body, reaches these.
 static BOOL mediaRoute(NSString *prefix, const char *path) {
+    if ([prefix isEqual:@"VELA_ELEVENLABS"])
+        return !strcmp(path, "/v1/speech-to-text") ||
+            VWMatch(@(path), [@"/v1/text-to-speech/[A-Za-z0-9]{1,64}[?]output_format=" stringByAppendingString:
+                              VWElevenFormats]);
     return [prefix isEqual:@"VELA_AI"] && (!strcmp(path, "/images/generations") ||
                                            !strcmp(path, "/audio/speech") || !strcmp(path, "/audio/transcriptions"));
 }
@@ -219,7 +228,8 @@ static vx_result perform(const char *profile, const char *method, const char *pa
         NSString *prefix = settings(profile);
         if (!prefix) return vx_error("unknown HTTP client");
         BOOL ai = ![prefix isEqual:@"VELA_HTTP"];
-        BOOL anthropic = [prefix isEqual:@"VELA_ANTHROPIC"], gemini = [prefix isEqual:@"VELA_GEMINI"];
+        BOOL anthropic = [prefix isEqual:@"VELA_ANTHROPIC"], gemini = [prefix isEqual:@"VELA_GEMINI"],
+             eleven = [prefix isEqual:@"VELA_ELEVENLABS"];
         if (!seconds || seconds > 120 || vx_len(path) > 8192 || vx_len(fields) > 16384 ||
             body.length > (media ? VWMediaBytes + 65536 : 1048576)) return vx_error("invalid HTTP size or timeout");
         NSDictionary *env = NSProcessInfo.processInfo.environment;
@@ -279,6 +289,8 @@ static vx_result perform(const char *profile, const char *method, const char *pa
                 [request setValue:@"2023-06-01" forHTTPHeaderField:@"anthropic-version"];
             } else if (gemini) {
                 [request setValue:key forHTTPHeaderField:@"x-goog-api-key"];
+            } else if (eleven) {
+                [request setValue:key forHTTPHeaderField:@"xi-api-key"];
             } else {
                 [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
             }
@@ -315,17 +327,27 @@ vx_result vx_ext_clientEvents(const char *profile, const char *method, const cha
 }
 
 // services_media.m supplies a complete body and a fake record without the
-// uploaded bytes. The openai profile supplies the base, key and trust root.
-vx_result VWMediaHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode) {
+// uploaded bytes. The named profile supplies the base, key and trust root.
+static vx_result media(const char *profile, const char *path, NSString *type, NSData *body, NSString *record,
+                       int mode) {
     @autoreleasepool {
         NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"Content-Type":type} options:0 error:nil];
         vx_result route = vx_ok(path, strlen(path)), fields = vx_ok(json.bytes, json.length);
-        vx_result reply = perform("ai", "POST", route.value, fields.value, body, record, 120,
+        vx_result reply = perform(profile, "POST", route.value, fields.value, body, record, 120,
                                   VWModeMedia | mode, VWHeader(@"traceparent"));
         vx_release(route.value);
         vx_release(fields.value);
         return reply;
     }
+}
+
+vx_result VWMediaHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode) {
+    return media("ai", path, type, body, record, mode);
+}
+
+// VELA_ELEVENLABS_BASE, _KEY and _CA, never the openai settings.
+vx_result VWElevenHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode) {
+    return media("elevenlabs", path, type, body, record, mode);
 }
 
 // GETs share the same configured origin but never share cookies or credentials

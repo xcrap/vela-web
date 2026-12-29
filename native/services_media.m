@@ -1,7 +1,8 @@
+#import "transport.h"
 #import "services_curl.h"
 
-// OpenAI image generation, speech synthesis and transcription over the shared
-// verified HTTPS client. media.vel checks typed options. This file bounds the
+// OpenAI image generation plus OpenAI and ElevenLabs speech synthesis and
+// transcription over the shared verified HTTPS client. media.vel checks typed options. This file bounds the
 // input, builds the upload and verifies provider output before Vela sees it.
 // Errors never include a provider body, which can echo input or account data.
 
@@ -121,9 +122,12 @@ static void part(NSMutableData *body, NSString *boundary, NSString *name, NSStri
     [body appendBytes:"\r\n" length:2];
 }
 
-// A random 128-bit boundary cannot be chosen by the caller or the audio.
-vx_result vx_ext_mediaTranscribe(const char *model, const char *format, const char *audio,
-                                 const char *language, const char *prompt, const char *temperature) {
+// A random 128-bit boundary cannot be chosen by the caller or the audio. The
+// first field is the required model; other empty fields are omitted.
+typedef vx_result (*VWSend)(const char *path, NSString *type, NSData *body, NSString *record, int mode);
+
+static vx_result upload(VWSend send, const char *path, const char *format, const char *audio, NSArray *names,
+                        const char **values, BOOL json) {
     @autoreleasepool {
         NSString *kind = fieldOf(format), *type = audioType(kind);
         if (!type) return vx_error("unsupported audio format");
@@ -135,8 +139,6 @@ vx_result vx_ext_mediaTranscribe(const char *model, const char *format, const ch
                               [VWUUID() stringByReplacingOccurrencesOfString:@"-" withString:@""]];
         NSMutableData *body = [NSMutableData data];
         NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-        NSArray *names = @[@"model", @"language", @"prompt", @"temperature"];
-        const char *values[] = {model, language, prompt, temperature};
         for (NSUInteger i = 0; i < names.count; ++i) {
             NSString *value = fieldOf(values[i]);
             if (!value || (!i && !value.length)) return vx_error("invalid transcription field");
@@ -144,7 +146,7 @@ vx_result vx_ext_mediaTranscribe(const char *model, const char *format, const ch
             summary[names[i]] = value;
             part(body, boundary, names[i], @"", [value dataUsingEncoding:NSUTF8StringEncoding]);
         }
-        part(body, boundary, @"response_format", @"", [@"json" dataUsingEncoding:NSUTF8StringEncoding]);
+        if (json) part(body, boundary, @"response_format", @"", [@"json" dataUsingEncoding:NSUTF8StringEncoding]);
         NSString *file = [@"audio." stringByAppendingString:kind];
         part(body, boundary, @"file", [NSString stringWithFormat:@"; filename=\"%@\"\r\nContent-Type: %@", file, type], bytes);
         [body appendData:[[NSString stringWithFormat:@"--%@--\r\n", boundary] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -153,10 +155,47 @@ vx_result vx_ext_mediaTranscribe(const char *model, const char *format, const ch
         NSData *json = [NSJSONSerialization dataWithJSONObject:summary options:0 error:nil];
         NSString *record = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil;
         if (!record) return vx_error("invalid transcription field");
-        vx_result sent = VWMediaHTTP("/audio/transcriptions",
-                                     [@"multipart/form-data; boundary=" stringByAppendingString:boundary], body, record, 0);
+        vx_result sent = send(path, [@"multipart/form-data; boundary=" stringByAppendingString:boundary], body,
+                              record, 0);
         return finish(sent, ^vx_result(NSString *reply, NSDictionary *headers) {
             return textResult(reply);
         });
     }
+}
+
+vx_result vx_ext_mediaTranscribe(const char *model, const char *format, const char *audio,
+                                 const char *language, const char *prompt, const char *temperature) {
+    const char *values[] = {model, language, prompt, temperature};
+    return upload(VWMediaHTTP, "/audio/transcriptions", format, audio,
+                  @[@"model", @"language", @"prompt", @"temperature"], values, YES);
+}
+
+// ElevenLabs uses its own profile (services_http.m) with the xi-api-key header.
+vx_result VWElevenHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode);
+
+// POST /v1/text-to-speech/{voice_id}?output_format=FORMAT. The route check in
+// services_http.m also matches the complete path against the known formats.
+vx_result vx_ext_mediaElevenSpeech(const char *voice, const char *format, const char *payload) {
+    @autoreleasepool {
+        NSString *name = fieldOf(voice), *kind = fieldOf(format), *record = payloadOf(payload);
+        if (!VWMatch(name, @"[A-Za-z0-9]{1,64}")) return vx_error("invalid ElevenLabs voice");
+        if (!VWMatch(kind, @"[a-z0-9_]{1,32}")) return vx_error("unsupported speech format");
+        if (!record) return vx_error("expected a JSON media request");
+        NSString *path = [NSString stringWithFormat:@"/v1/text-to-speech/%@?output_format=%@", name, kind];
+        vx_result sent = VWElevenHTTP(path.UTF8String, @"application/json",
+                                      [record dataUsingEncoding:NSUTF8StringEncoding], record, VWModeBinary);
+        return finish(sent, ^vx_result(NSString *body, NSDictionary *headers) {
+            if (!body.length || !audioResponse(headers[@"content-type"]))
+                return vx_error("expected an audio response");
+            return textResult(body);
+        });
+    }
+}
+
+// POST /v1/speech-to-text with model_id and file. The JSON reply carries text.
+vx_result vx_ext_mediaElevenTranscribe(const char *model, const char *format, const char *audio,
+                                       const char *language, const char *diarize, const char *events) {
+    const char *values[] = {model, language, diarize, events};
+    return upload(VWElevenHTTP, "/v1/speech-to-text", format, audio,
+                  @[@"model_id", @"language_code", @"diarize", @"tag_audio_events"], values, NO);
 }
