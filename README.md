@@ -22,6 +22,7 @@ Run `./vela web migrate APP` before restarting web and queue workers. Applicatio
 
 ## Work with the framework
 
+- [Read current models in search order](docs/database.md#return-current-models-in-search-order), [backfill an index](docs/database.md#repair-and-backfill-the-search-index), [reply to Slack actions](docs/services.md#reply-to-a-slack-action) or [stop an async scan early](docs/database.md#visit-one-model-at-a-time).
 - [Queue search updates durably](docs/database.md#durable-search-outbox), [handle Slack actions on SQLite or Redis](docs/services.md#slack-interactions) or [scan model pages in either direction](docs/database.md#process-matching-rows-in-batches).
 - [Query models concurrently](docs/database.md#asynchronous-model-queries), [commit a batch atomically](docs/database.md#atomic-model-batches) or [verify five local providers](docs/services.md#verify-local-providers).
 - [Read two independent queries concurrently](docs/database.md#database-futures) or [update a target from a filtered source](docs/database.md#update-from-another-table).

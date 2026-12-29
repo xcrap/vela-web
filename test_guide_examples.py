@@ -10,9 +10,22 @@ import unittest
 
 from build import HERE, ROOT, SCRATCH, supports_db_reactor
 from cli import scaffold
+from integrations import search
 
 
 class GuideExamples(unittest.TestCase):
+    def test_isolated_search_verifier(self):
+        compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
+        SCRATCH.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
+            app = Path(path)
+            for name in search.MODULES:
+                shutil.copyfile(HERE / "starter" / (name + ".vel"), app / (name + ".vel"))
+            shutil.copyfile(HERE / "integrations/search/main.vel", app / "main.vel")
+            run = subprocess.run([compiler, "check", "main.vel"], cwd=app, text=True,
+                                 capture_output=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_driver_and_service_examples(self):
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
         reactor = supports_db_reactor(compiler)
@@ -23,7 +36,7 @@ class GuideExamples(unittest.TestCase):
             if reactor:
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
-                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch"},
+                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch", "ormSearchBatch"},
                 "http": {"domains", "jsonStream"},
                 "services": {"redis", "agentSteps", "slack", "mail", "aiImages"},
                 "cloud": {"cloud", "disk"},

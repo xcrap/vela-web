@@ -583,8 +583,57 @@ The queue fake records attempts without storing receipts.
 [Loopback tests](../test_slack_actions.py) cover verification, menu choices,
 replay, worker dispatch, SQLite rollback and remote errors. Set
 `VELA_TEST_REDIS_SERVER` to a TLS-enabled Redis executable to include the
-shared queue test. Workspace installation via OAuth and replies through
-response URLs are outside this helper.
+shared queue test. Workspace installation via OAuth is outside this helper.
+
+### Reply to a Slack action
+
+For an immediate [response to a verified click](https://laravel.com/rust/docs/slack#replying-to-the-user),
+enable `VELA_SLACK_RESPONSES=1` in the production HTTP worker. The default
+is off. Call one of these helpers inside the signed callback, after checking
+the app, team, channel, action and user's permissions.
+
+| Call | Effect |
+| --- | --- |
+| `slack.reply(a, m)` | Send a private message visible to the person who clicked |
+| `slack.update(a, m)` | Replace the original message, preserving its visibility |
+| `slack.delete(a)` | Remove the original message |
+
+Use `slack.message(text)` for plain text or add blocks with the same builders
+as an outgoing notification. For example, after the application has checked
+the interaction, it can privately direct a reviewer to their inbox.
+
+```vela
+import slack
+
+fn reviewHint(a: slack.Interaction) -> Result {
+    m = slack.message("Open your review inbox to see this invoice.")
+    m = slack.section(m, "The invoice is in your review inbox.")
+    return slack.reply(a, m)
+}
+```
+
+Return an empty HTTP 200 to Slack within three seconds even when sending
+a reply. Each helper checks that `a` still matches the active signed request.
+The worker accepts only `https://hooks.slack.com/actions/` URLs with the
+signed app or team ID, a numeric identifier and a token. It sends a verified
+HTTPS POST with a two-second deadline. It sends no bot token or browser
+credentials and follows no redirects. A 200 response containing `ok` confirms
+the submission. On an unconfirmed outcome, check delivery before retrying.
+
+The worker permits one network attempt per HTTP request. A new HTTP delivery
+can repeat that attempt. The `queueAction` receipts cover queued jobs only.
+Keep business effects idempotent and avoid long work in this callback.
+The [Slack response URL](https://docs.slack.dev/interactivity/handling-user-interaction/)
+is a credential. Never log the incoming form or raw body. The helper keeps
+the destination out of `Interaction`, fakes, errors and queued jobs. Jobs
+cannot use these helpers for delayed replies.
+
+With `testing.fake("notification")?`, inspect `slack.reply`, `slack.update`
+or `slack.delete` using `testing.recorded`. The fake records the outgoing JSON
+and an empty target. In `VELA_ENV=testing`, actual requests require explicit
+opt-in, `VELA_SLACK_RESPONSE_TEST_PORT` and an absolute
+`VELA_SLACK_RESPONSE_TEST_CA` path. The destination is always TLS loopback
+on `127.0.0.1` in that mode. See the [response tests](../test_slack_responses.py).
 
 ### Telnyx SMS
 

@@ -557,6 +557,25 @@ Write calls return an asynchronous receipt with `taskUid`, `indexUid` and `statu
 
 Index names and document IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Documents require distinct IDs within each request. Text queries accept up to 4,096 UTF-8 bytes. The client caps outgoing bodies at 512 KiB and replies at 1 MiB. It verifies HTTPS, disables redirects and proxies, and allows 1.5 seconds to connect and 4 seconds total. Only `VELA_ENV=testing` permits plain HTTP to `127.0.0.1` with an explicit port.
 
+### Return current models in search order
+
+A search index can still contain an old title or a row that has just become private. For user-facing results, give `ormsearch.models` the caller's authorized database scope and an explicit projection including `id`.
+
+```vela
+import orm
+import ormsearch
+
+fn findCurrent(database: string, author: string, words: string) -> Result {
+    essays = orm.where(orm.table(database, "essays"), "state", "ready")
+    visible = orm.where(essays, "author_id", author)
+    return ormsearch.models(visible, "public_essays", "id, title", words, 0, 20)
+}
+```
+
+Derive the scope from the authorized request. Keep it unordered and unpaged. Call outside a transaction. The last two arguments are the provider offset and limit. For a nonempty page, one bound SQL query checks the IDs and loads the requested columns. Deleted and out-of-scope rows disappear. The result is a ranked JSON array with current SQL values. It can be shorter than the provider page or empty. No hit metadata or provider total is returned.
+
+Use `ormsearch.keys(visible, "public_essays", words, 0, 20)?` for current IDs alone, or `ormsearch.first(visible, "public_essays", "id, title", words, 20)?` for the first visible model among the first 20 hits. A window with no visible match returns JSON `null` from `first`. Duplicate or malformed hit IDs and failed reads return errors. The lower-level `search` and `page` calls still return provider data directly. Keep separate indexes where even ranking or gaps between results could reveal sensitive information.
+
 ### Synchronize models after commit
 
 Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
@@ -629,6 +648,35 @@ Each `drain` call examines 1–100 eligible rows outside a transaction. Workers 
 - `failed` counts failed reads, transfers and terminal task failures in this pass. Retries wait one second, then five seconds, then 30 seconds. A failed or canceled task triggers a fresh read on retry. Inspect IDs after ten failures with `ormsearch.parked(visible(db), "public_essays", "id, title", 100)?`. Fix the cause and call `enqueue` for the ID. A new tracked edit also resets the retry count.
 
 The [outbox tests](../test_orm_search_outbox.py) use separate writer and worker processes, SQLite, a test clock and a loopback search service.
+
+### Repair and backfill the search index
+
+After [installing the outbox](#durable-search-outbox), call `ormsearch.enqueueAll(visible(db), "public_essays", "id, title", 50)?` outside a transaction to import existing visible rows. It returns the number of pages staged as text. Each page of 1–100 rows commits independently. The scan stops at the initial maximum ID. Use nonnegative integer IDs of at most 16 digits. Rerun after interruption to refresh earlier entries and pick up later rows. A backfill cannot discover rows already deleted or hidden.
+
+For a bulk write, save the affected IDs before the change. Inside the same ORM transaction, use `ormsearch.enqueueMany(visible(db), "public_essays", "id, title", ids)?`. The whole list stages in one savepoint and returns the number of keys as text. Pass a JSON array of 1–100 distinct document IDs. Strings follow the index naming rules. Unsigned decimal numbers can have up to 16 digits. The values `1` and `"1"` identify the same document. Include keys that should be removed.
+
+For an [atomic model batch](#atomic-model-batches), append the same repairs before submitting the ticket. This example assumes the caller has authorized every ID for withdrawal.
+
+```vela
+import db
+import orm
+import ormAsync
+import ormBatch
+import ormSearchBatch
+
+fn withdraw(database: string, ids: string) -> Result {
+    essays = orm.table(database, "essays")
+    visible = orm.where(essays, "state", "ready")
+    selected = orm.whereIn(essays, "id", ids)
+    edits = ormBatch.update(ormBatch.start(database), selected, "{\"state\":\"draft\"}")?
+    batch = ormSearchBatch.enqueue(edits, visible, "public_essays", "id, title", ids)?
+    return db.await(ormAsync.transaction(batch, 5000)?)
+}
+```
+
+Each group of up to 16 keys adds one upsert step and one result to the batch. The usual 64-step and 256 KiB limits apply. Use known IDs on the same database. The batch cannot infer generated keys. Failed steps roll back the edits and repairs together. After a timeout, check whether the transaction committed before resubmitting. All three helpers schedule immediate work for the same `drain` worker and preserve any active delivery lease.
+
+The [model search tests](../test_orm_search_models.py) cover scoped reads, stale hits, savepoints and bounded imports. The [batch tests](../test_orm_search_batch.py) cover cancellation, rollback and delivery after commit.
 
 ### Algolia and Typesense indexes
 
@@ -751,6 +799,29 @@ For [model futures](#asynchronous-model-queries), use `ormAsync.chunkById(query,
 To load relationships on each page, use `ormAsync.eagerChunkById(authors, books, 50, visit, 5000)?` or `ormAsync.eagerChunkByIdDesc` with the same arguments. Choose at most 128 parents per page. A failed relationship query stops the scan before the visitor receives that page.
 
 One deadline of 1–30,000 milliseconds covers the scan. The synchronous visitor counts against the deadline and runs to completion. A timeout cannot undo its writes. Use the same ID and size constraints as the synchronous scan. To cancel individual tickets directly, use `ormAsync.cursor` or `ormAsync.eagerCursor`.
+
+### Visit one model at a time
+
+Use `ormAsync.lazyById` to visit matching rows in ascending ID order. This example stops at the first unread item. The result is the number of visited rows as text, including the row that stopped the scan.
+
+```vela
+import json
+import orm
+import ormAsync
+
+fn untilUnread(database: string, reader: string) -> Result {
+    items = orm.where(orm.table(database, "items"), "reader_id", reader)
+    return ormAsync.lazyById(items, 50, fn[](path, row) {
+        return success(json.raw(row, "read_at")? != "null")
+    }, 5000)
+}
+```
+
+The visitor receives the database and one JSON object. Return `success(true)` to continue, `success(false)` to stop or `failure(message)` to propagate an error. Empty scans return `"0"`. Use `lazyByIdDesc` to start at the highest ID.
+
+Each scan buffers a page of 1–1,000 records and waits for its model ticket before calling the visitor. For relationships, use `ormAsync.eagerLazyById(authors, books, 50, visit, 5000)?` or `eagerLazyByIdDesc` with up to 128 parents per page. A failed relationship load stops the scan before any row from that page reaches the visitor.
+
+The same ID bounds and deadline apply as for [batch scans](#process-matching-rows-in-batches). Stopping skips the rest of the page and prevents another request. A synchronous visitor can run past the deadline. The scan checks time before and after each call and cannot undo completed writes. The caller still owns any independent tickets it created.
 
 ### Route model binding
 
