@@ -11,6 +11,7 @@ import socket
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -151,10 +152,30 @@ class Isolation(unittest.TestCase):
                 time.sleep(.01)
         self.fail("First Vela handler did not reach its gate")
 
+    def processes(self):
+        if sys.platform == "linux":
+            # BusyBox ps lacks the Darwin flags and can truncate the command.
+            executable = self.server.resolve()
+            for proc in Path("/proc").glob("[0-9]*"):
+                try:
+                    if (proc / "exe").readlink() != executable:
+                        continue
+                    status = (proc / "status").read_bytes().splitlines()
+                    parent = next(int(line.split()[1]) for line in status if line.startswith(b"PPid:"))
+                    cmd = (proc / "cmdline").read_bytes().rstrip(b"\0").replace(b"\0", b" ")
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue  # Other processes may exit while the directory is scanned.
+                yield int(proc.name), parent, cmd
+            return
+        rows = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "ppid=", "-o", "command="])
+        for row in rows.splitlines():
+            fields = row.split(None, 2)
+            if len(fields) == 3:
+                yield int(fields[0]), int(fields[1]), fields[2]
+
     def worker_pids(self):
-        processes = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "command="])
         target = b" --vela-handler " + os.fsencode(self.database)
-        return {int(line.split(None, 1)[0]) for line in processes.splitlines() if line.endswith(target)}
+        return {pid for pid, _, cmd in self.processes() if cmd.endswith(target)}
 
     def test_reuses_application_pid_and_replaces_it_after_a_trap(self):
         with self.serving(workers=1), ThreadPoolExecutor(1) as clients:
@@ -199,10 +220,9 @@ class Isolation(unittest.TestCase):
             initial = self.worker_pids()
             call = clients.submit(self.request, "/hold")
             with os.fdopen(self.hold_open(), "wb", buffering=0) as gate:
-                processes = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "ppid=", "-o", "command="])
                 target = os.fsencode(f"{self.server} 0 {self.database} 1 10000")
-                callbacks = [int(pid) for pid, parent, cmd in (line.split(None, 2) for line in processes.splitlines())
-                             if int(parent) == server.pid and cmd == target]
+                callbacks = [pid for pid, parent, cmd in self.processes()
+                             if parent == server.pid and cmd == target]
                 self.assertEqual(len(callbacks), 1)
                 os.kill(callbacks[0], signal.SIGKILL)
                 with self.assertRaises((ConnectionError, OSError)):
