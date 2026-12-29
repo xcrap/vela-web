@@ -5,7 +5,6 @@ from contextlib import closing
 from http.client import HTTPConnection
 import json
 import os
-from pathlib import Path
 import select
 import sqlite3
 import subprocess
@@ -17,8 +16,8 @@ from migrations import migrate
 import services
 from test_auth import ACCOUNT, APP, HERE, IDENTITY, AuthHarness
 from test_auth_factors import BASE, PASSWORD, totp
+from test_orm import postgres_bin
 
-PG = Path(os.environ.get("VELA_TEST_PGBIN", "/opt/homebrew/opt/libpq/bin"))
 SCHEMA = HERE / "starter/database/auth_postgres.sql"
 FIXTURE = 'import context\n' + APP.replace('    if request.path != "/session"', '''
     if request.path == "/limit" {
@@ -42,7 +41,7 @@ class SharedAuth(AuthHarness):
 
     @classmethod
     def psql(cls):
-        return [PG / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+        return [cls.pg_bin / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                 "-h", cls.app, "-U", "owner", "-d", "postgres"]
 
     @classmethod
@@ -54,19 +53,20 @@ class SharedAuth(AuthHarness):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.pg_bin = postgres_bin()
         cls.pg_env = {"PATH": "/usr/bin:/bin", "HOME": str(cls.app), "TMPDIR": str(cls.app)}
         cluster = cls.app / "pgdata"
-        subprocess.run([PG / "initdb", "-D", cluster, "-U", "owner", "--no-locale", "--encoding=UTF8",
+        subprocess.run([cls.pg_bin / "initdb", "-D", cluster, "-U", "owner", "--no-locale", "--encoding=UTF8",
                         "--auth-local=trust", "--auth-host=reject", "--no-sync"], cwd=cls.app, env=cls.pg_env,
                        check=True, timeout=30, stdout=subprocess.DEVNULL)
         with (cls.app / "postgres.log").open("wb") as stream:
-            pg = subprocess.Popen([PG / "postgres", "-D", cluster, "-k", cls.app, "-c", "listen_addresses=", "-F"],
+            pg = subprocess.Popen([cls.pg_bin / "postgres", "-D", cluster, "-k", cls.app, "-c", "listen_addresses=", "-F"],
                                   cwd=cls.app, env=cls.pg_env, stdout=stream, stderr=stream)
         cls.addClassCleanup(cls.stop_postgres, pg)
         for _ in range(150):
             if pg.poll() is not None:
                 raise RuntimeError((cls.app / "postgres.log").read_text())
-            if subprocess.run([PG / "pg_isready", "-h", cls.app, "-U", "owner", "-d", "postgres"],
+            if subprocess.run([cls.pg_bin / "pg_isready", "-h", cls.app, "-U", "owner", "-d", "postgres"],
                               cwd=cls.app, env=cls.pg_env, capture_output=True, timeout=5).returncode == 0:
                 break
             time.sleep(0.1)
