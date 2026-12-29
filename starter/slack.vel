@@ -1,0 +1,99 @@
+import json
+import services
+import sqlite
+
+// Keep a plain-text fallback for notifications and assistive readers.
+// The worker owns the destination, credentials and delivery policy.
+struct Message {
+    fallback: string
+    blocks: string
+    count: u64
+    problem: string
+}
+
+fn message(fallback: string) -> Message {
+    return Message(fallback, "", 0, "")
+}
+
+fn valid(value: string, limit: u64) -> bool {
+    if value == "" || value.len > limit { return false }
+    for c in value {
+        if c == 127 || (c < 32 && c != 9 && c != 10 && c != 13) { return false }
+    }
+    return true
+}
+
+fn reject(m: Message, reason: string) -> Message {
+    if m.problem != "" { return m }
+    next = m
+    next.problem = reason
+    return next
+}
+
+fn add(m: Message, block: string) -> Message {
+    if m.problem != "" { return m }
+    if m.count >= 50 { return reject(m, "Slack allows up to 50 blocks") }
+    blocks = m.blocks
+    if blocks.len + block.len > 262144 { return reject(m, "Slack message exceeds 256 KiB") }
+    next = m
+    if m.count > 0 { next.blocks = m.blocks + "," }
+    next.blocks = next.blocks + block
+    next.count = m.count + 1
+    return next
+}
+
+fn plain(value: string) -> string {
+    return "{\"type\":\"plain_text\",\"text\":" + json.quote(value) + "}"
+}
+
+fn header(m: Message, value: string) -> Message {
+    if !valid(value, 150) { return reject(m, "Slack header requires 1 to 150 bytes") }
+    return add(m, "{\"type\":\"header\",\"text\":" + plain(value) + "}")
+}
+
+fn section(m: Message, value: string) -> Message {
+    if !valid(value, 3000) { return reject(m, "Slack section requires 1 to 3000 bytes") }
+    return add(m, "{\"type\":\"section\",\"text\":" + plain(value) + "}")
+}
+
+fn fields(m: Message, values: stringVector) -> Message {
+    if values.len == 0 || values.len > 10 { return reject(m, "Slack requires 1 to 10 fields") }
+    items = stringVector()
+    for i in 0..values.len {
+        if !valid(values[i], 2000) { return reject(m, "Slack field requires 1 to 2000 bytes") }
+        push(mut items, plain(values[i]))
+    }
+    return add(m, "{\"type\":\"section\",\"fields\":[" + joinText(items, ",") + "]}")
+}
+
+fn context(m: Message, value: string) -> Message {
+    if !valid(value, 3000) { return reject(m, "Slack context requires 1 to 3000 bytes") }
+    return add(m, "{\"type\":\"context\",\"elements\":[" + plain(value) + "]}")
+}
+
+fn divider(m: Message) -> Message {
+    return add(m, "{\"type\":\"divider\"}")
+}
+
+fn envelope(m: Message) -> Result {
+    if m.problem != "" { return failure(m.problem) }
+    if !valid(m.fallback, 4000) { return failure("Slack fallback requires 1 to 4000 bytes") }
+    body = "{\"v\":1,\"text\":" + json.quote(m.fallback) + ",\"blocks\":[" + m.blocks + "]}"
+    if body.len > 262144 { return failure("Slack message exceeds 256 KiB") }
+    return success(body)
+}
+
+fn queue(database: string, m: Message) -> Result {
+    return queueOnce(database, m, "")
+}
+
+fn queueOnce(database: string, m: Message, operation: string) -> Result {
+    data = envelope(m)?
+    if services.serviceFake("notification") == 1 {
+        return services.serviceRecord("notification", "slack", "", data)
+    }
+    return sqlite.exec(database,
+        "INSERT INTO _vx_mail(channel,recipient,subject,body,operation) " +
+        "VALUES ('slack.v1','configured Slack','Slack',?,NULLIF(?,'')) ON CONFLICT(operation) DO NOTHING",
+        data, operation)
+}

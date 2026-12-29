@@ -204,6 +204,11 @@ static int runApplication(void) {
 
 int vw_server_main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--model-task") && getenv("VELA_MODEL_TASK")) {
+            signal(SIGALRM, SIG_DFL);
+            alarm(31);
+            return VWRunModelBatch();
+        }
         if (argc == 3 && (!strcmp(argv[1], "--database-console") || !strcmp(argv[1], "--sqlite-task"))) {
             if (!strcmp(argv[1], "--sqlite-task")) {
                 if (strstr(argv[2], "://")) return 2;

@@ -20,6 +20,7 @@ typedef struct {
 
 BOOL VWCloudKey(NSString *key);
 BOOL VWCloudConfig(NSDictionary *env);
+NSDictionary *VWCloudEncryption(NSDictionary *env);
 NSString *VWCloudEscape(NSString *value);
 long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
                      NSString *query, NSMutableDictionary *response);

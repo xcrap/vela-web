@@ -219,6 +219,7 @@ class Endpoint(BaseHTTPRequestHandler):
         if not self.check(body):
             return
         source, key = self.headers["x-amz-copy-source"], self.key()
+        self.server.copy_sse = self.headers["x-amz-server-side-encryption"]
         self.server.log.append(("COPY", key, source, self.headers["content-length"], self.headers["content-type"]))
         data = self.server.objects.get((source or "")[len("/fixture/"):])
         if data is None:
@@ -368,6 +369,11 @@ class CloudListing(unittest.TestCase):
     def test_invalid_arguments_send_nothing(self):
         self.assertEqual(self.run_app(), ["rejected"])
         self.assertEqual(self.server.log, [])
+
+    def test_copy_sets_destination_encryption(self):
+        self.env = dict(self.env, VELA_S3_SSE="aws:kms:dsse")
+        self.assertEqual(self.run_app("--copy", "docs/a", "docs/b"), ["docs/b"])
+        self.assertEqual(self.server.copy_sse, "aws:kms:dsse")
 
     def test_copy_and_move_inside_the_bucket(self):
         self.assertEqual(self.run_app("--copy", "docs/a", "docs/b"), ["docs/b"])

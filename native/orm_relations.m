@@ -37,7 +37,7 @@ static NSDictionary *fetchGroups(VWConnection *db, VWRelation *plan, NSDictionar
     NSMutableDictionary *groups = [NSMutableDictionary dictionary];
     NSUInteger remaining = branchLimit;
     NSUInteger batch = 128 - plan.filters.count;
-    for (NSString *model in sets) {
+    for (NSString *model in [sets.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
         groups[model] = byKey;
         NSArray *keys = [sets[model] array];

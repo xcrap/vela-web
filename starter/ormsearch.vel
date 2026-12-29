@@ -3,8 +3,8 @@ import orm
 
 // Supply an application-owned index name. Origins, index prefixes and
 // credentials never cross the Vela call boundary. VELA_SEARCH_PROVIDER selects
-// meilisearch (the default), algolia or typesense. Meilisearch and Algolia
-// writes return asynchronous task receipts. Typesense finishes before replying.
+// meilisearch (default), algolia, typesense or turbopuffer. Meilisearch and Algolia
+// writes return asynchronous task receipts. The other two finish inline.
 extern fn ormSearch(operation: string, index: string, value: string, offset: u64, limit: u64) -> Result
 extern fn ormSearchHosted(service: string, operation: string, index: string, value: string,
     offset: u64, limit: u64) -> Result
@@ -51,7 +51,7 @@ fn documentsError() -> string {
 }
 
 // Give a record the provider's text key and keep its original id. Algolia
-// stores objectID beside id. Typesense requires id itself to be text.
+// stores objectID beside id. Typesense and Turbopuffer use text for id.
 fn prepare(kind: string, row: string) -> Result<Entry> {
     if row[0] != '{' { return failure(documentsError()) }
     id = ""
@@ -66,7 +66,7 @@ fn prepare(kind: string, row: string) -> Result<Entry> {
         }
         if field == "id" {
             id = slice(row, start, end)?
-        } else {
+        } else if kind != "ranked" || field == "" || field[0] != '$' {
             push(mut members, slice(row, i, end)?)
         }
         i = json.skip(row, end)
@@ -81,7 +81,9 @@ fn prepare(kind: string, row: string) -> Result<Entry> {
     if !searchName(key) { return failure(documentsError()) }
     rest = joinText(members, ",")
     if rest != "" { rest = "," + rest }
-    if kind == "typesense" { return success(Entry(key, "{\"id\":" + json.quote(key) + rest + "}")) }
+    if kind == "typesense" || kind == "turbopuffer" || kind == "ranked" {
+        return success(Entry(key, "{\"id\":" + json.quote(key) + rest + "}"))
+    }
     return success(Entry(key, "{\"objectID\":" + json.quote(key) + ",\"id\":" + id + rest + "}"))
 }
 
@@ -163,6 +165,22 @@ fn imported(index: string, reply: string, size: u64) -> Result {
     return success(finished(index))
 }
 
+// Namespace writes complete inline. A patch can match fewer rows than
+// requested. Never claim the whole set was applied in that case.
+fn namespaceReceipt(index: string, reply: string, expected: u64, deleting: bool) -> Result {
+    jsonObject(reply)?
+    status = json.raw(reply, "status")
+    problem = json.raw(reply, "error")
+    count = json.raw(reply, "rows_affected")
+    if problem.ok || (status.ok && status.value != "\"OK\"") || !count.ok {
+        return failure("Invalid Turbopuffer response")
+    }
+    if count.value != text(expected) && !(deleting && count.value == "0") {
+        return failure("Unexpected Turbopuffer write count")
+    }
+    return success(finished(index))
+}
+
 fn submit(operation: string, index: string, documents: string) -> Result {
     kind = ormSearchProvider()?
     if kind == "meilisearch" { return ormSearch(operation, index, documents, 0, 0) }
@@ -170,6 +188,7 @@ fn submit(operation: string, index: string, documents: string) -> Result {
     prepared = documentBatch(kind, operation, documents)?
     reply = ormSearchHosted(kind, operation, index, prepared.body, 0, 0)?
     if kind == "algolia" { return receipt(index, reply) }
+    if kind == "turbopuffer" { return namespaceReceipt(index, reply, prepared.size, false) }
     return imported(index, reply, prepared.size)
 }
 
@@ -194,6 +213,7 @@ fn delete(index: string, id: string) -> Result {
     if !searchName(id) { return failure("Invalid search document ID") }
     reply = ormSearchHosted(kind, "delete", index, id, 0, 0)?
     if kind == "algolia" { return receipt(index, reply) }
+    if kind == "turbopuffer" { return namespaceReceipt(index, reply, 1, true) }
     // Typesense returns the removed record. Confirm its ID and discard the rest.
     removed = json.getString(jsonObject(reply)?, "id")
     if !removed.ok || removed.value != id { return failure("Invalid search delete response") }
@@ -224,6 +244,32 @@ fn stored(kind: string, hits: string, limit: u64) -> Result {
     return success("[" + joinText(records, ",") + "]")
 }
 
+// BM25 returns the highest ranked rows, without a separate total. Drop
+// provider score fields and the prefix preceding the requested page.
+fn rankedPage(reply: string, offset: u64, limit: u64) -> Result {
+    problem = json.raw(reply, "error")
+    rows = json.raw(reply, "rows")?
+    if problem.ok || rows[0] != '[' { return failure("Invalid Turbopuffer response") }
+    i = json.skip(rows, 1)
+    count = 0
+    hits = stringVector()
+    seen = dict()
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        if end == 0 || count == offset + limit { return failure("Invalid search hits") }
+        record = prepare("ranked", slice(rows, i, end)?)?
+        before = seen.len
+        internKey(mut seen, record.key)
+        if before == seen.len { return failure("Duplicate search hit") }
+        if count >= offset { push(mut hits, record.body) }
+        count = count + 1
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    return success("{\"hits\":[" + joinText(hits, ",") + "],\"offset\":" + text(offset) +
+        ",\"limit\":" + text(limit) + "}")
+}
+
 // Meilisearch returns its reply. Algolia and Typesense return hits, offset,
 // limit and the provider's total, without highlights or scores.
 fn page(index: string, query: string, offset: u64, limit: u64) -> Result {
@@ -234,6 +280,7 @@ fn page(index: string, query: string, offset: u64, limit: u64) -> Result {
         return failure("Invalid search query, limit or offset")
     }
     reply = jsonObject(ormSearchHosted(kind, "search", index, query, offset, limit)?)?
+    if kind == "turbopuffer" { return rankedPage(reply, offset, limit) }
     total = "nbHits"
     if kind == "typesense" {
         // multi_search reports a failed search inside a successful HTTP reply.
@@ -259,6 +306,7 @@ fn search(index: string, query: string, limit: u64) -> Result {
 fn task(index: string, uid: string) -> Result {
     kind = ormSearchProvider()?
     if kind == "meilisearch" { return ormSearch("task", index, uid, 0, 0) }
+    if kind == "turbopuffer" { return failure("Turbopuffer has no tasks") }
     if kind != "algolia" { return failure("Typesense applies writes before replying and has no tasks") }
     if !searchName(index) { return failure("Invalid search index") }
     if !wholeText(uid) { return failure("Invalid search task ID") }

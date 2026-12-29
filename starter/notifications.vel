@@ -6,7 +6,7 @@ import mail
 // Public. One notification. The key names this event across retries, so resend with the same key.
 // Channels is a comma list of distinct names from mail, sms, inbox and slack.
 // Scope both key and Recipient.id to the tenant when sharing a database.
-// Slack uses one operator webhook per deployment and deduplicates by key alone.
+// Slack uses one operator destination per deployment and deduplicates by key alone.
 struct Notice {
     key: string
     channels: string
@@ -193,7 +193,7 @@ fn deliver(database: string, mask: u64, to: Recipient, notice: Notice) -> Result
     return success(routed)
 }
 
-// Slack goes to the operator's webhook once per notice, regardless of recipient count.
+// Slack goes to the configured destination once per notice, regardless of recipient count.
 fn finish(database: string, mask: u64, mut rows: stringVector, notice: Notice) -> Result<u64> {
     if (mask & slackBit) != 0 { stage(mut rows, notice, "slack", "", "")? }
     commit(database, rows, notice)?

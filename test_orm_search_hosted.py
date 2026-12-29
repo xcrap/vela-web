@@ -1,4 +1,4 @@
-"""Local TLS fixtures for the Algolia and Typesense adapters with synthetic keys."""
+"""Local TLS fixtures for Algolia, Typesense and Turbopuffer with synthetic keys."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -33,6 +33,8 @@ fn run(op: string, index: string, input: string) -> Result {
     if op == "update" { return ormsearch.update(index, input) }
     if op == "bad-limit" { return ormsearch.search(index, input, 101) }
     if op == "bad-offset" { return ormsearch.page(index, input, 1000001, 1) }
+    if op == "last-page" { return ormsearch.page(index, input, 900, 100) }
+    if op == "past-end" { return ormsearch.page(index, input, 901, 100) }
     if op == "too-large" {
         body = "x"
         for i in 0..19 { body = body + body }
@@ -91,6 +93,8 @@ class Fixture(BaseHTTPRequestHandler):
             return self.send(400, {})
         if self.path.startswith("/1/indexes/"):
             return self.algolia(body)
+        if self.path.startswith("/v2/namespaces/"):
+            return self.turbopuffer(body)
         return self.typesense(body, lines)
 
     do_PUT = do_POST = do_DELETE = do_GET = handle_api
@@ -147,6 +151,36 @@ class Fixture(BaseHTTPRequestHandler):
         removed = self.path.rsplit("/", 1)[1]
         return self.send(200, {"id": "other" if removed == "mismatch" else removed, "secret": WRITE})
 
+    def turbopuffer(self, body):
+        search = self.path.endswith("/query")
+        if (self.command != "POST" or not isinstance(body, dict) or
+                self.headers.get("Authorization") != "Bearer " + (READ if search else WRITE) or
+                self.headers.get("Content-Type") != "application/json" or
+                "X-TYPESENSE-API-KEY" in self.headers or "X-Algolia-API-Key" in self.headers):
+            return self.send(401, {"message": "Unexpected credentials " + WRITE})
+        if search:
+            query = body["rank_by"][2]
+            rows = [{"id": key, "title": query, "$dist": score}
+                    for key, score in (("foo", 0.3), ("bar", 0.2), ("baz", 0.1))]
+            if query == "missing-id":
+                del rows[0]["id"]
+            if query == "duplicate-id":
+                rows[1]["id"] = rows[0]["id"]
+            if query == "error":
+                return self.send(200, {"rows": [], "error": READ})
+            if query == "wrong-rows":
+                return self.send(200, {"rows": {}, "detail": READ})
+            return self.results(query, {"hits": rows[:body["top_k"]]},
+                                lambda result: {"rows": result["hits"], "billing": {"detail": READ}})
+        rows = body.get("upsert_rows") or body.get("patch_rows") or body.get("deletes", [])
+        count = len(rows)
+        if self.path.endswith("/staging_bad"):
+            count = True
+        if self.path.endswith("/staging_partial") or rows == ["absent"]:
+            count -= 1
+        status = "failed" if self.path.endswith("/staging_failed") else "OK"
+        return self.send(200, {"status": status, "rows_affected": count, "billing": {"detail": WRITE}})
+
 
 class HostedSearch(unittest.TestCase):
     @classmethod
@@ -188,6 +222,10 @@ class HostedSearch(unittest.TestCase):
                           "VELA_TYPESENSE_CA": str(cert), "VELA_TYPESENSE_WRITE_KEY": WRITE,
                           "VELA_TYPESENSE_SEARCH_KEY": READ, "VELA_TYPESENSE_INDEX_PREFIX": "staging_",
                           "VELA_TYPESENSE_QUERY_BY": "title,summary"},
+            "turbopuffer": {"VELA_SEARCH_PROVIDER": "turbopuffer", "VELA_TURBOPUFFER_ENDPOINT": cls.origin,
+                            "VELA_TURBOPUFFER_CA": str(cert), "VELA_TURBOPUFFER_WRITE_KEY": WRITE,
+                            "VELA_TURBOPUFFER_SEARCH_KEY": READ, "VELA_TURBOPUFFER_INDEX_PREFIX": "staging_",
+                            "VELA_TURBOPUFFER_QUERY_BY": "title"},
         }
 
     def setUp(self):
@@ -260,9 +298,48 @@ class HostedSearch(unittest.TestCase):
         self.assertEqual(self.server.calls[0], ("POST", "/multi_search", {"searches": [search]}))
         self.assertEqual(len(self.server.calls), 2)
 
+    def test_turbopuffer_upsert_patch_and_idempotent_delete(self):
+        done = {"indexUid": "books", "status": "succeeded"}
+        self.assertEqual(self.invoke("turbopuffer", "publish", VELA_TURBOPUFFER_SEARCH_KEY=None), done)
+        updates = [{"id": 1, "title": "Atlantic"}, {"id": "ref_1", "title": "🌊"}]
+        self.assertEqual(self.invoke("turbopuffer", "update", json.dumps(updates)), done)
+        for key in ("ref_1", "absent"):
+            self.assertEqual(self.invoke("turbopuffer", "delete", key, VELA_TURBOPUFFER_QUERY_BY=None), done)
+        self.assertIn("no tasks", self.invoke("turbopuffer", "task", "1", ok=False))
+        target = "/v2/namespaces/staging_books"
+        schema = {"title": {"type": "string", "full_text_search": True}}
+        self.assertEqual(self.server.calls, [
+            ("POST", target, {"schema": schema, "upsert_rows": [{"id": "1", "title": "Ocean islands 🐋"}]}),
+            ("POST", target, {"schema": schema, "patch_rows": [dict(row, id=str(row["id"])) for row in updates]}),
+            ("POST", target, {"deletes": ["ref_1"]}),
+            ("POST", target, {"deletes": ["absent"]}),
+        ])
+
+    def test_turbopuffer_bm25_pagination(self):
+        result = self.invoke("turbopuffer", "page", QUERY, VELA_TURBOPUFFER_WRITE_KEY=None)
+        self.assertEqual(result, {"hits": [{"id": "bar", "title": QUERY}, {"id": "baz", "title": QUERY}],
+                                  "offset": 1, "limit": 2})
+        self.assertEqual(self.invoke("turbopuffer", "last-page", QUERY), {"hits": [], "offset": 900, "limit": 100})
+        self.invoke("turbopuffer", "past-end", QUERY, ok=False)
+        self.assertEqual(self.server.calls, [
+            ("POST", "/v2/namespaces/staging_books/query",
+             {"rank_by": ["title", "BM25", QUERY], "include_attributes": True, "top_k": count})
+            for count in (3, 1000)])
+
+    def test_turbopuffer_incomplete_receipts_and_invalid_rows(self):
+        self.invoke("turbopuffer", "update", '[{"id":1,"title":"A"},{"id":2,"title":"B"}]',
+                    index="partial", ok=False)
+        for index in ("bad", "failed"):
+            self.invoke("turbopuffer", "delete", "1", index=index, ok=False)
+        for query in ("missing-id", "wrong-rows", "error"):
+            self.invoke("turbopuffer", "search", query, ok=False)
+        self.invoke("turbopuffer", "page", "duplicate-id", ok=False)
+        self.assertEqual(len(self.server.calls), 7)
+
     def test_verified_tls_and_explicit_configuration(self):
         port = self.server.server_port
-        for provider, prefix in (("algolia", "VELA_ALGOLIA_"), ("typesense", "VELA_TYPESENSE_")):
+        for provider in self.providers:
+            prefix = "VELA_" + provider.upper() + "_"
             cases = [
                 ({prefix + "CA": None}, "Search transport failed"),
                 ({prefix + "ENDPOINT": f"https://localhost:{port}"}, "Search transport failed"),
@@ -279,9 +356,16 @@ class HostedSearch(unittest.TestCase):
             ]
             if provider == "algolia":
                 cases.append(({"VELA_ALGOLIA_APP_ID": "bad app"}, "VELA_ALGOLIA_APP_ID"))
-            else:
+            elif provider == "typesense":
                 cases += [({"VELA_TYPESENSE_QUERY_BY": None}, "VELA_TYPESENSE_QUERY_BY"),
                           ({"VELA_TYPESENSE_QUERY_BY": "title,"}, "VELA_TYPESENSE_QUERY_BY")]
+            else:
+                cases += [({prefix + "QUERY_BY": field}, prefix + "QUERY_BY")
+                          for field in (None, "id", "title,summary")]
+                cases += [({prefix + "ENDPOINT": None, prefix + "REGION": region}, prefix + "REGION")
+                          for region in (None, "region.example.test")]
+                self.assertIn(prefix + "QUERY_BY", self.invoke(provider, "publish", ok=False,
+                                                                VELA_TURBOPUFFER_QUERY_BY=None))
             for options, message in cases:
                 with self.subTest(provider=provider, options=options):
                     self.assertIn(message, self.invoke(provider, "search", "trusted", ok=False, **options))
@@ -294,7 +378,7 @@ class HostedSearch(unittest.TestCase):
         documents = ("[]", "false", '{"title":"x"}', '{"id":true}', '{"id":1.5}', '{"id":-1}', '{"id":""}',
                      '{"id":"a/"}', '[{"id":1},{"id":"1"}]', '{"id":1,"id":2}', '[{"id":1},2]',
                      '{"id":12345678901234567}', json.dumps([{"id": i} for i in range(101)]))
-        for provider in ("algolia", "typesense"):
+        for provider in self.providers:
             for op, value in (("bad-limit", ""), ("bad-offset", ""), ("too-large", ""), ("search", "x" * 4097),
                               ("delete", ""), ("delete", "../x"), ("delete", "x%2Fy")):
                 with self.subTest(provider=provider, op=op, value=value[:12]):
@@ -309,11 +393,15 @@ class HostedSearch(unittest.TestCase):
         for uid in ("001", "1/other", "12345678901234567", ""):
             self.invoke("algolia", "task", uid, ok=False)
         self.invoke("algolia", "update", '{"id":1,"objectID":"2"}', ok=False)
+        self.invoke("turbopuffer", "search", "", ok=False)
+        self.invoke("turbopuffer", "publish", VELA_TURBOPUFFER_QUERY_BY="summary", ok=False)
+        self.invoke("turbopuffer", "update", '{"id":1,"title":9}', ok=False)
+        self.invoke("turbopuffer", "update", '{"id":1,"$dist":1}', ok=False)
         self.assertEqual(self.server.calls, [])
 
     def test_invalid_responses_omit_provider_text(self):
         queries = ("secret", "redirect", "malformed", "wrong-hit", "too-many", "large", "advertised")
-        for provider in ("algolia", "typesense"):
+        for provider in self.providers:
             for query in queries:
                 with self.subTest(provider=provider, query=query):
                     self.invoke(provider, "search", query, ok=False)
@@ -321,6 +409,7 @@ class HostedSearch(unittest.TestCase):
         self.invoke("algolia", "task", "8", ok=False)
         self.assertEqual([path for _, path, _ in self.server.calls],
                          ["/1/indexes/staging_books/query"] * 7 + ["/multi_search"] * 7 +
+                         ["/v2/namespaces/staging_books/query"] * 7 +
                          ["/1/indexes/staging_bad/1", "/1/indexes/staging_books/task/8"])
 
 

@@ -22,9 +22,11 @@ Run `./vela web migrate APP` before restarting web and queue workers. Applicatio
 
 ## Work with the framework
 
+- [Query models concurrently](docs/database.md#asynchronous-model-queries), [commit a batch atomically](docs/database.md#atomic-model-batches) or [verify five local providers](docs/services.md#verify-local-providers).
 - [Read two independent queries concurrently](docs/database.md#database-futures) or [update a target from a filtered source](docs/database.md#update-from-another-table).
 - [Validate a form before submission](docs/http.md#nested-forms-and-live-validation), [stream a JSON array](docs/http.md#stream-a-json-array) and [refresh a live prop](docs/frontend.md#live-props).
 - [Schedule a calendar job](docs/services.md#calendar-jobs), [recover a dead-letter queue](docs/services.md#recovering-failed-sqs-jobs) and [forward stored spans](docs/logging.md#durable-trace-outbox).
+- [Send Slack blocks](docs/services.md#slack-notifications), [queue a Resend template](docs/services.md#published-resend-templates), [configure S3 encryption](docs/cloud.md#server-side-encryption) or [use Gemini images](docs/services.md#generate-an-image-with-gemini).
 - [Rank vector search results](docs/database.md#rank-stored-embeddings), [group Redis commands](docs/services.md#redis-data-structures) or [repeat an isolated command](docs/development.md#run-a-recurring-command).
 - [Publish an immutable provider version](docs/registry.md#publish-a-registry) or [delegate a bounded AI task](docs/services.md#agent-steps-and-delegation).
 

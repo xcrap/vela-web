@@ -1,0 +1,61 @@
+import cloud
+import json
+
+fn main() {
+    op = arg(1)
+    note = "docs/note.txt"
+    copy = "docs/copy.txt"
+    moved = "docs/moved.txt"
+    binary = "docs/upload.bin"
+    archive = "docs/archive.bin"
+    if op == "read" { print(cloud.get(note)?) }
+    if op == "write" {
+        if cloud.exists(note)? != "false" { fail("Unexpected existing object") }
+        cloud.put(note, "Café 🌋")?
+        if cloud.get(note)? != "Café 🌋" { fail("Text mismatch") }
+        print(cloud.metadata(note)?)
+    }
+    if op == "copy" {
+        cloud.copyFile(note, copy)?
+        cloud.moveFile(copy, moved)?
+        if cloud.exists(copy)? != "false" { fail("Move left a source object") }
+        if cloud.get(moved)? != cloud.get(note)? { fail("Copy mismatch") }
+    }
+    if op == "upload" { print(cloud.temporaryUploadUrlWithType(binary, "application/octet-stream", 120)?) }
+    if op == "download" { print(cloud.temporaryUrl(binary, 120)?) }
+    if op == "multipart" {
+        upload = cloud.initiate(archive)?
+        first = heap(5242880)
+        for i in 0..5242880 { first[i] = 65 }
+        end = [0, 254, 17, 255]
+        a = cloud.putPart(archive, upload, 1, first)?
+        b = cloud.putPart(archive, upload, 2, end)?
+        cloud.complete(archive, upload, "[" + a + "," + b + "]")?
+        if cloud.size(archive)? != "5242884" { fail("Incorrect multipart size") }
+        output = bytes(6)
+        if cloud.fetchRange(archive, 5242878, mut output)? != "6" { fail("Short multipart range") }
+        if output[0] != 65 || output[1] != 65 { fail("Incorrect first part") }
+        for i in 0..4 {
+            if output[i + 2] != end[i] { fail("Incorrect last part") }
+        }
+        cloud.abortUpload("cancel.bin", cloud.initiate("cancel.bin")?)?
+        if cloud.exists("cancel.bin")? != "false" { fail("Abort left an object") }
+    }
+    if op == "list" {
+        token = ""
+        for i in 0..4 {
+            page = cloud.listAll("docs/", token, 2)?
+            print(page)
+            token = json.getString(page, "next")?
+            if token == "" { return }
+        }
+        fail("Too many listing pages")
+    }
+    if op == "cleanup" {
+        cloud.delete(note)?
+        cloud.delete(moved)?
+        cloud.delete(binary)?
+        cloud.delete(archive)?
+        print(cloud.listAll("", "", 10)?)
+    }
+}

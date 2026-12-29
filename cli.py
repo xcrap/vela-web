@@ -39,8 +39,10 @@ def arguments():
         import frontend
         import api_tools
         import suite
+        from integrations import verify
         api_tools.add_commands(commands)
         suite.add_commands(commands)
+        verify.add_commands(commands)
         import generate
         new = commands.add_parser("new", aliases=["scaffold"], help="create a notes app in a new directory")
         new.add_argument("app", type=Path)
@@ -147,6 +149,10 @@ def list_routes(args, app, program):
 def main():
     args = arguments()
     if snapshots.dispatch(args) or trace_outbox.dispatch(args):
+        return
+    if not PACKAGED and args.command == "providers:verify":
+        from integrations import verify
+        verify.run(args.providers)
         return
     if args.command in ("new", "scaffold"):
         scaffold(args.app.absolute(), args.typed)
@@ -331,7 +337,7 @@ if __name__ == "__main__":
             from portable import main
         main()
     except KeyboardInterrupt:
-        if any(command in snapshots.COMMANDS for command in sys.argv[1:3]):
+        if any(command in snapshots.COMMANDS or command == "providers:verify" for command in sys.argv[1:3]):
             sys.exit(130)
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)

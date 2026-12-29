@@ -25,10 +25,8 @@ NSString *vwBind(NSMutableArray *values, id value, BOOL postgres) {
     return postgres ? [NSString stringWithFormat:@"$%lu", (unsigned long)values.count] : @"?";
 }
 
-static id execute(NSString *database, NSString *model, NSString *op, NSString *filters,
-                  NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
-    VWConnection *connection = vwConnect(database, error);
-    if (!connection) return nil;
+id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString *filters,
+              NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
     BOOL postgres = connection.postgres, mysql = connection.mysql;
     if ([@[@"begin", @"commit", @"rollback"] containsObject:op])
         return [connection transaction:op error:error] ? @0 : nil;
@@ -68,7 +66,7 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     if (!read && (order.length || page || size || (insert && pairs.count)))
         return vwDatabaseError(error, @"Invalid filters, order or page on a write");
     BOOL observed = !read && [connection.observed containsObject:model];
-    if (observed && connection.events.count >= 1024)
+    if (observed && connection.events.count + connection.reservedEvents >= 1024)
         return vwDatabaseError(error, @"Drain pending model events before writing");
     if (joined) {
         id result = vwUpdateFrom(connection, model, pairs, vwParse(fields), op, error);
@@ -224,7 +222,8 @@ vx_result vx_ext_ormRun(const char *database, const char *model, const char *op,
                          const char *order, uint64_t page, uint64_t size, const char *fields) {
     @autoreleasepool {
         NSString *error;
-        id value = execute(@(database), @(model), @(op), @(filters), @(order), page, size, @(fields), &error);
+        VWConnection *db = vwConnect(@(database), &error);
+        id value = db ? vwRunModel(db, @(model), @(op), @(filters), @(order), page, size, @(fields), &error) : nil;
         return vwDatabaseResult(value, error);
     }
 }

@@ -69,13 +69,92 @@ fn renameNote(database: string, id: string, title: string) -> Result {
 | `db.pending()` and `db.live(task)` | Count outstanding tickets, including completed results, or check a single ticket. |
 | `db.cancel(task)?` | Discard the result, stop local work and close the connection. A committed write may already have taken effect. |
 
-Each operation owns a separate session. Two reads can see different snapshots. Use a regular ORM transaction for changes that must commit together. Settle all futures before opening a transaction. The framework rejects futures inside a transaction.
+Each operation owns a separate session. Two reads can see different snapshots. Use an [atomic model batch](#atomic-model-batches) or a regular ORM transaction for changes that must commit together. Settle all futures before opening a transaction. The framework rejects futures inside a transaction.
 
 Use trusted read statements with `db.query` and `db.map`. SQLite checks the prepared statement. PostgreSQL, MySQL and MariaDB start read sessions with read-only transactions by default. Keep normal database permissions in place. Use `db.execute` for changes.
 
 Each request can hold eight tickets. Each statement accepts a deadline of 1–30,000 milliseconds. The request deadline still applies. Results are limited to 10,000 rows and 4 MiB. Consume or cancel every ticket. Outstanding work is discarded on exit, including when a worker handles another request. A timeout never triggers an automatic retry.
 
 PostgreSQL uses [libpq asynchronous commands](https://www.postgresql.org/docs/17/libpq-async.html). MySQL and MariaDB use Connector/C prepared statements with start and continue calls. Use a local socket or configure name resolution separately if DNS latency matters. SQLite runs a single statement in an isolated process and reports through a nonblocking socket. It requires a file database. The regular ORM continues to use its existing synchronous connections. [Driver tests](../test_database_futures.py) exercise cancellation, deadlines, nulls, concurrent requests and recovery.
+
+### Asynchronous model queries
+
+Build a query with [orm](../starter/orm.vel). Call a terminal operation on [ormAsync](../starter/ormAsync.vel) with the same arguments and a deadline in milliseconds. It returns a `db.Future`. Check submission with `?` and check completion with `db.await`, `db.both` or the [reactor](#use-the-vela-reactor). A submission can fail before a ticket exists. If a second submission fails, cancel the first.
+
+```vela
+import db
+import orm
+import ormAsync
+
+fn summary(path: string) -> Result {
+    notes = orm.table(path, "notes")
+    top = orm.page(notes, 1, 5)
+    page = ormAsync.all(top, 1500)?
+    total = ormAsync.count(notes, 1500)
+    if !total.ok {
+        db.cancel(page)?
+        return failure(total.error)
+    }
+    rows = db.both(page, total.value)?
+    return success(
+        "[" + rows.left + "," +
+        rows.right + "]"
+    )
+}
+```
+
+The response is a pair such as `[[{"id":1,"title":"Pico"}],1]`. The two reads can see different snapshots. Use `ormAsync.paginate` for the usual pagination envelope. It runs the page and count as successive reads under a single deadline. Use `simplePaginate` to omit the count.
+
+| Operation | How it runs |
+| --- | --- |
+| `all`, `select`, `firstOrFail`, `pluck`, `find`, `exists`, aggregates and grouped queries | The ordinary query builder validates the model and binds its filters. A missing required row fails at completion. |
+| Joins, unions, cursor pages, `eager`, `eagerOne`, `eagerCursor` and `load` | The ticket advances through the required statements. Each completed query supplies rows to the next step. |
+| `insert`, `insertMany`, `upsert`, `update`, `updateFrom`, `increment`, `delete` and related inserts | One statement per ticket. Observe a model before submission and drain its events after completion. |
+| `firstOrCreate`, `updateOrCreate`, pivot operations and transaction batches | One isolated worker keeps the connection and any locks for the life of the transaction. |
+
+For a relationship, pass the same descriptor you would pass to `orm.eager`.
+
+```vela
+import db
+import orm
+import ormAsync
+
+fn bookshelf(path: string) -> Result {
+    authors = orm.table(path, "authors")
+    books = orm.children("books", "author_id")
+    page = ormAsync.eagerCursor(authors, books, "", 20, 2000)?
+    return db.await(page)
+}
+```
+
+The eight-ticket limit includes SQL and model futures together. `db.both` expects exactly two live, unwatched tickets. A model ticket allows up to 64 statements and 4 MiB of combined statement results. Relationship limits still apply. The framework uses the same [driver tests](../test_database_futures.py) and [model tests](../test_orm_async.py) on SQLite, PostgreSQL, MariaDB and MySQL. SQLite needs a file.
+
+### Atomic model batches
+
+Use [ormBatch](../starter/ormBatch.vel) when several changes must succeed together. Each call returns an updated batch. Submit it once with `ormAsync.transaction`. This example checks that the counter exists, increments it and returns the final row. A missing counter rolls back the batch.
+
+```vela
+import db
+import orm
+import ormAsync
+import ormBatch
+
+fn recordVisit(path: string, id: string) -> Result {
+    counter = orm.where(orm.table(path, "counters"), "id", id)
+    steps = ormBatch.start(path)
+    steps = ormBatch.firstOrFail(steps, counter)?
+    steps = ormBatch.increment(steps, counter, "visits", 1)?
+    steps = ormBatch.firstOrFail(steps, counter)?
+    task = ormAsync.transaction(steps, 2000)?
+    return db.await(task)
+}
+```
+
+The result is a JSON array in step order. Use `ormBatch.forUpdate` for row locks on a server database. Other steps include `all`, `count`, `first`, `insert`, `insertMany`, `upsert`, `update`, `delete`, lookup writes and pivot changes. For logic that branches on an intermediate result, use the regular `orm.transaction` callback. Settle independent tickets first.
+
+One batch accepts 1–64 steps on a single database, up to 256 KiB of encoded commands and 4 MiB of response including events and statistics. The parent communicates with a fresh process over a private socket. The child checks the deadline before starting, between steps and before requesting commit. It uses the parent’s production setting and explicit `PGSSLROOTCERT` path. Supply the connection URL through trusted configuration. Batch workers do not inherit arbitrary application variables.
+
+Failed steps roll back together. Observers receive events only from successful batches. An expired or cancelled ticket cannot undo a write already committed by the server. Check the stored state before retrying an operation with external effects. [Transaction tests](../test_orm_batch.py) cover conflicts, an expired lock wait, observer capacity and pivot changes.
 
 ### Run a bounded set of reads
 
@@ -99,7 +178,7 @@ Settle pending tickets first. Choose a concurrency limit from 1 to 8. A failed s
 
 ### Use the Vela reactor
 
-This optional integration needs a compiler and runtime with `VX_NET_WATCH_FD`, including the Vela 0.8 development revision `2642339`. Copy [dbReactor.vel](../reactor/dbReactor.vel) alongside `db.vel` in the app. The Vela 0.7 starter uses the database API above without this module.
+This optional integration needs a compiler and runtime with `VX_NET_WATCH_FD` and `net.id`, tested at Vela 0.8 development revision `46e886e`. Copy [dbReactor.vel](../reactor/dbReactor.vel) alongside `db.vel` in the app. The Vela 0.7 starter uses the database API above without this module.
 
 ```vela
 import db
@@ -119,7 +198,7 @@ fn loadNotes(database: string) -> Result {
 
 A watch registers a readiness-only duplicate of the driver socket for one event. The driver owns all I/O. It uses the ticket ID as the reactor key. Reserve keys at or above 2⁴⁸ for the database across all reactors in the request. After each event for that key, check readiness and register again if necessary. The connector may have changed sockets. The same reactor can also process timers or independent tasks.
 
-Use `dbReactor.cancel(mut q, task)?` with the **original reactor** before dropping an active watch. The runtime identifies a registration by its key within a reactor. It cannot verify that you passed the original reactor. Reusing the same key on a second reactor could cancel the wrong registration. With no other work to schedule, `dbReactor.await(task)?` runs the watch loop for you. These APIs use ordinary Vela functions. They do not require new language keywords.
+Use `dbReactor.cancel(mut q, task)?` with the **original reactor** before dropping an active watch. The adapter checks `net.id(q)` before cancellation. A second reactor with a matching key keeps its own timer or socket registration. With no other work to schedule, `dbReactor.await(task)?` runs the watch loop for you. In the [model example](#asynchronous-model-queries), import `dbReactor` and use `dbReactor.both(page, total.value)?`. It advances two tickets on one private reactor, rearming each driver independently. A failed operation cancels its sibling. Both APIs use ordinary Vela functions.
 
 ## Migrations and seeds
 
@@ -430,7 +509,7 @@ Success returns the number of submitted rows, including unchanged matches. An ob
 
 ### Meilisearch-compatible indexes
 
-[ormsearch.vel](../starter/ormsearch.vel) talks to an optional external search service. Leave `VELA_SEARCH_PROVIDER` unset for Meilisearch or select `meilisearch`, [`algolia` or `typesense`](#algolia-and-typesense-indexes) explicitly. An empty or unknown value fails before a request. Configure the worker process with an existing index whose primary key is `id`. Supply [scoped API keys](https://www.meilisearch.com/docs/reference/api/authorization) from the environment. Keep the master key out of the web process.
+[ormsearch.vel](../starter/ormsearch.vel) talks to an optional external search service. Leave `VELA_SEARCH_PROVIDER` unset for Meilisearch or select `meilisearch`, [`algolia` or `typesense`](#algolia-and-typesense-indexes) or [`turbopuffer`](#turbopuffer-full-text-search) explicitly. An empty or unknown value fails before a request. Configure the worker process with an existing index whose primary key is `id`. Supply [scoped API keys](https://www.meilisearch.com/docs/reference/api/authorization) from the environment. Keep the master key out of the web process.
 
 | Variable | Purpose |
 | --- | --- |
@@ -512,6 +591,37 @@ Write documents as for Meilisearch. Integer IDs must be non-negative and have at
 Algolia write receipts contain `taskUid`, `indexUid` and `status: "enqueued"`. Typesense receipts contain `indexUid` and `status: "succeeded"`, with no `taskUid`. In both cases, `indexUid` is the application's name without the prefix. A Typesense import can store some documents and reject others. The call then fails with the rejected count and omits the provider's messages. Fix the data and send the whole page again. Both import actions are idempotent.
 
 Searches return `{"hits":[...],"offset":n,"limit":n,"total":n}`. `total` comes from Algolia's `nbHits` or Typesense's `found`. Each hit is a stored record. Algolia records include `objectID`. Typesense hits are unwrapped from `document`, so highlights, scores and request parameters are dropped. Algolia stops at its `paginationLimitedTo` index setting, which defaults to 1,000 hits. The body, reply, timeout, redirect and proxy limits match the Meilisearch adapter.
+
+### Turbopuffer full-text search
+
+Set `VELA_SEARCH_PROVIDER=turbopuffer` for [BM25 full-text queries](https://turbopuffer.com/docs/fts). The worker maps each index to a namespace. Use a separate namespace for each visibility scope and project only public fields.
+
+```sh
+export VELA_SEARCH_PROVIDER=turbopuffer
+export VELA_TURBOPUFFER_REGION=aws-us-west-2
+export VELA_TURBOPUFFER_QUERY_BY=title
+export VELA_TURBOPUFFER_INDEX_PREFIX=public_
+```
+
+Supply `VELA_TURBOPUFFER_WRITE_KEY` for writes and `VELA_TURBOPUFFER_SEARCH_KEY` for queries. Only the key for the requested operation is required. If both are present they must differ. An explicit `VELA_TURBOPUFFER_ENDPOINT` HTTPS origin overrides the region. Use `VELA_TURBOPUFFER_CA` for an absolute path to a private CA bundle.
+
+```vela
+import orm
+import ormsearch
+
+fn publishBooks(database: string) -> Result {
+    books = orm.where(orm.table(database, "books"), "state", "public")
+    return ormsearch.indexPage(orm.page(books, 1, 50), "books", "id, title")
+}
+
+fn findBooks(words: string) -> Result {
+    return ormsearch.page("books", words, 0, 20)
+}
+```
+
+Call `indexPage` on a nonempty page after the SQL transaction commits. The adapter sends a [namespace write](https://turbopuffer.com/docs/write) with a schema for one string field. `replace` and `indexPage` use `upsert_rows`, convert IDs to strings and require that field. `update` uses `patch_rows` for existing rows. If fewer rows change than requested the call fails. Some rows may already have changed. `delete` accepts an already absent ID. Successful writes report `succeeded` immediately.
+
+A [query](https://turbopuffer.com/docs/query) requests the top `offset + limit` matches and returns `hits`, `offset` and `limit`. The adapter removes score metadata. It has no total count. Use 1–100 results per page and keep the sum at or below 1,000. The [local HTTPS tests](../test_orm_search_hosted.py) check payloads, key selection and response handling.
 
 ### Numbered pagination
 

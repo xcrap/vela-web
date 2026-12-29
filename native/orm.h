@@ -16,6 +16,7 @@
 @property BOOL typedRows;
 @property unsigned depth;
 @property uint64_t statements;
+@property NSUInteger reservedEvents;
 @property(strong) NSMutableDictionary *lookups;
 @property(strong) NSMutableSet<NSString *> *observed;
 @property(strong) NSMutableArray<NSDictionary *> *events;
@@ -59,6 +60,8 @@ static inline id vwScalar(NSString *s, BOOL integer, BOOL real) {
 NSString *vwIdentifier(id name, BOOL mysql);
 NSString *vwBind(NSMutableArray *values, id value, BOOL postgres);
 id vwParse(NSString *text);
+id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString *filters,
+              NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error);
 id vwInsertRows(VWConnection *connection, NSString *table, NSArray *rows, NSString **error);
 id vwUpsert(VWConnection *connection, NSString *table, NSArray *args, NSString **error);
 id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutableArray *clauses,
@@ -67,3 +70,7 @@ id vwWatch(VWConnection *connection, NSString *op, NSString *model, NSString **e
 id vwMutation(VWConnection *connection, NSString *op, NSString *model, id fields, NSArray *filters, id result);
 NSArray *vwPivot(NSString *definition);
 NSArray *vwLoad(VWConnection *connection, NSArray *rows, NSString *name, NSArray *relation, NSString **error);
+
+id vwRunLink(VWConnection *db, NSString *table, NSString *key, NSString *definition,
+             NSString *op, NSString *keys, NSString **error);
+void vwMergeStats(NSDictionary *summary);

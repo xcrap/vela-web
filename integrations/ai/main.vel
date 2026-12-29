@@ -1,0 +1,51 @@
+import ai
+import embeddings
+import json
+import orm
+import ormVector
+
+fn emit(token: string) -> Result {
+    print(json.quote(token))
+    return success("")
+}
+
+fn generate() -> Result {
+    prompt = "What is the capital of France? Reply with only the city name."
+    controls = "{\"temperature\":0,\"maxTokens\":64}"
+    answer = ai.promptUsing("openai", "local", prompt, controls)?
+    print(json.quote(answer))
+    schema = "{\"type\":\"object\",\"properties\":{\"shape\":{\"type\":\"string\",\"enum\":[\"circle\",\"square\"]}}," +
+        "\"required\":[\"shape\"],\"additionalProperties\":false}"
+    item = ai.structuredWith("openai", "local", "Choose a shape for a blue sticker.", schema)?
+    print(json.quote(json.getString(item, "shape")?))
+    return ai.streamUsing("openai", "local", prompt, controls, emit)
+}
+
+fn retrieve(database: string) -> Result {
+    topic = "A green bicycle beside the red barn."
+    target = ai.embedWith("openai", "local", topic)?
+    words = array(4096)
+    print(embeddings.read(target, mut words)?)
+
+    passages = stringVector()
+    push(mut passages, "An orchestra performs a violin concerto.")
+    push(mut passages, topic)
+    vectors = stringVector()
+    count = embeddings.batch("openai", "local", passages, mut vectors)?
+    if count != 2 { return failure("Expected two vectors") }
+
+    orm.schema(database, "CREATE TABLE passages (id INTEGER PRIMARY KEY, embedding TEXT NOT NULL)")?
+    documents = "[{\"id\":1,\"embedding\":" + json.quote(vectors[0]) +
+        "},{\"id\":2,\"embedding\":" + json.quote(vectors[1]) + "}]"
+    orm.insertMany(database, "passages", documents)?
+    scope = orm.table(database, "passages")
+    return ormVector.nearest(scope, "embedding", target, "id", ormVector.Options(2, 2, -1.0))
+}
+
+fn main() {
+    if arg(1) == "generate" {
+        generate()?
+    } else {
+        print(retrieve(arg(2))?)
+    }
+}

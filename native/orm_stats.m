@@ -55,6 +55,18 @@ void vwRecordQuery(VWConnection *db, BOOL read, BOOL failed, uint64_t elapsed,
     pattern.nanos += elapsed;
 }
 
+void vwMergeStats(NSDictionary *summary) {
+    NSMutableDictionary *thread = NSThread.currentThread.threadDictionary;
+    VWQueryStats *stats = thread[statsKey];
+    if (!stats) thread[statsKey] = stats = [VWQueryStats new];
+    stats.reads += [summary[@"reads"] unsignedLongLongValue];
+    stats.writes += [summary[@"writes"] unsignedLongLongValue];
+    stats.failed += [summary[@"failed"] unsignedLongLongValue];
+    stats.nanos += [summary[@"elapsed_us"] unsignedLongLongValue] * 1000;
+    // The isolated session reports totals, never its individual SQL shapes.
+    if ([summary[@"truncated"] boolValue] || [summary[@"n_plus_one"] unsignedLongLongValue]) stats.truncated = YES;
+}
+
 NSDictionary *VWDatabaseStats(void) {
     VWQueryStats *stats = NSThread.currentThread.threadDictionary[statsKey];
     NSMutableArray *warnings = [NSMutableArray array];

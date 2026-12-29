@@ -146,6 +146,7 @@ def verify(request, body):
         required.add("content-type")
     if temporary:
         required.add("x-amz-security-token")
+    required.update(key.lower() for key in headers if key.lower().startswith("x-amz-server-side-encryption"))
     require(required <= set(signed), "Missing signed header")
     canonical_headers = "".join(f"{key}:{headers[key].strip()}\n" for key in signed)
     parsed = urlsplit(request.path)
@@ -214,6 +215,8 @@ class Fixture(BaseHTTPRequestHandler):
     def serve(self):
         body = self.rfile.read(int(self.headers.get("content-length", "0")))
         self.server.paths.append(self.path)
+        self.server.encryption.append((self.command, self.path,
+            {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-server-side-encryption")}))
         try:
             verify(self, body)
         except Exception as exc:
@@ -277,6 +280,7 @@ class Cloud(unittest.TestCase):
         self.server.paths = []
         self.server.errors = []
         self.server.transfers = []
+        self.server.encryption = []
 
     def invoke(self, *args, ok=False, **options):
         result = subprocess.run([self.exe, *args], env=dict(self.env, **options), cwd=self.base,
@@ -290,6 +294,32 @@ class Cloud(unittest.TestCase):
         self.assertEqual(self.invoke(ok=True).splitlines(),
                          ["false", "private/note.txt", "true", "Café 🐋", "private/note.txt", "false"])
         self.assertEqual(self.server.objects, {"/fixture/blob": bytes([0, 254, 17, 255]), "/fixture/empty": b""})
+
+    def test_encryption_headers_only_on_destination_writes(self):
+        self.invoke(ok=True, VELA_S3_SSE="AES256")
+        fields = {"x-amz-server-side-encryption": "AES256"}
+        self.assertEqual(sum(method == "PUT" for method, _, _ in self.server.encryption), 3)
+        for method, path, headers in self.server.encryption:
+            self.assertEqual(headers, fields if method == "PUT" else {}, (method, path))
+
+    def test_multipart_encryption_only_on_initiation(self):
+        self.invoke("--multipart", "reports/a", ok=True, VELA_S3_SSE="aws:kms",
+                    VELA_S3_KMS_KEY_ID="alias/archive", VELA_S3_BUCKET_KEY_ENABLED="true")
+        self.assertEqual([method for method, _, _ in self.server.encryption],
+                         ["POST", "PUT", "PUT", "POST", "HEAD"])
+        self.assertEqual([headers for _, _, headers in self.server.encryption], [
+            {"x-amz-server-side-encryption": "aws:kms",
+             "x-amz-server-side-encryption-aws-kms-key-id": "alias/archive",
+             "x-amz-server-side-encryption-bucket-key-enabled": "true"}, {}, {}, {}, {}])
+
+    def test_invalid_encryption_is_rejected_locally(self):
+        for args in ({"VELA_S3_SSE": "unknown"}, {"VELA_S3_KMS_KEY_ID": "alias/name"},
+                     {"VELA_S3_SSE": "AES256", "VELA_S3_KMS_KEY_ID": "alias/name"},
+                     {"VELA_S3_SSE": "aws:kms", "VELA_S3_KMS_KEY_ID": "bad\nname"},
+                     {"VELA_S3_SSE": "aws:kms", "VELA_S3_BUCKET_KEY_ENABLED": "yes"},
+                     {"VELA_S3_SSE": "aws:kms:dsse", "VELA_S3_BUCKET_KEY_ENABLED": "true"}):
+            self.assertIn("Invalid VELA_S3", self.invoke("test", **args))
+        self.assertEqual(self.server.paths, [])
 
     def test_credentials_without_token(self):
         self.server.objects["/fixture/long-term"] = b"ok"

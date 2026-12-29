@@ -1,0 +1,39 @@
+import aiProviders
+import json
+import media
+
+extern fn mediaGeminiImage(model: string, payload: string) -> Result
+
+// Empty fields keep the model defaults. Only image-capable Gemini models
+// accept these options. The result shares media.image's Image type.
+struct GeminiOptions {
+    aspectRatio: string
+    imageSize: string
+    background: string
+}
+
+fn geminiOptions() -> GeminiOptions {
+    return GeminiOptions("", "", "")
+}
+
+fn generate(provider: string, model: string, prompt: string) -> Result<media.Image> {
+    if provider == "openai" { return media.image(model, prompt) }
+    if provider == "gemini" { return geminiWith(model, prompt, geminiOptions()) }
+    return failure("image generation requires openai or gemini")
+}
+
+fn geminiWith(model: string, prompt: string, options: GeminiOptions) -> Result<media.Image> {
+    if !aiProviders.valid("gemini", model) { return failure("invalid Gemini image model") }
+    if prompt == "" || prompt.len > 32000 { return failure("expected an image prompt of 1 to 32000 bytes") }
+    config = media.choice("aspectRatio", "aspect ratio", options.aspectRatio,
+        "1:1,1:4,4:1,1:8,8:1,2:3,3:2,3:4,4:3,4:5,5:4,9:16,16:9,21:9")?
+    config = config + media.choice("imageSize", "image size", options.imageSize, "512,1K,2K,4K")?
+    config = config + media.choice("background", "background", options.background, "AUTO,TRANSPARENT,OPAQUE")?
+    data = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":" + json.quote(prompt) +
+        "}]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\"]"
+    if config != "" {
+        data = data + ",\"imageConfig\":{" + slice(config, 1, config.len)? + "}"
+    }
+    reply = mediaGeminiImage(model, data + "}}")?
+    return success(media.Image(json.getString(reply, "base64")?, json.getString(reply, "mime")?, ""))
+}

@@ -135,7 +135,10 @@ def smtp_sender():
 
 
 def provider_sender(name):
-    """Resend or Postmark over verified HTTPS. Configuration is checked before anything is sent."""
+    """Check all mail transports before claiming a row."""
+    if name == "ses":
+        from . import mail_ses
+        return mail_ses.sender()
     prefix, var = "VELA_" + name.upper(), mail_http.CREDENTIALS[name]
     endpoint = https_url(prefix + "_URL", mail_http.ENDPOINTS[name])
     key, sender = os.getenv(var, ""), os.getenv("VELA_MAIL_FROM", "")
@@ -159,8 +162,8 @@ def provider_sender(name):
 def mail_sender():
     """Try providers in the configured order. Fail over only while nothing can have been submitted."""
     chain = [name.strip() for name in (os.getenv("VELA_MAIL_PROVIDERS") or "smtp").split(",")]
-    if len(set(chain)) < len(chain) or not set(chain) <= {"smtp", *mail_http.ENDPOINTS}:
-        raise ValueError("Set VELA_MAIL_PROVIDERS to distinct names from smtp, resend and postmark")
+    if len(set(chain)) < len(chain) or not set(chain) <= {"smtp", "ses", *mail_http.ENDPOINTS}:
+        raise ValueError("Set VELA_MAIL_PROVIDERS to distinct names from smtp, resend, postmark and ses")
     senders = [(name, smtp_sender() if name == "smtp" else provider_sender(name)) for name in chain]
 
     def send(row):
@@ -169,21 +172,27 @@ def mail_sender():
             mail = mail_http.message(row)
         except (TypeError, ValueError, RecursionError):
             raise DeliveryError("failed") from None
-        for index, (name, attempt) in enumerate(senders, 1):
+        # A provider template can only be rendered by its owning transport.
+        available = [(name, attempt) for name, attempt in senders if "template" not in mail or name == "resend"]
+        if not available:
+            raise DeliveryError("failed")
+        for index, (name, attempt) in enumerate(available, 1):
             try:
                 attempt(row, mail)
                 return name
             except SetupError:
                 print(f"Outbox {row['id']} mail {name} unreachable", flush=True)
-                if index == len(senders):
+                if index == len(available):
                     raise
     return send
 
 
 def webhook_sender(channel):
     """Accept an operator-supplied HTTPS endpoint. Neither payloads nor redirects choose the destination."""
-    var = "VELA_SLACK_WEBHOOK" if channel == "slack" else "VELA_SMS_URL"
-    endpoint = https_url(var)
+    if channel == "slack":
+        from . import slack
+        return slack.sender()
+    endpoint = https_url("VELA_SMS_URL")
     account, token, sender = (os.getenv("VELA_SMS_" + key) for key in ("ACCOUNT", "TOKEN", "FROM"))
     if channel == "sms" and (not sender or not token):
         raise ValueError("Set VELA_SMS_FROM and VELA_SMS_TOKEN")
@@ -192,9 +201,7 @@ def webhook_sender(channel):
     def send(row):
         headers = {"Content-Type": "application/json", "Idempotency-Key": row["envelope"]}
         text = row["body"]
-        if channel == "slack":
-            body = json.dumps({"text": text, "mrkdwn": False, "unfurl_links": False, "unfurl_media": False})
-        elif not re.fullmatch(r"\+[1-9][0-9]{6,14}", row["recipient"]):
+        if not re.fullmatch(r"\+[1-9][0-9]{6,14}", row["recipient"]):
             raise DeliveryError("failed")
         elif account:
             headers["Authorization"] = "Basic " + base64.b64encode(f"{account}:{token}".encode()).decode()
@@ -287,8 +294,8 @@ def recover(db):
 
 
 def claim(db, channel, number):
-    # The mail worker also owns the version 1 envelopes written by starter/mail.vel.
-    kinds = (channel, mail_http.VERSIONED if channel == "mail" else channel)
+    # Structured envelopes are only parsed when their own channel claims them.
+    kinds = (channel, {"mail": mail_http.VERSIONED, "slack": "slack.v1"}.get(channel, channel))
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.row_factory = sqlite3.Row

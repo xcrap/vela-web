@@ -95,7 +95,7 @@ class ObjectLinks(unittest.TestCase):
         self.assertNotIn(CONFIG["VELA_S3_SECRET_KEY"], output)
         return output.strip()
 
-    def check_url(self, url, method, seconds, *, content_type=None, session=True):
+    def check_url(self, url, method, seconds, *, content_type=None, session=True, extra=None):
         parsed = urlsplit(url)
         self.assertEqual(parsed.scheme + "://" + parsed.netloc, self.endpoint)
         self.assertEqual(parsed.path, "/fixture/docs/file.txt")
@@ -110,7 +110,7 @@ class ObjectLinks(unittest.TestCase):
         self.assertRegex(date, r"^\d{8}T\d{6}Z$")
         scope = f"{date[:8]}/us-east-1/s3/aws4_request"
         self.assertEqual(fields["X-Amz-Credential"], "test-key/" + scope)
-        headers = {"host": parsed.netloc}
+        headers = {"host": parsed.netloc, **(extra or {})}
         if content_type:
             headers["content-type"] = content_type
         names = ";".join(sorted(headers))
@@ -141,6 +141,17 @@ class ObjectLinks(unittest.TestCase):
         typed = json.loads(self.invoke("typed", "docs/file.txt", "application/pdf"))
         self.assertEqual(typed["headers"], {"Content-Type": "application/pdf"})
         self.check_url(typed["url"], "PUT", 60, content_type="application/pdf")
+
+    def test_required_encryption_headers_in_upload_only(self):
+        config = {"VELA_S3_SSE": "aws:kms", "VELA_S3_KMS_KEY_ID": "alias/locked",
+                  "VELA_S3_BUCKET_KEY_ENABLED": "false"}
+        spec = json.loads(self.invoke("typed", "docs/file.txt", "text/plain", **config))
+        expected = {"x-amz-server-side-encryption": "aws:kms",
+                    "x-amz-server-side-encryption-aws-kms-key-id": "alias/locked",
+                    "x-amz-server-side-encryption-bucket-key-enabled": "false"}
+        self.assertEqual(spec["headers"], {"Content-Type": "text/plain", **expected})
+        self.check_url(spec["url"], "PUT", 60, content_type="text/plain", extra=expected)
+        self.check_url(self.invoke("get", "docs/file.txt", **config), "GET", 300)
 
     def test_invalid_inputs(self):
         for args in (("get", "../escape"), ("zero", "ok"), ("expired", "ok"),

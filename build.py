@@ -23,6 +23,14 @@ def include_dir(compiler):
     return sibling if binary.parent.name == ".build" and (sibling / "vela.h").is_file() else INCLUDE
 
 
+def supports_db_reactor(compiler):
+    """Both the descriptor bridge and reactor identity must be available."""
+    src = include_dir(compiler)
+    natives = src / "inspect/natives.txt"
+    return ("#define VX_NET_WATCH_FD 1" in (src / "vela.h").read_text() and natives.is_file()
+            and "net.id(q: Reactor)" in natives.read_text())
+
+
 def adapters(work, compiler):
     include = include_dir(compiler)
     cc = CC

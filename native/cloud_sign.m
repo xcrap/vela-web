@@ -98,7 +98,7 @@ NSString *VWCloudEscape(NSString *value) {
 }
 
 static NSString *temporary(NSDictionary *env, NSString *method, NSString *key, uint64_t seconds,
-                           NSString *filename, NSString *media) {
+                           NSString *filename, NSString *media, NSDictionary *required) {
     time_t now = time(NULL);
     struct tm utc;
     char date[17];
@@ -110,9 +110,12 @@ static NSString *temporary(NSDictionary *env, NSString *method, NSString *key, u
     NSString *scope = [NSString stringWithFormat:@"%@/%@/s3/aws4_request", day, region];
     NSString *credential = [NSString stringWithFormat:@"%@/%@", env[@"VELA_S3_ACCESS_KEY"], scope];
     NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
-    BOOL typed = [method isEqual:@"PUT"] && media.length;
-    NSString *names = typed ? @"content-type;host" : @"host";
-    NSString *type = typed ? [NSString stringWithFormat:@"content-type:%@\n", media] : @"";
+    NSMutableDictionary *headers = [@{@"host":host} mutableCopy];
+    for (NSString *field in required) headers[field.lowercaseString] = required[field];
+    NSArray *sorted = [headers.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSString *names = [sorted componentsJoinedByString:@";"];
+    NSMutableString *lines = [NSMutableString string];
+    for (NSString *field in sorted) [lines appendFormat:@"%@:%@\n", field, headers[field]];
     NSMutableString *query = [NSMutableString stringWithFormat:
         @"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=%@&X-Amz-Date=%@&X-Amz-Expires=%llu",
         escaped(credential), timestamp, (unsigned long long)seconds];
@@ -123,8 +126,8 @@ static NSString *temporary(NSDictionary *env, NSString *method, NSString *key, u
         [query appendFormat:@"&response-content-disposition=%@&response-content-type=%@",
                escaped(disposition), escaped(media)];
     }
-    NSString *canonical = [NSString stringWithFormat:@"%@\n%@\n%@\n%@host:%@\n\n%@\nUNSIGNED-PAYLOAD",
-                           method, path, query, type, host, names];
+    NSString *canonical = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%@\nUNSIGNED-PAYLOAD",
+                           method, path, query, lines, names];
     NSString *message = [NSString stringWithFormat:@"AWS4-HMAC-SHA256\n%@\n%@\n%@",
                          timestamp, scope, sha256(VWUTF8(canonical))];
     NSData *signer = VWUTF8([@"AWS4" stringByAppendingString:env[@"VELA_S3_SECRET_KEY"]]);
@@ -137,15 +140,27 @@ vx_result vx_ext_cloudTemporary(const char *method, const char *key, uint64_t se
     @autoreleasepool {
         NSDictionary *env = NSProcessInfo.processInfo.environment;
         if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        BOOL upload = !strcmp(method, "UPLOAD");
         if (vx_len(method) != strlen(method) || vx_len(key) != strlen(key) ||
             vx_len(filename) != strlen(filename) || vx_len(media) != strlen(media) ||
-            (strcmp(method, "GET") && strcmp(method, "PUT")) || !VWCloudKey(@(key)) ||
+            (!upload && strcmp(method, "GET") && strcmp(method, "PUT")) || !VWCloudKey(@(key)) ||
             !seconds || seconds > 604800) return vx_error("Invalid object, method or expiration");
         if (*filename && (strcmp(method, "GET") || !*media ||
             !VWMatch(@(filename), @"[A-Za-z0-9_-][A-Za-z0-9_. -]{0,199}"))) return vx_error("Invalid filename");
         if (*media && !VWMatch(@(media), @"[A-Za-z0-9!#$&^_.+-]{1,127}/[A-Za-z0-9!#$&^_.+-]{1,127}"))
             return vx_error("Invalid media type");
-        NSString *url = temporary(env, @(method), @(key), seconds, @(filename), @(media));
+        NSString *verb = upload ? @"PUT" : @(method);
+        NSMutableDictionary *required = [NSMutableDictionary dictionary];
+        if ([verb isEqual:@"PUT"]) {
+            [required addEntriesFromDictionary:VWCloudEncryption(env)];
+            if (*media) required[@"Content-Type"] = @(media);
+        }
+        NSString *url = temporary(env, verb, @(key), seconds, @(filename), @(media), required);
+        if (upload && url) {
+            NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"url":url, @"headers":required}
+                                                           options:0 error:NULL];
+            return data ? vx_ok(data.bytes, data.length) : vx_error("Could not encode upload headers");
+        }
         return url ? vx_ok(url.UTF8String, url.length) : vx_error("Could not sign temporary URL");
     }
 }

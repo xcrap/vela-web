@@ -1,0 +1,16 @@
+import services
+
+fn main() {
+    if arg(1) == "--job-stdin" {
+        if arg(2) != "receipt" { fail("Rejected job") }
+        body = services.jobInput()?
+        result = body + ":" + text(services.jobAttempt())
+        services.notifyOnce(arg(4), "ledger", result, services.jobId())?
+        return
+    }
+    if arg(1) == "unique" {
+        print(services.unique(arg(2), "receipt", "first", "invoice-42")?)
+        return
+    }
+    print(services.enqueue(arg(2), "receipt", arg(3))?)
+}

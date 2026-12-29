@@ -1,0 +1,314 @@
+import db
+import json
+import orm
+import ormBatch
+
+// Build the same model queries as orm. Each terminal operation owns one
+// db.Future until it is consumed, including a page or a relation graph.
+extern fn modelSubmit(database: string, model: string, filters: string, ordering: string,
+                      number: u64, size: u64, spec: string, milliseconds: u64) -> Result
+
+fn submit(query: orm.Query, operation: string, fields: string, relation: string, ms: u64) -> Result<db.Future> {
+    spec = "[" + json.quote(operation) + "," + json.quote(fields) + "," + relation + "]"
+    return db.ticket(modelSubmit(query.database, query.model, "[" + query.filters + "]",
+        query.ordering, query.number, query.size, spec, ms)?)
+}
+
+fn execute(query: orm.Query, operation: string, fields: string, ms: u64) -> Result<db.Future> {
+    return submit(query, operation, fields, "[]", ms)
+}
+
+fn all(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "all", "", ms)
+}
+
+fn select(query: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "select", columns, ms)
+}
+
+fn distinct(query: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "distinct", "[" + json.quote(columns) + "]", ms)
+}
+
+fn value(query: orm.Query, column: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "value", column, ms)
+}
+
+fn pluck(query: orm.Query, column: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "pluck", column, ms)
+}
+
+fn paginate(query: orm.Query, number: u64, size: u64, ms: u64) -> Result<db.Future> {
+    return execute(orm.page(query, number, size), "paginate", "", ms)
+}
+
+fn simplePaginate(query: orm.Query, number: u64, size: u64, ms: u64) -> Result<db.Future> {
+    return execute(orm.page(query, number, size), "simplePaginate", "", ms)
+}
+
+fn first(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "first", "", ms)
+}
+
+fn count(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "count", "", ms)
+}
+
+fn exists(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "exists", "", ms)
+}
+
+fn sum(query: orm.Query, key: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "sum", key, ms)
+}
+
+fn avg(query: orm.Query, key: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "avg", key, ms)
+}
+
+fn min(query: orm.Query, key: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "min", key, ms)
+}
+
+fn max(query: orm.Query, key: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "max", key, ms)
+}
+
+fn grouped(query: orm.Query, grouping: orm.Group, operation: string, column: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "grouped", orm.groupOptions(grouping, operation, column), ms)
+}
+
+fn groupCount(query: orm.Query, grouping: orm.Group, ms: u64) -> Result<db.Future> {
+    return grouped(query, grouping, "count", "", ms)
+}
+
+fn groupSum(query: orm.Query, grouping: orm.Group, column: string, ms: u64) -> Result<db.Future> {
+    return grouped(query, grouping, "sum", column, ms)
+}
+
+fn groupAvg(query: orm.Query, grouping: orm.Group, column: string, ms: u64) -> Result<db.Future> {
+    return grouped(query, grouping, "avg", column, ms)
+}
+
+fn groupMin(query: orm.Query, grouping: orm.Group, column: string, ms: u64) -> Result<db.Future> {
+    return grouped(query, grouping, "min", column, ms)
+}
+
+fn groupMax(query: orm.Query, grouping: orm.Group, column: string, ms: u64) -> Result<db.Future> {
+    return grouped(query, grouping, "max", column, ms)
+}
+
+fn combine(query: orm.Query, other: orm.Query, operation: string, key: string, otherKey: string,
+           columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return execute(query, operation, orm.combination(query, other, key, otherKey, columns, otherColumns)?, ms)
+}
+
+fn join(query: orm.Query, other: orm.Query, key: string, otherKey: string, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "join", key, otherKey, columns, otherColumns, ms)
+}
+
+fn leftJoin(query: orm.Query, other: orm.Query, key: string, otherKey: string, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "leftJoin", key, otherKey, columns, otherColumns, ms)
+}
+
+fn joinOn(query: orm.Query, other: orm.Query, condition: orm.Join, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "joinOn", condition.expression, "", columns, otherColumns, ms)
+}
+
+fn leftJoinOn(query: orm.Query, other: orm.Query, condition: orm.Join, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "leftJoinOn", condition.expression, "", columns, otherColumns, ms)
+}
+
+fn rightJoinOn(query: orm.Query, other: orm.Query, condition: orm.Join, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "rightJoinOn", condition.expression, "", columns, otherColumns, ms)
+}
+
+fn fullJoinOn(query: orm.Query, other: orm.Query, condition: orm.Join, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "fullJoinOn", condition.expression, "", columns, otherColumns, ms)
+}
+
+fn crossJoin(query: orm.Query, other: orm.Query, columns: string, otherColumns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "crossJoin", "", "", columns, otherColumns, ms)
+}
+
+fn updateFrom(target: orm.Query, source: orm.Query, condition: orm.Join, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(target, source, "updateFrom", condition.expression, "", columns, "", ms)
+}
+
+fn updateFromLatest(target: orm.Query, source: orm.Query, condition: orm.Join, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(target, source, "updateFromLatest", condition.expression, "", columns, "", ms)
+}
+
+fn updateFromSum(target: orm.Query, source: orm.Query, condition: orm.Join, field: string, op: string, amount: string, ms: u64) -> Result<db.Future> {
+    return combine(target, source, "updateFromSum", condition.expression, field, op, amount, ms)
+}
+
+fn union(query: orm.Query, other: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "union", "", "", columns, "", ms)
+}
+
+fn unionAll(query: orm.Query, other: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "unionAll", "", "", columns, "", ms)
+}
+
+fn intersect(query: orm.Query, other: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "intersect", "", "", columns, "", ms)
+}
+
+fn except(query: orm.Query, other: orm.Query, columns: string, ms: u64) -> Result<db.Future> {
+    return combine(query, other, "except", "", "", columns, "", ms)
+}
+
+fn find(database: string, model: string, id: string, ms: u64) -> Result<db.Future> {
+    return first(orm.where(orm.table(database, model), "id", id), ms)
+}
+
+fn firstOrFail(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "firstOrFail", "", ms)
+}
+
+fn findOrFail(database: string, model: string, id: string, ms: u64) -> Result<db.Future> {
+    return firstOrFail(orm.where(orm.table(database, model), "id", id), ms)
+}
+
+fn hasMany(database: string, children: string, foreignKey: string, parent: string, ms: u64) -> Result<db.Future> {
+    return all(orm.where(orm.table(database, children), foreignKey, orm.parentId(parent)?), ms)
+}
+
+fn hasOne(database: string, children: string, foreignKey: string, parent: string, ms: u64) -> Result<db.Future> {
+    return first(orm.where(orm.table(database, children), foreignKey, orm.parentId(parent)?), ms)
+}
+
+fn belongsTo(database: string, parents: string, foreignKey: string, child: string, ms: u64) -> Result<db.Future> {
+    if json.raw(child, foreignKey)? == "null" {
+        return execute(orm.table(database, parents), "missingParent", "", ms)
+    }
+    return find(database, parents, json.get(child, foreignKey)?, ms)
+}
+
+fn insert(database: string, model: string, fields: string, ms: u64) -> Result<db.Future> {
+    return execute(orm.table(database, model), "insert", fields, ms)
+}
+
+fn insertMany(database: string, model: string, rows: string, ms: u64) -> Result<db.Future> {
+    return execute(orm.table(database, model), "insertMany", rows, ms)
+}
+
+fn upsert(database: string, model: string, rows: string, identity: string, changes: string, ms: u64) -> Result<db.Future> {
+    payload = "[" + json.quote(rows) + "," + json.quote(identity) + "," + json.quote(changes) + "]"
+    return execute(orm.table(database, model), "upsert", payload, ms)
+}
+
+fn createRelated(database: string, model: string, foreignKey: string, parent: string, fields: string, ms: u64) -> Result<db.Future> {
+    return insertWithKey(database, model, foreignKey, orm.referenceId(parent)?, fields, ms)
+}
+
+fn insertWithKey(database: string, model: string, key: string, raw: string, fields: string, ms: u64) -> Result<db.Future> {
+    payload = "[" + json.quote(key) + "," + json.parse(raw)? + "," + json.quote(fields) + "]"
+    return execute(orm.table(database, model), "insertRelated", payload, ms)
+}
+
+fn associate(query: orm.Query, foreignKey: string, parent: string, ms: u64) -> Result<db.Future> {
+    return update(query, "{" + json.quote(foreignKey) + ":" + orm.referenceId(parent)? + "}", ms)
+}
+
+fn dissociate(query: orm.Query, foreignKey: string, ms: u64) -> Result<db.Future> {
+    return update(query, "{" + json.quote(foreignKey) + ":null}", ms)
+}
+
+fn increment(query: orm.Query, key: string, delta: i64, ms: u64) -> Result<db.Future> {
+    return execute(query, "increment", "[" + json.quote(key) + "," + text(delta) + "]", ms)
+}
+
+fn update(query: orm.Query, fields: string, ms: u64) -> Result<db.Future> {
+    return execute(query, "update", fields, ms)
+}
+
+fn delete(query: orm.Query, ms: u64) -> Result<db.Future> {
+    return execute(query, "delete", "", ms)
+}
+
+fn cursor(query: orm.Query, token: string, size: u64, ms: u64) -> Result<db.Future> {
+    if query.number != 0 || query.size != 0 { return failure("Choose page or cursor pagination") }
+    next = query
+    next.size = size
+    return execute(next, "cursor", token, ms)
+}
+
+fn include(query: orm.Query, operation: string, fields: string, relation: orm.Relation, ms: u64) -> Result<db.Future> {
+    options = "[" + json.quote(relation.name) + "," + relation.definition + "]"
+    return submit(query, operation, fields, options, ms)
+}
+
+fn load(database: string, rows: string, relation: orm.Relation, ms: u64) -> Result<db.Future> {
+    return include(orm.table(database, ""), "load", rows, relation, ms)
+}
+
+fn eager(query: orm.Query, relation: orm.Relation, ms: u64) -> Result<db.Future> {
+    return include(query, "eager", "", relation, ms)
+}
+
+fn eagerOne(query: orm.Query, relation: orm.Relation, ms: u64) -> Result<db.Future> {
+    return include(query, "eagerOne", "", relation, ms)
+}
+
+fn eagerCursor(query: orm.Query, relation: orm.Relation, token: string, size: u64, ms: u64) -> Result<db.Future> {
+    if query.number != 0 || query.size != 0 { return failure("Choose page or cursor pagination") }
+    if size > 128 { return failure("Eager loading accepts up to 128 parents per page") }
+    next = query
+    next.size = size
+    return include(next, "eagerCursor", token, relation, ms)
+}
+
+// A dedicated process owns the session for the complete transaction.
+extern fn modelBatch(database: string, steps: string, single: u64, milliseconds: u64) -> Result
+
+fn transaction(batch: ormBatch.Batch, ms: u64) -> Result<db.Future> {
+    return db.ticket(modelBatch(batch.database, "[" + batch.steps + "]", 0, ms)?)
+}
+
+fn single(batch: ormBatch.Batch, ms: u64) -> Result<db.Future> {
+    return db.ticket(modelBatch(batch.database, "[" + batch.steps + "]", 1, ms)?)
+}
+
+fn firstOrCreate(database: string, model: string, key: string, value: string, defaults: string, ms: u64) -> Result<db.Future> {
+    batch = ormBatch.firstOrCreate(ormBatch.start(database), model, key, value, defaults)?
+    return single(batch, ms)
+}
+
+fn updateOrCreate(database: string, model: string, key: string, value: string, fields: string, ms: u64) -> Result<db.Future> {
+    batch = ormBatch.updateOrCreate(ormBatch.start(database), model, key, value, fields)?
+    return single(batch, ms)
+}
+
+fn related(target: orm.Link, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.related(ormBatch.start(target.database), target)?, ms)
+}
+
+fn attach(target: orm.Link, keys: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.attach(ormBatch.start(target.database), target, keys)?, ms)
+}
+
+fn attachWithPivot(target: orm.Link, keys: string, fields: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.attachWithPivot(ormBatch.start(target.database), target, keys, fields)?, ms)
+}
+
+fn syncWithPivot(target: orm.Link, keys: string, fields: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.syncWithPivot(ormBatch.start(target.database), target, keys, fields)?, ms)
+}
+
+fn updatePivot(target: orm.Link, key: string, fields: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.updatePivot(ormBatch.start(target.database), target, key, fields)?, ms)
+}
+
+fn detach(target: orm.Link, keys: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.detach(ormBatch.start(target.database), target, keys)?, ms)
+}
+
+fn sync(target: orm.Link, keys: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.sync(ormBatch.start(target.database), target, keys)?, ms)
+}
+
+fn toggle(target: orm.Link, keys: string, ms: u64) -> Result<db.Future> {
+    return single(ormBatch.toggle(ormBatch.start(target.database), target, keys)?, ms)
+}

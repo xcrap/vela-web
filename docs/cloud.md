@@ -15,6 +15,19 @@ Set these variables in the server process environment. The adapter does not sear
 
 Use the correct regional endpoint. Redirects and HTTP proxies are disabled. The adapter verifies the HTTPS peer and hostname, permits 1.5 seconds to connect and allows 4 seconds for an in-memory operation or 30 seconds for a streaming download or individual multipart operation. Only `VELA_ENV=testing` permits plain HTTP, restricted to an explicit `http://127.0.0.1:PORT` endpoint.
 
+## Server-side encryption
+
+Set `VELA_S3_SSE` to `AES256` for S3-managed encryption, `aws:kms` for KMS or `aws:kms:dsse` for dual-layer KMS on a compatible general-purpose bucket. With no encryption options set, the bucket policy and defaults apply.
+
+| Optional setting | Use |
+| --- | --- |
+| `VELA_S3_KMS_KEY_ID` | Key ID, ARN or alias for either KMS mode. Choose a key in the bucket’s region. |
+| `VELA_S3_BUCKET_KEY_ENABLED` | `true` or `false` for `aws:kms` only. Leave unset to follow the bucket configuration. |
+
+The client signs the destination headers on [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) and [CreateMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html). Parts inherit the settings chosen when the upload started. Reads and deletes omit the headers. An invalid combination fails locally before any transfer.
+
+[Temporary upload URLs](#metadata-and-temporary-urls) include the required encryption headers in the returned `headers` object. The uploader can see the configured KMS identifier. Send every returned header exactly as supplied and allow those headers in the bucket’s CORS policy. [Transfer tests](../test_cloud.py) and [URL tests](../test_cloud_urls.py) check these requests with local fixtures. Validate permissions and key availability on the target service before deployment.
+
 ## Application code
 
 Choose the object key after checking authorization. A key may have up to 1,024 ASCII characters. Separate nonempty path segments with slashes. Use letters, digits, dot, underscore, hyphen or tilde. A segment cannot be `.` or `..`. Never use the original upload filename as the storage key. Saving to an existing key replaces its contents.
@@ -108,8 +121,8 @@ fn uploadPhoto(key: string) -> Result {
 | --- | --- |
 | `temporaryUrl(key, seconds)` | Signed GET URL |
 | `temporaryDownloadUrl(key, filename, media, seconds)` | Signed GET URL with an attachment name and response type |
-| `temporaryUploadUrl(key, seconds)` | JSON containing a signed PUT `url` and an empty `headers` object |
-| `temporaryUploadUrlWithType(key, media, seconds)` | JSON containing a signed PUT `url` and the required `Content-Type` in `headers` |
+| `temporaryUploadUrl(key, seconds)` | JSON containing a signed PUT `url` and required `headers`, empty by default |
+| `temporaryUploadUrlWithType(key, media, seconds)` | JSON containing a signed PUT `url` and required `headers` including `Content-Type` |
 
 For uploads, send the file bytes as the PUT body with the returned headers. Configure bucket CORS for the browser origin. A media type constrains the signed header only. Validate the received object before trusting its contents. Use a fresh private key for each authorized upload to avoid overwriting an existing file.
 

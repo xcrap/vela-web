@@ -7,10 +7,11 @@ extern fn dbWatch(mut slot: Socket, id: u64) -> Result<u64>
 extern fn dbInterest(id: u64) -> u64
 extern fn dbWait(id: u64) -> u64
 extern fn dbAdvance(id: u64)
-extern fn dbArm(id: u64, armed: u64)
+extern fn dbArm(id: u64, owner: u64)
+extern fn dbOwner(id: u64) -> u64
 
 fn event(mut q: Reactor, mut s: Socket, mut data: u8[], mut state: u64[], key: u64, kind: u64) -> u64 {
-    dbAdvance(key)
+    if dbOwner(key) == net.id(q) { dbAdvance(key) }
     return net.done()
 }
 
@@ -26,18 +27,19 @@ fn watch(mut q: Reactor, task: db.Future) -> Result<u64> {
     end = net.now() + dbWait(task.id)
     if interest <= 2 {
         net.at(mut q, task.id, end, event)?
-        dbArm(task.id, 1)
+        dbArm(task.id, net.id(q))
         return success(task.id)
     }
     socket = net.socket()
     dbWatch(mut socket, task.id)?
     net.schedule(mut q, mut socket, task.id, interest == 4, end, 0, event)?
-    dbArm(task.id, 1)
+    dbArm(task.id, net.id(q))
     return success(task.id)
 }
 
 fn cancel(mut q: Reactor, task: db.Future) -> Result {
     if db.watching(task) {
+        if dbOwner(task.id) != net.id(q) { return failure("Different reactor owns this database ticket") }
         net.abort(mut q, task.id)?
         dbArm(task.id, 0)
     }
@@ -60,4 +62,49 @@ fn await(task: db.Future) -> Result {
         }
     }
     return db.await(task)
+}
+
+// Each step wakes one ticket. Rearm only that ticket, leaving its sibling
+// registered on the same reactor through handshakes and relation reads.
+fn drivePair(left: db.Future, right: db.Future) -> Result<db.Pair> {
+    q = net.reactor()
+    a = ""
+    b = ""
+    while a == "" || b == "" {
+        if a == "" && !db.watching(left) {
+            if ready(left) {
+                a = db.await(left)?
+            } else {
+                watch(mut q, left)?
+            }
+        }
+        if b == "" && !db.watching(right) {
+            if ready(right) {
+                b = db.await(right)?
+            } else {
+                watch(mut q, right)?
+            }
+        }
+        if a == "" || b == "" { net.step(mut q, net.now() + 31000)? }
+    }
+    return success(db.Pair(a, b))
+}
+
+fn both(left: db.Future, right: db.Future) -> Result<db.Pair> {
+    if left.id == right.id || !db.live(left) || !db.live(right) || db.watching(left) || db.watching(right) {
+        return failure("Expected two independent, unwatched database tickets")
+    }
+    result = drivePair(left, right)
+    // The local reactor and its readiness duplicates have been released.
+    if !result.ok {
+        if db.live(left) {
+            dbArm(left.id, 0)
+            db.cancel(left)?
+        }
+        if db.live(right) {
+            dbArm(right.id, 0)
+            db.cancel(right)?
+        }
+    }
+    return result
 }

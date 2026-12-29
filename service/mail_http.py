@@ -1,4 +1,4 @@
-"""Outbox message checks, Resend and Postmark request shapes and reply checks. delivery.py owns transport and retries."""
+"""Validate outbox envelopes, HTTP mail payloads and provider replies."""
 
 import base64
 import json
@@ -14,6 +14,29 @@ MEDIA = r"[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*"
 VERSIONED = "mail.v1"
 FIELDS = {"v", "to", "cc", "bcc", "reply_to", "text", "html", "attachments"}
 RECIPIENTS, REPLIES, FILES, FILE_BYTES = 50, 5, 10, 524288
+RESERVED = {"FIRST_NAME", "LAST_NAME", "EMAIL", "UNSUBSCRIBE_URL"}
+
+
+def distinct(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate key")
+    return result
+
+
+def check_template(template):
+    if (not isinstance(template, dict) or set(template) != {"id", "variables"}
+            or not isinstance(template["id"], str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", template["id"])
+            or not isinstance(template["variables"], dict) or len(template["variables"]) > 128):
+        raise ValueError("template")
+    for key, value in template["variables"].items():
+        if key in RESERVED or not re.fullmatch(r"[A-Za-z0-9_]{1,50}", key):
+            raise ValueError("template key")
+        if isinstance(value, str) and len(value) <= 2000:
+            value.encode("utf-8")
+            continue
+        if type(value) not in (int, float) or not abs(value) <= 2**53 - 1:
+            raise ValueError("template value")
 
 
 def message(row):
@@ -29,10 +52,17 @@ def message(row):
     else:
         if not isinstance(row["body"], str) or len(row["body"].encode()) > 1048576 or len(subject.encode()) > 998:
             raise ValueError("envelope size")
-        mail = json.loads(row["body"])
-        if not (isinstance(mail, dict) and mail.keys() == FIELDS and type(mail["v"]) is int and mail["v"] == 1
-                and all(isinstance(mail[key], str) for key in ("text", "html")) and (mail["text"] or mail["html"])):
+        mail = json.loads(row["body"], object_pairs_hook=distinct)
+        if not (isinstance(mail, dict) and mail.keys() in (FIELDS, FIELDS | {"template"})
+                and type(mail["v"]) is int and mail["v"] == 1
+                and all(isinstance(mail[key], str) for key in ("text", "html"))):
             raise ValueError("envelope")
+        if "template" in mail:
+            if mail["text"] or mail["html"]:
+                raise ValueError("template with body")
+            check_template(mail["template"])
+        elif not (mail["text"] or mail["html"]):
+            raise ValueError("empty body")
     lists = [mail[key] for key in ("to", "cc", "bcc", "reply_to")]
     if not all(isinstance(items, list) and all(isinstance(address, str) and len(address) <= 254
                                                and re.fullmatch(MAILBOX, address) for address in items)
@@ -89,7 +119,11 @@ def request(provider, row, mail, sender, key, stream):
                     "ReplyTo": ", ".join(mail["reply_to"]),
                     "Attachments": [{"Name": name, "Content": data, "ContentType": kind} for name, kind, data in files]}
     # A message without HTML always carries its text, so a plain row keeps its original request.
-    if mail["text"] or not mail["html"]:
+    if "template" in mail:
+        if provider != "resend":
+            raise ValueError("Resend template requires Resend")
+        message["template"] = mail["template"]
+    elif mail["text"] or not mail["html"]:
         message[text] = mail["text"]
     message.update((name, value) for name, value in optional.items() if value)
     return headers, json.dumps(message).encode()
@@ -99,13 +133,17 @@ def outcome(provider, status, data):
     """Only a 2xx reply carrying the provider's message ID confirms acceptance."""
     if 200 <= status < 300:
         try:
-            reply = json.loads(data)
+            reply = json.loads(data, object_pairs_hook=distinct)
         except (ValueError, RecursionError):
             return "uncertain"
         if not isinstance(reply, dict):
             return "uncertain"
         if provider == "resend":
             accepted = reply.get("id")
+        elif provider == "ses":
+            accepted = reply.get("MessageId")
+            if status != 200 or not isinstance(accepted, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,256}", accepted):
+                return "uncertain"
         else:
             code = reply.get("ErrorCode")
             accepted = reply.get("MessageID") if type(code) is int and code == 0 else None

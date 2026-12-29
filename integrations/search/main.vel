@@ -1,0 +1,28 @@
+import orm
+import ormsearch
+
+fn publish(index: string) -> Result {
+    db = ":memory:"
+    orm.schema(db, "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, state TEXT, note TEXT)")?
+    orm.insert(db, "books", "{\"id\":1,\"title\":\"São Miguel\",\"state\":\"public\",\"note\":\"internal\"}")?
+    orm.insert(db, "books", "{\"id\":2,\"title\":\"São Jorge\",\"state\":\"public\",\"note\":\"internal\"}")?
+    orm.insert(db, "books", "{\"id\":3,\"title\":\"Draft\",\"state\":\"private\"}")?
+    books = orm.where(orm.table(db, "books"), "state", "public")
+    return ormsearch.indexPage(books, index, "id, title")
+}
+
+fn run(action: string, value: string) -> Result {
+    index = "books"
+    if action == "publish" { return publish(index) }
+    if action == "task" { return ormsearch.task(index, value) }
+    if action == "search" { return ormsearch.search(index, value, 10) }
+    if action == "page" { return ormsearch.page(index, value, 1, 1) }
+    if action == "update" { return ormsearch.update(index, "{\"id\":1,\"genre\":\"atlas\"}") }
+    if action == "replace" { return ormsearch.replace(index, "{\"id\":1,\"title\":\"Pico\"}") }
+    if action == "delete" { return ormsearch.delete(index, "1") }
+    return failure("Unknown search check")
+}
+
+fn main() {
+    print(run(arg(1), arg(2))?)
+}

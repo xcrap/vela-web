@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from build import compile_app, include_dir
+from build import compile_app, supports_db_reactor
 from checks import request
 from cli import scaffold
 from migrations import migrate
@@ -114,7 +114,10 @@ fn readiness(database: string, slow: string) -> Result {
     a = db.query(database, slow, "[]", 5000)?
     dbReactor.watch(mut q, a)?
     other = net.reactor()
+    net.at(mut other, a.id, net.now(), tick)?
     wrong = dbReactor.cancel(mut other, a)
+    if net.pending(other) != 1 { return failure("Cancelled another reactor's timer") }
+    net.step(mut other, net.now() + 1000)?
     duplicate = dbReactor.await(a)
     if wrong.ok || duplicate.ok || !db.watching(a) { return failure("Lost the original watch") }
     conflict = db.cancel(a)
@@ -155,7 +158,7 @@ class DatabaseFutures(unittest.TestCase):
         for name in ("db.vel", "orm.vel"):
             shutil.copyfile(HERE / "starter" / name, cls.base / name)
         compiler = os.environ.get("VELA_WEB_COMPILER") or HERE.parents[1] / "vela"
-        cls.watch = "#define VX_NET_WATCH_FD 1" in (include_dir(compiler) / "vela.h").read_text()
+        cls.watch = supports_db_reactor(compiler)
         source = APP
         if cls.watch:
             shutil.copyfile(HERE / "reactor/dbReactor.vel", cls.base / "dbReactor.vel")

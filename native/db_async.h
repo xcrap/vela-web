@@ -15,7 +15,8 @@ uint64_t vx_ext_dbPending(void);
 @property uint64_t ticket, deadline, wake;
 @property int fd;
 @property short events;
-@property BOOL read, armed;
+@property BOOL read;
+@property uint64_t reactor;
 @property(copy) NSString *database, *sql, *error;
 @property(copy) NSArray *values;
 @property(strong) NSData *output;
@@ -32,3 +33,18 @@ uint64_t vx_ext_dbPending(void);
 VWDBTask *VWDBPostgres(void);
 VWDBTask *VWDBMySQL(void);
 VWDBTask *VWDBFile(void);
+VWDBTask *VWDBStatement(NSString *database, NSString *sql, NSArray *values, BOOL read, NSString **error);
+vx_result VWDBSubmit(VWDBTask *task, uint64_t ms);
+
+// Spawn an isolated instance of this app. Private commands and results use
+// a socket pair, never command-line arguments for a server DSN.
+@interface VWFileTask : VWDBTask {
+    pid_t pid;
+    NSData *request;
+    NSMutableData *reply;
+    NSUInteger sent;
+}
+@property(strong) NSDictionary *batch;
+- (void)receive:(NSDictionary *)response;
+@end
+int VWRunModelBatch(void);

@@ -104,7 +104,8 @@ VWConnection *vwConnect(NSString *database, NSString **error) {
     VWConnection *connection = worker[key];
     if ([connection.database isEqual:database]) return connection;
     if (connection.depth) return vwDatabaseError(error, @"A transaction cannot switch databases");
-    if (connection.events.count) return vwDatabaseError(error, @"Drain pending model events before switching databases");
+    if (connection.events.count || connection.reservedEvents)
+        return vwDatabaseError(error, @"Drain pending model events before switching databases");
     BOOL postgres = [database hasPrefix:@"postgresql://"] || [database hasPrefix:@"postgres://"];
     BOOL mysql = [database hasPrefix:@"mysql://"] || [database hasPrefix:@"mariadb://"];
     if (!database.length || (!postgres && !mysql && [database containsString:@"://"]))

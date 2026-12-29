@@ -1,0 +1,12 @@
+import mail
+
+fn main() {
+    invoice = mail.message("ana@example.test", "Invoice nº 42")
+    invoice = mail.cc(invoice, "billing@example.test")
+    invoice = mail.bcc(invoice, "audit@example.test")
+    invoice = mail.replyTo(invoice, "help@example.test")
+    invoice = mail.plain(invoice, "Olá Ana\n.Entry")
+    invoice = mail.html(invoice, "<p>Olá <b>Ana</b></p>")
+    invoice = mail.attach(invoice, "receipt.bin", "application/octet-stream", "AP4R/w==")
+    mail.queueOnce(arg(1), invoice, "invoice-42")?
+}

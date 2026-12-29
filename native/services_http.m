@@ -204,6 +204,8 @@ static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
 
 // Only services_media.m, which builds and checks each body, reaches these.
 static BOOL mediaRoute(NSString *prefix, const char *path) {
+    if ([prefix isEqual:@"VELA_GEMINI"])
+        return VWMatch(@(path), @"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:generateContent");
     if ([prefix isEqual:@"VELA_ELEVENLABS"])
         return !strcmp(path, "/v1/speech-to-text") ||
             VWMatch(@(path), [@"/v1/text-to-speech/[A-Za-z0-9]{1,64}[?]output_format=" stringByAppendingString:
@@ -343,6 +345,12 @@ static vx_result media(const char *profile, const char *path, NSString *type, NS
 
 vx_result VWMediaHTTP(const char *path, NSString *type, NSData *body, NSString *record, int mode) {
     return media("ai", path, type, body, record, mode);
+}
+
+vx_result VWGeminiImageHTTP(NSString *model, NSString *record) {
+    NSString *path = [NSString stringWithFormat:@"/models/%@:generateContent", model];
+    return media("gemini", path.UTF8String, @"application/json",
+                 [record dataUsingEncoding:NSUTF8StringEncoding], record, 0);
 }
 
 // VELA_ELEVENLABS_BASE, _KEY and _CA, never the openai settings.

@@ -72,7 +72,7 @@ uint64_t vx_ext_dbClock(void) { return VWDBNow(); }
 
 uint64_t vx_ext_dbLive(uint64_t key) {
     VWDBTask *t = lookup(key);
-    return !t ? 0 : t.armed ? 2 : 1;
+    return !t ? 0 : t.reactor ? 2 : 1;
 }
 
 // A single advance can decode a whole SQLite response or several server rows.
@@ -90,24 +90,44 @@ vx_result vx_ext_dbSubmit(const char *dsn, const char *sql, const char *values, 
         vx_len(sql) > 65536 || vx_len(values) > 262144 || vx_len(dsn) != strlen(dsn) ||
         vx_len(sql) != strlen(sql) || vx_len(values) != strlen(values))
         return vx_error("Invalid database task");
-    if (tasks().count >= VWDBSlots) return vx_error("Too many outstanding database tasks");
-    if (VWTransactionActive()) return vx_error("Database futures require an independent session");
     NSArray *bindings = vwParse(@(values));
+    NSString *error = nil;
+    VWDBTask *task = VWDBStatement(@(dsn), @(sql), bindings, read, &error);
+    if (!task) return vx_error(error.UTF8String);
+    return VWDBSubmit(task, ms);
+}
+
+VWDBTask *VWDBStatement(NSString *name, NSString *sql, NSArray *bindings, BOOL read, NSString **error) {
+    if (!name.length || !sql.length || !plain(name) || !plain(sql) ||
+        [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8192 ||
+        [sql lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536)
+        return vwDatabaseError(error, @"Invalid database statement");
     if (![bindings isKindOfClass:NSArray.class] || bindings.count > 128)
-        return vx_error("Expected at most 128 text or null bindings");
-    for (id v in bindings)
-        if (v != NSNull.null && !plain(v)) return vx_error("Expected a text or null binding");
-    NSString *name = @(dsn);
+        return vwDatabaseError(error, @"Expected at most 128 text or null bindings");
+    NSUInteger bytes = 0;
+    for (id v in bindings) {
+        if (v == NSNull.null) continue;
+        if (!plain(v)) return vwDatabaseError(error, @"Expected a text or null binding");
+        bytes += [v lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (bytes > 262144) return vwDatabaseError(error, @"Database bindings too large");
+    }
     VWDBTask *task = nil;
     if ([name hasPrefix:@"postgresql://"] || [name hasPrefix:@"postgres://"]) task = VWDBPostgres();
     else if ([name hasPrefix:@"mysql://"] || [name hasPrefix:@"mariadb://"]) task = VWDBMySQL();
     else if (![name containsString:@"://"] && ![name isEqual:@":memory:"]) task = VWDBFile();
-    if (!task) return vx_error("Unsupported database or missing asynchronous driver");
+    if (!task) return vwDatabaseError(error, @"Unsupported database or missing asynchronous driver");
     task.database = name;
-    task.sql = @(sql);
+    task.sql = sql;
     task.values = bindings;
     task.read = read;
     task.fd = -1;
+    return task;
+}
+
+vx_result VWDBSubmit(VWDBTask *task, uint64_t ms) {
+    if (!ms || ms > 30000) return vx_error("Invalid database deadline");
+    if (tasks().count >= VWDBSlots) return vx_error("Too many outstanding database tasks");
+    if (VWTransactionActive()) return vx_error("Database futures require an independent session");
     task.ticket = ++serial;
     task.deadline = VWDBNow() + ms;
     if (!tasks()) NSThread.currentThread.threadDictionary[context] = [NSMutableArray array];
@@ -126,7 +146,7 @@ static uint64_t drive(uint64_t selected, uint64_t until) {
         uint64_t now = VWDBNow(), wake = until;
         for (NSUInteger i = 0; i < all.count; i++) {
             VWDBTask *t = all[i];
-            if (t.armed) { fds[i] = (struct pollfd){-1, 0, 0}; continue; }
+            if (t.reactor) { fds[i] = (struct pollfd){-1, 0, 0}; continue; }
             if (t.done && (!selected || selected == t.ticket)) return t.ticket;
             fds[i] = (struct pollfd){t.done ? -1 : t.fd, t.events, 0};
             if (t.done) continue;
@@ -138,7 +158,7 @@ static uint64_t drive(uint64_t selected, uint64_t until) {
         uint64_t ready = 0;
         for (NSUInteger i = 0; i < all.count; i++) {
             VWDBTask *t = all[i];
-            if (t.done || t.armed) continue;
+            if (t.done || t.reactor) continue;
             now = VWDBNow();
             if (rc < 0 || (fds[i].revents & POLLNVAL)) {
                 t.error = @"Database poll failed";
@@ -148,21 +168,23 @@ static uint64_t drive(uint64_t selected, uint64_t until) {
             }
             if (t.done && !ready && (!selected || selected == t.ticket)) ready = t.ticket;
         }
-        if (ready || now >= until) return ready;
+        // A sibling may have spent the remainder of this step decoding rows.
+        // An await must still expire and stop its target before consuming it.
+        if (ready || (!selected && now >= until)) return ready;
     }
 }
 
 vx_result vx_ext_dbStep(uint64_t ms) {
     if (ms > 30000) return vx_error("Invalid database step");
     for (VWDBTask *t in tasks())
-        if (t.armed) return vx_error("Advance watched tasks with their reactor");
+        if (t.reactor) return vx_error("Advance watched tasks with their reactor");
     return number(drive(0, VWDBNow() + ms));
 }
 
 vx_result vx_ext_dbTake(uint64_t key) {
     VWDBTask *t = lookup(key);
     if (!t) return vx_error("Unknown database ticket");
-    if (t.armed) return vx_error("Await or cancel through the registered reactor");
+    if (t.reactor) return vx_error("Await or cancel through the registered reactor");
     drive(key, t.deadline);
     [tasks() removeObjectIdenticalTo:t];
     if (t.error) return vx_error(t.error.UTF8String);
@@ -173,7 +195,7 @@ vx_result vx_ext_dbTake(uint64_t key) {
 vx_result vx_ext_dbDrop(uint64_t key) {
     VWDBTask *t = lookup(key);
     if (!t) return vx_error("Unknown database ticket");
-    if (t.armed) return vx_error("Await or cancel through the registered reactor");
+    if (t.reactor) return vx_error("Await or cancel through the registered reactor");
     [t stop];
     [tasks() removeObjectIdenticalTo:t];
     return vx_ok("", 0);
@@ -208,7 +230,7 @@ vx_count vx_ext_dbWatch(vx_socket *slot, uint64_t id) {
 
 uint64_t vx_ext_dbInterest(uint64_t id) {
     VWDBTask *task = lookup(id);
-    if (!task || task.armed) return 0;
+    if (!task || task.reactor) return 0;
     if (task.done) return 1;
     if (task.fd < 0 || !task.events) return 2;
     return (task.events & POLLOUT) ? 4 : 3;
@@ -222,14 +244,18 @@ uint64_t vx_ext_dbWait(uint64_t id) {
     return until <= now ? 0 : until - now;
 }
 
-void vx_ext_dbArm(uint64_t id, uint64_t armed) {
-    lookup(id).armed = armed != 0;
+void vx_ext_dbArm(uint64_t id, uint64_t reactor) {
+    lookup(id).reactor = reactor;
+}
+
+uint64_t vx_ext_dbOwner(uint64_t id) {
+    return lookup(id).reactor;
 }
 
 void vx_ext_dbAdvance(uint64_t id) {
     VWDBTask *task = lookup(id);
-    if (!task || !task.armed) return;
-    task.armed = NO;
+    if (!task || !task.reactor) return;
+    task.reactor = 0;
     if (task.done) return;
     uint64_t now = VWDBNow();
     struct pollfd fd = {task.fd, task.events, 0};

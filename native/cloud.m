@@ -18,12 +18,32 @@ BOOL VWCloudKey(NSString *key) {
     return YES;
 }
 
+// These options describe the destination object. Do not send them on reads,
+// part transfers, aborts or completion of an existing multipart upload.
+NSDictionary *VWCloudEncryption(NSDictionary *env) {
+    NSString *mode = env[@"VELA_S3_SSE"], *key = env[@"VELA_S3_KMS_KEY_ID"];
+    NSString *bucket = env[@"VELA_S3_BUCKET_KEY_ENABLED"];
+    if (!mode && !key && !bucket) return @{};
+    if (![@[@"AES256", @"aws:kms", @"aws:kms:dsse"] containsObject:mode ?: @""]) return nil;
+    NSMutableDictionary *headers = [@{@"x-amz-server-side-encryption":mode} mutableCopy];
+    if (key) {
+        if ([mode isEqual:@"AES256"] || !VWMatch(key, @"[A-Za-z0-9:/_.-]{1,2048}")) return nil;
+        headers[@"x-amz-server-side-encryption-aws-kms-key-id"] = key;
+    }
+    if (bucket) {
+        if (![mode isEqual:@"aws:kms"] || ![@[@"true", @"false"] containsObject:bucket]) return nil;
+        headers[@"x-amz-server-side-encryption-bucket-key-enabled"] = bucket;
+    }
+    return headers;
+}
+
 BOOL VWCloudConfig(NSDictionary *env) {
     NSString *endpoint = env[@"VELA_S3_ENDPOINT"];
     BOOL loopback = [env[@"VELA_ENV"] isEqual:@"testing"] &&
                     VWMatch(endpoint, @"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}");
     NSString *token = env[@"VELA_S3_SESSION_TOKEN"];
     return (loopback || VWMatch(endpoint, @"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?")) &&
+        VWCloudEncryption(env) != nil &&
         (!env[@"VELA_S3_CA"] || [env[@"VELA_S3_CA"] hasPrefix:@"/"]) &&
         VWMatch(env[@"VELA_S3_BUCKET"], @"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]") &&
         VWMatch(env[@"VELA_S3_REGION"], @"[a-z0-9-]{1,63}") &&
@@ -65,6 +85,9 @@ static long transfer(NSDictionary *env, NSString *method, NSString *key, NSData 
     NSString *url = [env[@"VELA_S3_ENDPOINT"] stringByAppendingString:path];
     if (query) url = [url stringByAppendingFormat:@"?%@", query];
     NSMutableDictionary *signedExtra = [(extra ?: @{}) mutableCopy];
+    if (([method isEqual:@"PUT"] && !query.length) ||
+        ([method isEqual:@"POST"] && [query isEqual:@"uploads="]))
+        [signedExtra addEntriesFromDictionary:VWCloudEncryption(env)];
     if (file && file->ranged)
         signedExtra[@"range"] = [NSString stringWithFormat:@"bytes=%llu-%llu",
                                  (unsigned long long)file->start, (unsigned long long)file->end];

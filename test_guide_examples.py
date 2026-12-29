@@ -8,14 +8,14 @@ import subprocess
 import tempfile
 import unittest
 
-from build import HERE, ROOT, SCRATCH, include_dir
+from build import HERE, ROOT, SCRATCH, supports_db_reactor
 from cli import scaffold
 
 
 class GuideExamples(unittest.TestCase):
     def test_driver_and_service_examples(self):
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
-        reactor = "#define VX_NET_WATCH_FD 1" in (include_dir(compiler) / "vela.h").read_text()
+        reactor = supports_db_reactor(compiler)
         SCRATCH.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
             app = Path(path) / "example"
@@ -23,9 +23,9 @@ class GuideExamples(unittest.TestCase):
             if reactor:
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
-                "database": {"db", "ormVector"},
+                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch"},
                 "http": {"domains", "jsonStream"},
-                "services": {"redis", "agentSteps"},
+                "services": {"redis", "agentSteps", "slack", "mail", "aiImages"},
                 "cloud": {"cloud", "disk"},
             }.items():
                 seen = set()

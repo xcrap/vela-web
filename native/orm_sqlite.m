@@ -16,7 +16,7 @@ static id column(sqlite3_stmt *stmt, int index) {
 }
 
 id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read, NSString **error) {
-    BOOL bounded = getenv("VELA_SQLITE_TASK") != NULL;
+    BOOL bounded = getenv("VELA_SQLITE_TASK") || getenv("VELA_MODEL_TASK");
     sqlite3 *db = connection.handle;
     if (db && !connection.depth) {
         int moved = 0;

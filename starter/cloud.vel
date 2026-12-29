@@ -167,8 +167,5 @@ fn temporaryUploadUrlWithType(key: string, media: string, seconds: u64) -> Resul
 }
 
 fn temporaryUploadUrlWithHeaders(key: string, media: string, seconds: u64) -> Result {
-    url = cloudTemporary("PUT", key, seconds, "", media)?
-    headers = "{}"
-    if media != "" { headers = "{\"Content-Type\":" + json.quote(media) + "}" }
-    return success("{\"url\":" + json.quote(url) + ",\"headers\":" + headers + "}")
+    return cloudTemporary("UPLOAD", key, seconds, "", media)
 }

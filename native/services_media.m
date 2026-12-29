@@ -1,7 +1,7 @@
 #import "transport.h"
 #import "services_curl.h"
 
-// OpenAI image generation plus OpenAI and ElevenLabs speech synthesis and
+// OpenAI and Gemini image generation plus OpenAI and ElevenLabs speech synthesis and
 // transcription over the shared verified HTTPS client. media.vel checks typed options. This file bounds the
 // input, builds the upload and verifies provider output before Vela sees it.
 // Errors never include a provider body, which can echo input or account data.
@@ -72,6 +72,60 @@ vx_result vx_ext_mediaImage(const char *payload) {
                                     @"revisedPrompt":[revised isKindOfClass:NSString.class] ? revised : @""};
             NSData *json = [NSJSONSerialization dataWithJSONObject:image options:0 error:nil];
             return json ? vx_ok(json.bytes, json.length) : vx_error("invalid image response");
+        });
+    }
+}
+
+vx_result VWGeminiImageHTTP(NSString *model, NSString *record);
+
+// Gemini can return preview images marked as thoughts. Only expose one
+// visible, completed, inline image. Never return text, signatures or URLs.
+static vx_result geminiImage(NSDictionary *reply) {
+    if (![reply isKindOfClass:NSDictionary.class] || reply[@"error"])
+        return vx_error("invalid Gemini image response");
+    NSDictionary *feedback = reply[@"promptFeedback"];
+    if (feedback && (![feedback isKindOfClass:NSDictionary.class] || feedback[@"blockReason"]))
+        return vx_error("Gemini image request blocked");
+    NSArray *candidates = reply[@"candidates"];
+    NSDictionary *candidate = [candidates isKindOfClass:NSArray.class] && candidates.count == 1 ? candidates[0] : nil;
+    if (![candidate isKindOfClass:NSDictionary.class] || ![@"STOP" isEqual:candidate[@"finishReason"]])
+        return vx_error("expected one complete Gemini image candidate");
+    NSDictionary *content = candidate[@"content"];
+    NSArray *parts = [content isKindOfClass:NSDictionary.class] ? content[@"parts"] : nil;
+    if (![parts isKindOfClass:NSArray.class] || !parts.count || parts.count > 32)
+        return vx_error("invalid Gemini image parts");
+    NSDictionary *image = nil;
+    for (NSDictionary *part in parts) {
+        if (![part isKindOfClass:NSDictionary.class]) return vx_error("invalid Gemini image part");
+        NSNumber *thought = part[@"thought"];
+        if (thought && (![thought isKindOfClass:NSNumber.class] ||
+                        CFGetTypeID((__bridge CFTypeRef)thought) != CFBooleanGetTypeID()))
+            return vx_error("invalid Gemini thought flag");
+        if (thought.boolValue) continue;
+        if (part[@"fileData"]) return vx_error("expected an inline Gemini image");
+        if (!part[@"inlineData"] && [part[@"text"] isKindOfClass:NSString.class]) continue;
+        if (image || part[@"text"] || ![part[@"inlineData"] isKindOfClass:NSDictionary.class])
+            return vx_error("expected one inline Gemini image");
+        image = part[@"inlineData"];
+    }
+    if (!image) return vx_error("missing Gemini image");
+    NSString *encoded = image[@"data"], *mime = image[@"mimeType"];
+    NSString *actual = [encoded isKindOfClass:NSString.class] ? imageType(decode(encoded)) : nil;
+    if ([@"image/jpg" isEqual:mime]) mime = @"image/jpeg";
+    if (!actual || ![actual isEqual:mime]) return vx_error("expected a matching base64 PNG, JPEG or WebP image");
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"base64":encoded, @"mime":actual} options:0 error:nil];
+    return json ? vx_ok(json.bytes, json.length) : vx_error("invalid Gemini image");
+}
+
+vx_result vx_ext_mediaGeminiImage(const char *model, const char *payload) {
+    @autoreleasepool {
+        if (!vx_len(model) || vx_len(model) > 128 || vx_len(model) != strlen(model) ||
+            !VWMatch(@(model), @"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"))
+            return vx_error("invalid Gemini image model");
+        NSString *record = payloadOf(payload);
+        if (!record) return vx_error("expected a JSON media request");
+        return finish(VWGeminiImageHTTP(@(model), record), ^vx_result(NSString *body, NSDictionary *headers) {
+            return geminiImage(parse([body dataUsingEncoding:NSUTF8StringEncoding]));
         });
     }
 }

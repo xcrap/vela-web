@@ -1,0 +1,124 @@
+import json
+import orm
+
+// One immutable list of model commands for one database transaction.
+// Values remain data. The worker binds them with the standard ORM builder.
+struct Batch {
+    database: string
+    steps: string
+    count: u64
+}
+
+fn start(database: string) -> Batch {
+    return Batch(database, "", 0)
+}
+
+fn add(batch: Batch, query: orm.Query, op: string, fields: string) -> Result<Batch> {
+    if batch.database != query.database { return failure("A transaction cannot switch databases") }
+    if batch.count >= 64 { return failure("Expected up to 64 transaction steps") }
+    steps = batch.steps
+    if batch.count > 0 { steps = steps + "," }
+    steps = steps + "[" + json.quote(query.model) + "," + json.quote(op) + "," +
+        json.quote("[" + query.filters + "]") + "," + json.quote(query.ordering) + "," +
+        text(query.number) + "," + text(query.size) + "," + json.quote(fields) + "]"
+    if steps.len > 262142 { return failure("Transaction too large") }
+    return success(Batch(batch.database, steps, batch.count + 1))
+}
+
+fn first(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "first", "")
+}
+
+fn firstOrFail(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "firstOrFail", "")
+}
+
+fn forUpdate(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "forUpdate", "")
+}
+
+fn all(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "all", "")
+}
+
+fn count(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "count", "")
+}
+
+fn insert(batch: Batch, model: string, fields: string) -> Result<Batch> {
+    return add(batch, orm.table(batch.database, model), "insert", fields)
+}
+
+fn insertMany(batch: Batch, model: string, rows: string) -> Result<Batch> {
+    return add(batch, orm.table(batch.database, model), "insertMany", rows)
+}
+
+fn upsert(batch: Batch, model: string, rows: string, identity: string, changes: string) -> Result<Batch> {
+    payload = "[" + json.quote(rows) + "," + json.quote(identity) + "," + json.quote(changes) + "]"
+    return add(batch, orm.table(batch.database, model), "upsert", payload)
+}
+
+fn update(batch: Batch, query: orm.Query, fields: string) -> Result<Batch> {
+    return add(batch, query, "update", fields)
+}
+
+fn increment(batch: Batch, query: orm.Query, column: string, delta: i64) -> Result<Batch> {
+    return add(batch, query, "increment", "[" + json.quote(column) + "," + text(delta) + "]")
+}
+
+fn delete(batch: Batch, query: orm.Query) -> Result<Batch> {
+    return add(batch, query, "delete", "")
+}
+
+fn matchRow(batch: Batch, operation: string, model: string, key: string, value: string, fields: string) -> Result<Batch> {
+    data = "[" + json.quote(key) + "," + json.quote(value) + "," + json.quote(fields) + "]"
+    return add(batch, orm.table(batch.database, model), operation, data)
+}
+
+fn firstOrCreate(batch: Batch, model: string, key: string, value: string, defaults: string) -> Result<Batch> {
+    return matchRow(batch, "firstOrCreate", model, key, value, defaults)
+}
+
+fn updateOrCreate(batch: Batch, model: string, key: string, value: string, fields: string) -> Result<Batch> {
+    return matchRow(batch, "updateOrCreate", model, key, value, fields)
+}
+
+fn link(batch: Batch, target: orm.Link, operation: string, keys: string) -> Result<Batch> {
+    data = "[" + json.quote(target.id) + "," + json.quote(target.definition) + "," + json.quote(keys) + "]"
+    return add(batch, orm.table(target.database, target.model), operation, data)
+}
+
+fn related(batch: Batch, target: orm.Link) -> Result<Batch> {
+    return link(batch, target, "related", "[]")
+}
+
+fn attach(batch: Batch, target: orm.Link, keys: string) -> Result<Batch> {
+    return link(batch, target, "attach", keys)
+}
+
+fn attachWithPivot(batch: Batch, target: orm.Link, keys: string, fields: string) -> Result<Batch> {
+    return link(batch, target, "attachWithPivot",
+        "[" + json.quote(keys) + "," + json.quote(fields) + "]")
+}
+
+fn syncWithPivot(batch: Batch, target: orm.Link, keys: string, fields: string) -> Result<Batch> {
+    return link(batch, target, "syncWithPivot",
+        "[" + json.quote(keys) + "," + json.quote(fields) + "]")
+}
+
+fn updatePivot(batch: Batch, target: orm.Link, key: string, fields: string) -> Result<Batch> {
+    return link(batch, target, "updatePivot",
+        "[" + json.quote(key) + "," + json.quote(fields) + "]")
+}
+
+fn detach(batch: Batch, target: orm.Link, keys: string) -> Result<Batch> {
+    return link(batch, target, "detach", keys)
+}
+
+fn sync(batch: Batch, target: orm.Link, keys: string) -> Result<Batch> {
+    return link(batch, target, "sync", keys)
+}
+
+fn toggle(batch: Batch, target: orm.Link, keys: string) -> Result<Batch> {
+    return link(batch, target, "toggle", keys)
+}

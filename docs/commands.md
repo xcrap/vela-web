@@ -40,6 +40,10 @@ The [resource walkthrough](tooling.md) creates an editable Vela controller, a SQ
 
 Open the HTML file locally to search operations and expand request and response schemas. Generated clients use caller-supplied credentials. Keep internal endpoint descriptions private.
 
+## Check service integrations
+
+Run [`./vela web providers:verify`](services.md#verify-local-providers) from the source checkout after provisioning the local tools. Pass `ai`, `search`, `storage`, `mail` or `sqs` to select one or more services. The command prints a JSON report and exits unsuccessfully if a requested check fails or lacks a prerequisite.
+
 ## Distribute a provider
 
 Use `package:index CATALOG -o DIRECTORY` to [publish a static HTTPS catalog](providers.md#publish-an-https-catalog). Search with `package:search URL --sha256 DIGEST`. Use [`--token-env NAME` for private catalogs and `--cache DIR --offline`](providers.md#private-catalogs-and-offline-installs) to reuse verified downloads. The [install walkthrough](registry.md) covers selecting a provider, verifying its lock offline, testing imported Vela code and restoring a missing module. Use `package:update APP URL --sha256 DIGEST` to preview a new snapshot before applying it.

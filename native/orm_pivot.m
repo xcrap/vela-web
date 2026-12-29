@@ -137,7 +137,7 @@ static id reconcile(VWConnection *db, NSString *model, NSNumber *owner, NSArray 
     if (current.count - drop.count + add.count > maxLinks)
         return vwDatabaseError(error, @"Too many related keys");
     BOOL observed = [db.observed containsObject:spec[2]];
-    if (observed && db.events.count + (add.count > 0) + (drop.count > 0) + (change.count > 0) > 1024)
+    if (observed && db.events.count + db.reservedEvents + (add.count > 0) + (drop.count > 0) + (change.count > 0) > 1024)
         return vwDatabaseError(error, @"Drain pending model events before writing");
     if (add.count) {
         NSMutableArray *values = [NSMutableArray array];
@@ -188,14 +188,18 @@ static id operation(VWConnection *db, NSString *model, NSNumber *owner, NSArray 
     return [db transaction:result ? @"commit" : @"rollback" error:error] ? result : nil;
 }
 
+id vwRunLink(VWConnection *db, NSString *table, NSString *key, NSString *definition,
+             NSString *op, NSString *keys, NSString **error) {
+    NSArray *spec = [op isEqual:@"related"] ? vwParse(definition) : vwPivot(definition);
+    return operation(db, vwIdentifier(table, db.mysql), positive(key), spec, op, vwParse(keys), error);
+}
+
 vx_result vx_ext_ormLink(const char *database, const char *table, const char *key, const char *definition,
                          const char *op, const char *keys) {
     @autoreleasepool {
         NSString *error;
         VWConnection *db = vwConnect(@(database), &error);
-        NSArray *spec = [@(op) isEqual:@"related"] ? vwParse(@(definition)) : vwPivot(@(definition));
-        id result = db ? operation(db, vwIdentifier(@(table), db.mysql), positive(@(key)),
-                                   spec, @(op), vwParse(@(keys)), &error) : nil;
+        id result = db ? vwRunLink(db, @(table), @(key), @(definition), @(op), @(keys), &error) : nil;
         return vwDatabaseResult(result, error);
     }
 }

@@ -72,15 +72,22 @@ fn attach(m: Message, filename: string, contentType: string, data: string) -> Me
 
 // Version 1 outbox envelope. The worker validates it again before contacting a provider.
 fn envelope(m: Message) -> Result {
+    return encoded(m, "")
+}
+
+fn encoded(m: Message, template: string) -> Result {
     if m.problem != "" { return failure(m.problem) }
-    if m.plain == "" && m.html == "" { return failure("mail needs a plain or HTML body") }
+    if template == "" && m.plain == "" && m.html == "" { return failure("mail needs a plain or HTML body") }
+    if template != "" && (m.plain != "" || m.html != "") { return failure("template mail cannot include a body") }
     toList = addresses(m.addresses, 't')?
     ccList = addresses(m.addresses, 'c')?
     blind = addresses(m.addresses, 'b')?
     replies = addresses(m.addresses, 'r')?
     data = "{\"v\":1,\"to\":[" + toList + "],\"cc\":[" + ccList + "],\"bcc\":[" + blind + "],\"reply_to\":[" +
         replies + "],\"text\":" + json.quote(m.plain) + ",\"html\":" + json.quote(m.html) +
-        ",\"attachments\":[" + m.files + "]}"
+        ",\"attachments\":[" + m.files + "]"
+    if template != "" { data = data + ",\"template\":" + template }
+    data = data + "}"
     if data.len > 1048576 { return failure("mail message exceeds 1 MiB") }
     return success(data)
 }
@@ -92,7 +99,80 @@ fn queue(database: string, m: Message) -> Result {
 }
 
 fn queueOnce(database: string, m: Message, operation: string) -> Result {
-    data = envelope(m)?
+    return enqueue(database, m, operation, envelope(m)?)
+}
+
+// A published Resend template owns both bodies. Keep the operation ID
+// separate from the provider's idempotency key, which belongs to the row.
+fn queueTemplate(database: string, m: Message, id: string, variables: string) -> Result {
+    return queueTemplateOnce(database, m, id, variables, "")
+}
+
+fn queueTemplateOnce(database: string, m: Message, id: string, variables: string, operation: string) -> Result {
+    if id == "" || id.len > 128 { return failure("invalid Resend template ID") }
+    for c in id {
+        if !alnum(c) && c != '_' && c != '-' { return failure("invalid Resend template ID") }
+    }
+    checkVariables(variables)?
+    template = "{\"id\":" + json.quote(id) + ",\"variables\":" + variables + "}"
+    return enqueue(database, m, operation, encoded(m, template)?)
+}
+
+fn checkVariables(data: string) -> Result {
+    if data.len > 1048576 { return failure("template variables exceed 1 MiB") }
+    json.parse(data)?
+    i = json.skip(data, 0)
+    if data[i] != '{' { return failure("expected template variables object") }
+    seen = dict()
+    i = json.skip(data, i + 1)
+    while i < data.len && data[i] != '}' {
+        name = json.stringAt(data, i)?
+        if name == "" || name.len > 50 || name == "FIRST_NAME" || name == "LAST_NAME" ||
+            name == "EMAIL" || name == "UNSUBSCRIBE_URL" { return failure("invalid template variable") }
+        for c in name {
+            if !alnum(c) && c != '_' { return failure("invalid template variable") }
+        }
+        before = seen.len
+        internKey(mut seen, name)
+        if before == seen.len || seen.len > 128 { return failure("expected up to 128 distinct template variables") }
+        start = json.skip(data, json.skip(data, json.next(data, i)) + 1)
+        end = json.next(data, start)
+        if data[start] == '"' {
+            value = json.stringAt(data, start)?
+            count = 0
+            for c in value {
+                if c < 128 || c >= 192 { count = count + 1 }
+            }
+            if count > 2000 { return failure("template string exceeds 2000 characters") }
+        } else if !templateNumber(slice(data, start, end)?) {
+            return failure("expected a template string or bounded decimal")
+        }
+        i = json.skip(data, end)
+        if data[i] == ',' { i = json.skip(data, i + 1) }
+    }
+    return success("")
+}
+
+// Input has already passed JSON validation. Compare the magnitude while
+// reading the integer part so even very long numbers cannot overflow.
+fn templateNumber(value: string) -> bool {
+    n = 0
+    fraction = false
+    for c in value {
+        if c == '.' { fraction = true }
+        else if c >= '0' && c <= '9' {
+            if fraction {
+                if n == 9007199254740991 && c != '0' { return false }
+            } else {
+                n = n * 10 + c - '0'
+                if n > 9007199254740991 { return false }
+            }
+        } else if c != '-' { return false }
+    }
+    return true
+}
+
+fn enqueue(database: string, m: Message, operation: string, data: string) -> Result {
     if services.serviceFake("mail") == 1 { return services.serviceRecord("mail", m.subject, m.primary, data) }
     // The separate channel keeps text in an ordinary services.mail body from being read as an envelope.
     return sqlite.exec(database,

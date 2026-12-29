@@ -1,6 +1,6 @@
 #import "transport.h"
 
-// Algolia and Typesense adapters. ormsearch.vel maps records and reads replies.
+// Hosted search adapters. ormsearch.vel maps records and reads replies.
 // This file owns origins, keys, index prefixes and the write guards.
 // Defined in orm_search.m.
 BOOL VWSearchOrigin(NSString *origin, BOOL testing);
@@ -35,22 +35,53 @@ static NSData *algoliaBatch(NSString *value, NSString *action) {
     return [NSJSONSerialization dataWithJSONObject:input options:0 error:NULL];
 }
 
-// Typesense imports JSON Lines. Reserialize each checked record onto one line.
-static NSData *typesenseLines(NSString *value) {
+// Typesense and Turbopuffer store a text ID. Only document arrays reach
+// their bulk endpoints. The caller cannot supply additional command fields.
+static NSArray *textRows(NSString *value) {
     NSArray *rows = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
     if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 100) return nil;
-    NSMutableData *lines = [NSMutableData data];
     NSMutableSet *seen = [NSMutableSet set];
     for (NSDictionary *row in rows) {
         NSString *key = [row isKindOfClass:NSDictionary.class] ? row[@"id"] : nil;
-        NSData *line = [key isKindOfClass:NSString.class] && VWSearchName(key) && ![seen containsObject:key] ?
-                           [NSJSONSerialization dataWithJSONObject:row options:0 error:NULL] : nil;
-        if (!line) return nil;
+        if (![key isKindOfClass:NSString.class] || !VWSearchName(key) || [seen containsObject:key]) return nil;
         [seen addObject:key];
+    }
+    return rows;
+}
+
+static NSData *typesenseLines(NSString *value) {
+    NSArray *rows = textRows(value);
+    if (!rows) return nil;
+    NSMutableData *lines = [NSMutableData data];
+    for (NSDictionary *row in rows) {
+        NSData *line = [NSJSONSerialization dataWithJSONObject:row options:0 error:NULL];
+        if (!line) return nil;
         if (lines.length) [lines appendBytes:"\n" length:1];
         [lines appendData:line];
     }
     return lines;
+}
+
+// Select one full-text attribute explicitly. Querying the first offset+limit
+// rows keeps rank order without claiming a total the provider does not return.
+static NSDictionary *namespaceRequest(NSString *op, NSString *field, NSString *value,
+                                      uint64_t offset, uint64_t limit) {
+    if ([op isEqual:@"delete"]) return VWSearchName(value) ? @{@"deletes":@[value]} : nil;
+    if ([op isEqual:@"search"]) {
+        if (!limit || limit > 100 || offset > 1000 - limit || !value.length || VWUTF8(value).length > 4096)
+            return nil;
+        return @{@"rank_by":@[field, @"BM25", value], @"top_k":@(offset + limit), @"include_attributes":@(YES)};
+    }
+    BOOL patch = [op isEqual:@"update"];
+    if (!patch && ![op isEqual:@"replace"]) return nil;
+    NSArray *rows = textRows(value);
+    if (!rows) return nil;
+    for (NSDictionary *row in rows) {
+        if ((!patch || row[field]) && ![row[field] isKindOfClass:NSString.class]) return nil;
+        for (NSString *name in row) if ([name hasPrefix:@"$"]) return nil;
+    }
+    NSString *command = patch ? @"patch_rows" : @"upsert_rows";
+    return @{command:rows, @"schema":@{field:@{@"type":@"string", @"full_text_search":@(YES)}}};
 }
 
 // Each provider reads only its own variables. Searches use the search key and
@@ -59,9 +90,10 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
                         uint64_t limit) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     BOOL algolia = [provider isEqual:@"algolia"], search = [op isEqual:@"search"];
-    if (!(algolia || [provider isEqual:@"typesense"]) || ![env[@"VELA_SEARCH_PROVIDER"] isEqual:provider])
+    BOOL turbo = [provider isEqual:@"turbopuffer"];
+    if (!(turbo || algolia || [provider isEqual:@"typesense"]) || ![env[@"VELA_SEARCH_PROVIDER"] isEqual:provider])
         return vx_error("Invalid VELA_SEARCH_PROVIDER");
-    NSString *prefix = algolia ? @"VELA_ALGOLIA_" : @"VELA_TYPESENSE_";
+    NSString *prefix = algolia ? @"VELA_ALGOLIA_" : turbo ? @"VELA_TURBOPUFFER_" : @"VELA_TYPESENSE_";
     NSString *role = search ? @"SEARCH_KEY" : @"WRITE_KEY";
     NSString *key = env[[prefix stringByAppendingString:role]];
     NSString *other = env[[prefix stringByAppendingString:search ? @"WRITE_KEY" : @"SEARCH_KEY"]];
@@ -76,16 +108,30 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     else {
         if (algolia && !origin)
             origin = [NSString stringWithFormat:@"https://%@%@.algolia.net", app.lowercaseString, search ? @"-dsn" : @""];
+        if (turbo && !origin) {
+            NSString *region = env[@"VELA_TURBOPUFFER_REGION"];
+            if (!VWMatch(region, @"[a-z][a-z0-9-]{1,61}[a-z0-9]")) return vx_error("Invalid VELA_TURBOPUFFER_REGION");
+            origin = [NSString stringWithFormat:@"https://%@.turbopuffer.com", region];
+        }
         if (!VWSearchOrigin(origin, NO)) problem = @"ENDPOINT";
     }
     if (problem) return vx_error([NSString stringWithFormat:@"Invalid %@%@", prefix, problem].UTF8String);
     if (!VWSearchName(index) || scope.length + index.length > 128) return vx_error("Invalid search index");
     NSString *target = [scope stringByAppendingString:index];
-    NSString *base = [origin stringByAppendingFormat:@"%@%@", algolia ? @"/1/indexes/" : @"/collections/", target];
+    NSString *base = [origin stringByAppendingFormat:@"%@%@", algolia ? @"/1/indexes/" : turbo ? @"/v2/namespaces/" : @"/collections/", target];
     NSString *url, *method = @"POST", *type = @"application/json";
     NSData *body = nil;
     BOOL merge = [op isEqual:@"update"];
-    if (search) {
+    if (turbo) {
+        NSString *field = env[@"VELA_TURBOPUFFER_QUERY_BY"];
+        if (![op isEqual:@"delete"] && (!VWMatch(field, @"[a-zA-Z_][a-zA-Z0-9_]{0,63}") || [field isEqual:@"id"]))
+            return vx_error("Invalid VELA_TURBOPUFFER_QUERY_BY");
+        url = search ? [base stringByAppendingString:@"/query"] : base;
+        NSDictionary *request = namespaceRequest(op, field, value, offset, limit);
+        if (!request) return vx_error("Invalid Turbopuffer request");
+        body = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
+        if (!body) return vx_error("Invalid Turbopuffer request");
+    } else if (search) {
         if (!limit || limit > 100 || offset > 1000000 || VWUTF8(value).length > 4096)
             return vx_error("Invalid search query, limit or offset");
         NSDictionary *request;
@@ -127,6 +173,7 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     NSArray *credentials = algolia ? @[[@"X-Algolia-Application-Id: " stringByAppendingString:app],
                                        [@"X-Algolia-API-Key: " stringByAppendingString:key]]
                                    : @[[@"X-TYPESENSE-API-KEY: " stringByAppendingString:key]];
+    if (turbo) credentials = @[[@"Authorization: Bearer " stringByAppendingString:key]];
     NSArray *headers = [credentials arrayByAddingObjectsFromArray:
                         @[[@"Content-Type: " stringByAppendingString:type], @"Accept: application/json"]];
     NSMutableData *data = [NSMutableData data];
@@ -151,7 +198,7 @@ vx_result vx_ext_ormSearchHosted(const char *provider, const char *op, const cha
 vx_result vx_ext_ormSearchProvider(void) {
     @autoreleasepool {
         NSString *name = NSProcessInfo.processInfo.environment[@"VELA_SEARCH_PROVIDER"] ?: @"meilisearch";
-        if (![@[@"meilisearch", @"algolia", @"typesense"] containsObject:name])
+        if (![@[@"meilisearch", @"algolia", @"typesense", @"turbopuffer"] containsObject:name])
             return vx_error("Invalid VELA_SEARCH_PROVIDER");
         return vx_ok(name.UTF8String, strlen(name.UTF8String));
     }

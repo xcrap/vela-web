@@ -248,9 +248,13 @@ fn having(grouping: Group, op: string, threshold: string) -> Group {
     return next
 }
 
+fn groupOptions(grouping: Group, operation: string, column: string) -> string {
+    return "[" + json.quote(operation) + "," + json.quote(column) +
+        "," + json.quote(grouping.keys) + ",[" + grouping.predicates + "]]"
+}
+
 fn grouped(query: Query, grouping: Group, operation: string, column: string) -> Result {
-    return execute(query, "grouped", "[" + json.quote(operation) + "," + json.quote(column) +
-        "," + json.quote(grouping.keys) + ",[" + grouping.predicates + "]]")
+    return execute(query, "grouped", groupOptions(grouping, operation, column))
 }
 
 fn groupCount(query: Query, grouping: Group) -> Result {
@@ -274,14 +278,19 @@ fn groupMax(query: Query, grouping: Group, column: string) -> Result {
 }
 
 // Each side keeps its own filters. The first query supplies the result page.
-fn combine(query: Query, other: Query, operation: string, key: string, otherKey: string,
+fn combination(query: Query, other: Query, key: string, otherKey: string,
            columns: string, otherColumns: string) -> Result {
     if query.database != other.database { return failure("Both queries must use the same database") }
     if other.ordering != "" || other.number != 0 || other.size != 0 {
         return failure("Apply ordering and pagination to the first query only")
     }
-    return execute(query, operation, "[" + json.quote(other.model) + ",[" + other.filters + "]," +
+    return success("[" + json.quote(other.model) + ",[" + other.filters + "]," +
         json.quote(key) + "," + json.quote(otherKey) + "," + json.quote(columns) + "," + json.quote(otherColumns) + "]")
+}
+
+fn combine(query: Query, other: Query, operation: string, key: string, otherKey: string,
+           columns: string, otherColumns: string) -> Result {
+    return execute(query, operation, combination(query, other, key, otherKey, columns, otherColumns)?)
 }
 
 fn join(query: Query, other: Query, key: string, otherKey: string, columns: string, otherColumns: string) -> Result {
