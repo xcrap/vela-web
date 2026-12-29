@@ -198,7 +198,7 @@ class Search(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
         cls.exe = cls.base / "client"
-        for module in ("orm.vel", "ormsearch.vel"):
+        for module in ("orm.vel", "ormsearch.vel", "searchOutbox.vel", "strings.vel", "support.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(SOURCE)
         compile_app(cls.base, cls.exe)

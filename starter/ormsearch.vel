@@ -1,5 +1,7 @@
 import json
 import orm
+import searchOutbox
+import strings
 
 // Supply an application-owned index name. Origins, index prefixes and
 // credentials never cross the Vela call boundary. VELA_SEARCH_PROVIDER selects
@@ -267,6 +269,123 @@ fn transaction(query: orm.Query, index: string, columns: string,
         item = json.at(keys, i)
     }
     return success(Sync(result.value, "[" + joinText(receipts, ",") + "]", "[" + joinText(failed, ",") + "]"))
+}
+
+// Public: provision the outbox before accepting writes. It must live in
+// the same durable database as the indexed model.
+fn install(database: string) -> Result {
+    if database == ":memory:" { return failure("Search outbox requires durable storage") }
+    ormSearchScope(database, "_vx_search_outbox", "id", "check")?
+    return searchOutbox.install(database)
+}
+
+fn outboxKey(query: orm.Query, index: string, columns: string) -> Result {
+    if query.database == ":memory:" { return failure("Search outbox requires durable storage") }
+    checkScope(query, index, columns, "validate")?
+    return searchOutbox.fingerprint(query, provider()?, index, columns)
+}
+
+// Public: enqueue a known key as part of a bulk mutation or retry a parked
+// delivery. Calling this inside an ORM transaction joins that transaction.
+fn enqueue(query: orm.Query, index: string, columns: string, id: string) -> Result {
+    if !searchName(id) { return failure("Invalid search document ID") }
+    return searchOutbox.stage(query.database, outboxKey(query, index, columns)?, id, false)
+}
+
+// Public: list the document IDs that exhausted their retry budget.
+fn parked(query: orm.Query, index: string, columns: string, limit: u64) -> Result {
+    if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
+    queue = searchOutbox.entries(query.database, outboxKey(query, index, columns)?)
+    exhausted = orm.whereCompare(queue, "failures", ">=", "10")
+    return orm.pluck(orm.page(exhausted, 1, limit), "doc_id")
+}
+
+fn stageChanges(query: orm.Query, scope: string, debounce: bool) -> Result {
+    keys = ormSearchScope(query.database, query.model, "", "keys")?
+    seen = dict()
+    i = 0
+    item = json.at(keys, i)
+    while item.ok {
+        id = item.value
+        if !searchName(id) { return failure("Invalid search document ID") }
+        if !hasKey(seen, id) {
+            seen[id] = 1
+            searchOutbox.stage(query.database, scope, id, debounce)?
+        }
+        i = i + 1
+        item = json.at(keys, i)
+    }
+    return success("")
+}
+
+fn recordChanges(query: orm.Query, index: string, columns: string, debounce: bool,
+    work: scoped fn(string) -> Result) -> Result {
+    scope = outboxKey(query, index, columns)?
+    checkScope(query, index, columns, "begin")?
+    result = work(query.database)
+    if result.ok {
+        staged = stageChanges(query, scope, debounce)
+        if !staged.ok { result = failure(staged.error) }
+    }
+    if !result.ok {
+        ormSearchScope(query.database, query.model, columns, "rollback")?
+        return failure(result.error)
+    }
+    ormSearchScope(query.database, query.model, columns, "commit")?
+    return result
+}
+
+// Public: commit model changes and their delivery records atomically.
+// Neither the callback nor the database commit waits for the provider.
+fn durable(query: orm.Query, index: string, columns: string, work: scoped fn(string) -> Result) -> Result {
+    return recordChanges(query, index, columns, false, work)
+}
+
+// Public: wait for five quiet seconds per key, up to a minute from the first edit.
+fn debounced(query: orm.Query, index: string, columns: string, work: scoped fn(string) -> Result) -> Result {
+    return recordChanges(query, index, columns, true, work)
+}
+
+struct Delivery {
+    succeeded: u64
+    pending: u64
+    failed: u64
+}
+
+fn deliver(query: orm.Query, index: string, columns: string, row: string) -> Result {
+    uid = json.getString(row, "task_uid")?
+    if uid != "" { return task(index, uid) }
+    return sync(query, index, columns, json.getString(row, "doc_id")?)
+}
+
+// Public: a worker supplies the trusted visibility query and projection.
+// Each candidate gets at most one network call in this pass.
+fn drain(query: orm.Query, index: string, columns: string, limit: u64) -> Result<Delivery> {
+    if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
+    checkScope(query, index, columns, "check")?
+    queue = searchOutbox.entries(query.database, outboxKey(query, index, columns)?)
+    rows = searchOutbox.candidates(queue, limit)?
+    succeeded = 0
+    pending = 0
+    failed = 0
+    i = 0
+    item = json.at(rows, i)
+    while item.ok {
+        row = item.value
+        entry = orm.where(queue, "id", json.getString(row, "id")?)
+        current = orm.where(entry, "revision", json.getString(row, "revision")?)
+        token = strings.uuid()
+        if searchOutbox.claim(current, row, token)? == "1" {
+            leased = orm.where(entry, "lease", token)
+            state = searchOutbox.finish(leased, row, deliver(query, index, columns, row))?
+            if state == "succeeded" { succeeded = succeeded + 1 }
+            else if state == "pending" { pending = pending + 1 }
+            else { failed = failed + 1 }
+        }
+        i = i + 1
+        item = json.at(rows, i)
+    }
+    return success(Delivery(succeeded, pending, failed))
 }
 
 fn delete(index: string, id: string) -> Result {

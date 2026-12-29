@@ -1,0 +1,127 @@
+import json
+import orm
+import scan
+import strings
+import support
+
+extern fn ormSearchFingerprint(scope: string) -> Result
+
+// Run once during application setup. All later writes use the model
+// connection, including when a callback has opened a savepoint.
+fn install(database: string) -> Result {
+    engine = ""
+    if strings.startsWith(database, "mysql://") || strings.startsWith(database, "mariadb://") {
+        engine = " ENGINE=InnoDB"
+    }
+    return orm.schema(database, "CREATE TABLE IF NOT EXISTS _vx_search_outbox (" +
+        "scope_key VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, doc_id VARCHAR(128) NOT NULL, " +
+        "revision VARCHAR(36) NOT NULL, task_uid VARCHAR(16) NOT NULL, failures INTEGER NOT NULL, " +
+        "available_at BIGINT NOT NULL, defer_until BIGINT NOT NULL, lease VARCHAR(36) NOT NULL DEFAULT '', " +
+        "lease_until BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (scope_key, id))" + engine)
+}
+
+fn fingerprint(query: orm.Query, provider: string, index: string, columns: string) -> Result {
+    return ormSearchFingerprint("[" + json.quote(provider) + "," + json.quote(index) + "," +
+        json.quote(query.model) + "," + json.quote(query.filters) + "," + json.quote(columns) + "]")
+}
+
+fn entries(database: string, scope: string) -> orm.Query {
+    return orm.where(orm.table(database, "_vx_search_outbox"), "scope_key", scope)
+}
+
+// A newer write supersedes any outstanding task. Leave the old lease intact
+// so the successor waits until a running request finishes or its lease expires.
+fn stage(database: string, scope: string, id: string, debounce: bool) -> Result {
+    key = ormSearchFingerprint(id)?
+    now = support.unixTime()
+    due = now
+    cap = 0
+    changes = "revision,task_uid,failures,available_at"
+    if debounce {
+        due = now + 5
+        cap = now + 60
+    } else {
+        changes = changes + ",defer_until"
+    }
+    row = "{\"scope_key\":" + json.quote(scope) + ",\"id\":" + json.quote(key) +
+        ",\"doc_id\":" + json.quote(id) + ",\"revision\":" + json.quote(strings.uuid()) +
+        ",\"task_uid\":\"\",\"failures\":0,\"available_at\":" + text(due) +
+        ",\"defer_until\":" + text(cap) + "}"
+    saved = orm.upsert(database, "_vx_search_outbox", "[" + row + "]", "scope_key,id", changes)?
+    if debounce {
+        // The upsert owns this row until the outer commit. The first edit
+        // after a claim starts a new window, even while the old worker runs.
+        entry = orm.where(entries(database, scope), "id", key)
+        bound = orm.value(entry, "defer_until")?
+        until = scan.integer(bound, 0)
+        if until.end != bound.len || until.value < 0 { return failure("Invalid search debounce deadline") }
+        if until.value == 0 {
+            orm.update(entry, "{\"defer_until\":" + text(cap) + "}")?
+        } else if u64(until.value) < due {
+            orm.update(entry, "{\"available_at\":" + bound + "}")?
+        }
+    }
+    return success(saved)
+}
+
+fn ready(queue: orm.Query, now: u64) -> orm.Query {
+    due = orm.whereCompare(queue, "available_at", "<=", text(now))
+    free = orm.whereCompare(due, "lease_until", "<=", text(now))
+    return orm.whereCompare(free, "failures", "<", "10")
+}
+
+fn candidates(queue: orm.Query, limit: u64) -> Result {
+    due = ready(queue, support.unixTime())
+    return orm.all(orm.page(orm.orderBy(due, "available_at", false), 1, limit))
+}
+
+// Each conditional update is atomic. Never hold a transaction during HTTP.
+// Retain the last lease token after release to invalidate stale candidate lists.
+fn claim(entry: orm.Query, row: string, token: string) -> Result {
+    now = support.unixTime()
+    same = orm.where(entry, "lease", json.getString(row, "lease")?)
+    return orm.update(ready(same, now), "{\"defer_until\":0,\"lease\":" + json.quote(token) +
+        ",\"lease_until\":" + text(now + 30) + "}")
+}
+
+fn postpone(entry: orm.Query, uid: string, failures: u64, delay: u64) -> Result {
+    return orm.update(entry, "{\"lease_until\":0,\"task_uid\":" + json.quote(uid) +
+        ",\"failures\":" + text(failures) + ",\"available_at\":" + text(support.unixTime() + delay) + "}")
+}
+
+// A transport failure during a poll must retain the task ID. A terminal
+// provider failure requires a fresh read and a new submission instead.
+fn finish(leased: orm.Query, row: string, response: Result) -> Result {
+    current = orm.where(leased, "revision", json.getString(row, "revision")?)
+    uid = json.getString(row, "task_uid")?
+    prior = json.get(row, "failures")?
+    count = scan.integer(prior, 0)
+    if count.end != prior.len || count.value < 0 || count.value >= 10 {
+        return failure("Invalid search retry count")
+    }
+    status = ""
+    if response.ok { status = json.getString(response.value, "status")? }
+    changed = "0"
+    state = "pending"
+    if status == "succeeded" {
+        changed = orm.delete(current)?
+        state = "succeeded"
+    } else if status == "enqueued" || status == "processing" {
+        if uid == "" { uid = json.get(response.value, "taskUid")? }
+        // Submission alone is not success. Repeated task failures must
+        // eventually reach the same retry limit as connection failures.
+        changed = postpone(current, uid, u64(count.value), 1)?
+    } else {
+        if status == "failed" || status == "canceled" { uid = "" }
+        delay = 30
+        if count.value == 0 { delay = 1 }
+        if count.value == 1 { delay = 5 }
+        changed = postpone(current, uid, u64(count.value) + 1, delay)?
+        state = "failed"
+    }
+    if changed == "1" { return success(state) }
+    // A concurrent commit changed the revision, or a new worker owns the
+    // expired lease. Only release a lease that is still ours.
+    orm.update(leased, "{\"lease_until\":0}")?
+    return success("pending")
+}

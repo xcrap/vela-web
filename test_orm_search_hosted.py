@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -26,6 +27,17 @@ import ormsearch
 import json
 
 fn run(op: string, index: string, input: string) -> Result {
+    if op == "deliver" {
+        books = orm.table(input, "books")
+        report = ormsearch.drain(books, index, "id, title", 1)?
+        return success("[" + text(report.succeeded) + "," + text(report.pending) + "," + text(report.failed) + "]")
+    }
+    if op == "stage" {
+        ormsearch.install(input)?
+        return ormsearch.durable(orm.table(input, "books"), index, "id, title", fn[](db) {
+            return orm.insert(db, "books", "{\"id\":1,\"title\":\"Atlas\",\"private\":\"omit\"}")
+        })
+    }
     if op == "page" { return ormsearch.page(index, input, 1, 2) }
     if op == "search" { return ormsearch.search(index, input, 1) }
     if op == "task" { return ormsearch.task(index, input) }
@@ -190,7 +202,7 @@ class HostedSearch(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
         cls.exe = cls.base / "client"
-        for module in ("orm.vel", "ormsearch.vel"):
+        for module in ("orm.vel", "ormsearch.vel", "searchOutbox.vel", "strings.vel", "support.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(SOURCE)
         compile_app(cls.base, cls.exe)
@@ -242,6 +254,30 @@ class HostedSearch(unittest.TestCase):
         for token in (READ, WRITE, MEILI):
             self.assertNotIn(token, result.stdout + result.stderr)
         return json.loads(result.stdout) if ok else result.stderr
+
+    def test_outbox_waits_for_publication_only_on_async_providers(self):
+        for provider in self.providers:
+            with self.subTest(provider=provider):
+                self.server.calls = []
+                db = self.base / (provider + ".sqlite")
+                connection = sqlite3.connect(db, isolation_level=None)
+                self.addCleanup(connection.close)
+                connection.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, private TEXT)")
+                self.assertEqual(self.invoke(provider, "stage", db), 1)
+                self.assertFalse(self.server.calls)
+                batch = self.invoke(provider, "deliver", db)
+                self.assertEqual(len(self.server.calls), 1)
+                self.assertIn("Atlas", str(self.server.calls[0]))
+                self.assertNotIn("omit", str(self.server.calls[0]))
+                if provider == "algolia":
+                    self.assertEqual(batch, [0, 1, 0])
+                    self.assertEqual(connection.execute("SELECT task_uid FROM _vx_search_outbox").fetchall(),
+                                     [("1234567890123",)])
+                    connection.execute("UPDATE _vx_search_outbox SET available_at=0")
+                    batch = self.invoke(provider, "deliver", db)
+                    self.assertEqual(self.server.calls[-1], ("GET", "/1/indexes/staging_books/task/1234567890123", None))
+                self.assertEqual(batch, [1, 0, 0])
+                self.assertFalse(connection.execute("SELECT 1 FROM _vx_search_outbox").fetchall())
 
     def test_algolia_batches_receipts_and_tasks(self):
         accepted = {"taskUid": 1234567890123, "indexUid": "books", "status": "enqueued"}
