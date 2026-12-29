@@ -196,7 +196,9 @@ static BOOL aiRoute(NSString *prefix, const char *path, BOOL stream) {
     if ([prefix isEqual:@"VELA_GEMINI"])
         return VWMatch(@(path), [@"/models/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:" stringByAppendingString:
                        stream ? @"streamGenerateContent[?]alt=sse" : @"(?:generateContent|embedContent|batchEmbedContents)"]);
-    return !strcmp(path, "/chat/completions") || (!stream && [prefix isEqual:@"VELA_AI"] && !strcmp(path, "/embeddings"));
+    if (!stream && [prefix isEqual:@"VELA_AI"] &&
+        (!strcmp(path, "/embeddings") || !strcmp(path, "/responses"))) return YES;
+    return !strcmp(path, "/chat/completions");
 }
 
 // ElevenLabs output formats with a known container, matched against the whole query.

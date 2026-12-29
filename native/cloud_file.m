@@ -220,3 +220,27 @@ vx_result vx_ext_cloudStream(const char *key, uint64_t offset, uint64_t length) 
         return outcome(status, &file);
     }
 }
+
+// One descriptor spans all parts. Neither the object key nor a client's
+// original upload name becomes a path on the local filesystem.
+vx_result vx_ext_cloudUploadFrom(const char *database, const char *owner, const char *name,
+                                  const char *key, uint64_t limit) {
+    @autoreleasepool {
+        if (vx_len(database) != strlen(database) || vx_len(owner) != strlen(owner) ||
+            vx_len(name) != strlen(name) || !VWMatch(@(name), @"[a-f0-9-]{36}") ||
+            vx_len(key) != strlen(key) || !VWCloudKey(@(key)) || !limit || limit > INT64_MAX)
+            return vx_error("Invalid private file, object or byte limit");
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        int dir = privateDirectory(@(database), @(owner), NO);
+        if (dir < 0) return vx_error("Private storage unavailable");
+        int fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        close(dir);
+        if (fd < 0) return vx_error("File not found");
+        struct stat st;
+        BOOL ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size >= 0 &&
+                  (uint64_t)st.st_size <= limit && VWCloudUploadFile(env, @(key), fd, st.st_size);
+        close(fd);
+        return ok ? vx_ok(key, strlen(key)) : vx_error("Private file upload failed");
+    }
+}

@@ -3,7 +3,7 @@
 
 // Where a streamed GET delivers bytes. File is the zero default.
 enum { VWCloudToFile, VWCloudToStream, VWCloudToMemory };
-enum { VWCloudErrorBytes = 65536 };
+enum { VWCloudErrorBytes = 65536, VWCloudBufferedLimit = 2 * 1024 * 1024 };
 
 typedef struct {
     int fd;
@@ -26,6 +26,7 @@ long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData 
                      NSString *query, NSMutableDictionary *response);
 long VWCloudCopy(NSDictionary *env, NSString *from, NSString *to, NSMutableData *result);
 long VWCloudDownload(NSDictionary *env, NSString *key, VWCloudFile *file);
+BOOL VWCloudUploadFile(NSDictionary *env, NSString *key, int fd, uint64_t length);
 BOOL VWCloudFramed(VWCloudFile *file);
 size_t VWCloudWriteFile(char *bytes, size_t unit, size_t count, void *target);
 NSData *VWCloudXML(NSData *data, NSUInteger limit);

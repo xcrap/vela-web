@@ -1,11 +1,9 @@
 #import "cloud.h"
 #import <curl/curl.h>
 
-enum { maxObject = 2 * 1024 * 1024 };
-
 static size_t appendChunk(char *bytes, size_t unit, size_t count, void *target) {
     NSMutableData *buffer = (__bridge NSMutableData *)target;
-    if (!unit || count > (maxObject - buffer.length) / unit) return 0;
+    if (!unit || count > (VWCloudBufferedLimit - buffer.length) / unit) return 0;
     [buffer appendBytes:bytes length:unit * count];
     return unit * count;
 }
@@ -101,7 +99,7 @@ static long transfer(NSDictionary *env, NSString *method, NSString *key, NSData 
     struct curl_slist *list = NULL;
     long status = 0;
     const char *ca = [env[@"VELA_S3_CA"] fileSystemRepresentation];
-    curl_off_t limit = file ? file->limit : maxObject;
+    curl_off_t limit = file ? file->limit : VWCloudBufferedLimit;
     // Error documents can exceed a small requested range. Keep their 64 KiB
     // discard budget separate from the strict success limit in VWCloudFramed.
     if (file && file->sink != VWCloudToFile && limit < VWCloudErrorBytes) limit = VWCloudErrorBytes;
@@ -198,7 +196,7 @@ static vx_result object(NSString *op, NSString *key, NSData *body, uint8_t *outp
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     if (!VWCloudKey(key)) return vx_error("Invalid object key");
     if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
-    if (body.length > maxObject) return vx_error("Object exceeds 2 MiB");
+    if (body.length > VWCloudBufferedLimit) return vx_error("Object exceeds 2 MiB");
     NSString *method = @{@"put":@"PUT", @"save":@"PUT", @"get":@"GET", @"fetch":@"GET",
                          @"download":@"GET", @"delete":@"DELETE", @"exists":@"HEAD"}[op];
     if (!method || ([method isEqual:@"PUT"] && !body)) return vx_error("Missing upload or invalid operation");
@@ -227,7 +225,7 @@ vx_result vx_ext_cloudRequest(const char *action, const char *key, const char *v
         NSString *op = @(action);
         NSData *body = nil;
         if ([op isEqual:@"put"]) {
-            if (vx_len(value) > maxObject) return vx_error("Object exceeds 2 MiB");
+            if (vx_len(value) > VWCloudBufferedLimit) return vx_error("Object exceeds 2 MiB");
             body = [NSData dataWithBytes:value length:vx_len(value)];
         }
         if ([op isEqual:@"save"]) body = VWCurrent().uploads[@(value)][@"data"];
@@ -238,7 +236,7 @@ vx_result vx_ext_cloudRequest(const char *action, const char *key, const char *v
 
 vx_result vx_ext_cloudWrite(const char *key, const uint8_t *bytes, uint64_t n) {
     @autoreleasepool {
-        if (n > maxObject) return vx_error("Object exceeds 2 MiB");
+        if (n > VWCloudBufferedLimit) return vx_error("Object exceeds 2 MiB");
         return object(@"put", @(key), [NSData dataWithBytes:bytes length:n], NULL, 0);
     }
 }
@@ -271,5 +269,31 @@ vx_result vx_ext_cloudHead(const char *path) {
         }
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
         return bytes ? vx_ok(bytes.bytes, bytes.length) : vx_error("Could not encode object metadata");
+    }
+}
+
+// Every chunk belongs to the version observed by HEAD. Sign both range and
+// condition and check the returned ETag, even for compatible object stores
+// that ignore request preconditions.
+vx_result vx_ext_cloudVersionRange(const char *path, const char *tag, uint64_t offset,
+                                    uint64_t total, uint8_t *bytes, uint64_t size) {
+    @autoreleasepool {
+        if (vx_len(path) != strlen(path) || !VWCloudKey(@(path)) ||
+            vx_len(tag) != strlen(tag) || !VWMatch(@(tag), @"\"[A-Za-z0-9._~+/:=-]{1,256}\"") ||
+            !size || size > 8 * 1024 * 1024 || total > INT64_MAX || offset >= total || size > total - offset)
+            return vx_error("Invalid object, version or range");
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        VWCloudFile file = {.fd = -1, .limit = size, .sink = VWCloudToMemory, .ranged = YES,
+                            .start = offset, .end = offset + size - 1, .output = bytes};
+        NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+        long status = transfer(env, @"GET", @(path), nil, nil, nil, headers, &file, @{@"if-match":@(tag)});
+        NSString *range = [NSString stringWithFormat:@"bytes %llu-%llu/%llu", (unsigned long long)offset,
+                           (unsigned long long)file.end, (unsigned long long)total];
+        BOOL framed = (status == 206 && [headers[@"content-range"] isEqual:range]) ||
+                      (status == 200 && !offset && size == total && !headers[@"content-range"]);
+        if (!framed || ![headers[@"etag"] isEqual:@(tag)] || file.written != size)
+            return vx_error("Object changed or range transfer failed");
+        return vx_ok("", 0);
     }
 }

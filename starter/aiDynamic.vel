@@ -1,0 +1,102 @@
+import agent
+import ai
+import aiTools
+import json
+
+// Public. Build one request's tool registry from trusted application data.
+// The registry is the entire allowlist. It never names code to load or run.
+fn validName(name: string) -> bool {
+    if name == "" || name.len > 64 { return false }
+    for c in name {
+        if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') &&
+            (c < '0' || c > '9') && c != '_' && c != '-' { return false }
+    }
+    return true
+}
+
+fn allowlist(tools: string) -> Result {
+    if tools.len > 65536 { return failure("tool registry too large") }
+    json.parse(tools)?
+    names = stringVector()
+    seen = dict()
+    for i in 0..9 {
+        spec = json.select(tools, "", i, false, false, true)
+        if !spec.ok {
+            if i == 0 { return failure("expected a nonempty tool registry") }
+            return success("[" + joinText(names, ",") + "]")
+        }
+        if i == 8 { return failure("allow at most eight tools") }
+        name = json.getString(spec.value, "name")?
+        description = json.getString(spec.value, "description")?
+        if !validName(name) || description == "" || description.len > 1024 {
+            return failure("invalid tool name or description")
+        }
+        registered = aiTools.parameters(name)
+        if hasKey(seen, name) || registered.ok { return failure("duplicate or reserved tool name") }
+        seen[name] = 1
+        schema = json.raw(spec.value, "parameters")?
+        if json.getString(schema, "type")? != "object" { return failure("expected an object schema") }
+        ai.aiValidate(schema)?
+        push(mut names, json.quote(name))
+    }
+    return failure("invalid tool registry")
+}
+
+fn register(tools: string, name: string, description: string, schema: string) -> Result {
+    if tools.len > 65536 || name.len > 64 || description.len > 1024 || schema.len > 65536 {
+        return failure("tool registry too large")
+    }
+    prefix = "["
+    if tools != "[]" {
+        allowlist(tools)?
+        end = json.next(tools, 0)
+        prefix = slice(tools, 0, end - 1)? + ","
+    }
+    updated = prefix + "{\"name\":" + json.quote(name) + ",\"description\":" + json.quote(description) +
+        ",\"parameters\":" + json.parse(schema)? + "}]"
+    allowlist(updated)?
+    return success(updated)
+}
+
+// Approve every request before dispatching even the first one. Each callback
+// receives the provider's correlation ID, registered name and checked JSON.
+fn ask(model: string, input: string, tools: string, rounds: u64,
+    approve: scoped fn(string, string, string) -> bool,
+    dispatch: scoped fn(string, string, string) -> Result) -> Result {
+    if rounds == 0 || rounds > 8 { return failure("expected one to eight tool rounds") }
+    allowed = allowlist(tools)?
+    history = ai.messages(input)
+    ids = dict()
+    for turn in 0..rounds + 1 {
+        message = agent.turnWith(model, history, allowed, tools)?
+        requests = json.raw(message, "tool_calls")
+        if !requests.ok { return json.getString(message, "content") }
+        if turn == rounds { return failure("tool round limit reached") }
+        calls = agent.validateWith(requests.value, allowed, tools, mut ids)?
+        keys = stringVector()
+        names = stringVector()
+        arguments = stringVector()
+        for i in 0..8 {
+            entry = json.at(calls, i)
+            if entry.ok {
+                id = json.getString(entry.value, "id")?
+                spec = json.raw(entry.value, "function")?
+                name = json.getString(spec, "name")?
+                args = json.getString(spec, "arguments")?
+                if !approve(id, name, args) { return failure("tool approval denied") }
+                push(mut keys, id)
+                push(mut names, name)
+                push(mut arguments, args)
+            }
+        }
+        history = slice(history, 0, history.len - 1)? + "," + message
+        if history.len >= 524288 { return failure("conversation too large") }
+        for i in 0..keys.len {
+            output = dispatch(keys[i], names[i], arguments[i])?
+            history = history + "," + agent.toolResult(keys[i], output)?
+            if history.len >= 524288 { return failure("conversation too large") }
+        }
+        history = history + "]"
+    }
+    return failure("tool round limit reached")
+}

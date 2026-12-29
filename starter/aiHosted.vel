@@ -1,0 +1,118 @@
+import ai
+import aiProviders
+import httpClient
+import json
+
+// Public. The application enables named capabilities on one provider. No
+// local command, user-defined endpoint or credential comes from a model.
+fn storeId(id: string) -> bool {
+    if id.len < 4 || id.len > 128 || id[0] != 'v' || id[1] != 's' || id[2] != '_' { return false }
+    for c in id {
+        if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') &&
+            c != '_' && c != '-' { return false }
+    }
+    return true
+}
+
+fn inspect(item: string, mut textParts: stringVector) -> Result {
+    kind = json.getString(item, "type")?
+    if kind == "reasoning" { return success("") }
+    if json.getString(item, "status")? != "completed" { return failure("incomplete hosted output") }
+    if kind == "web_search_call" || kind == "file_search_call" { return success("") }
+    if kind != "message" || json.getString(item, "role")? != "assistant" {
+        return failure("unexpected hosted output")
+    }
+    parts = json.raw(item, "content")?
+    json.at(parts, 0)?
+    for j in 0..33 {
+        block = json.at(parts, j)
+        if !block.ok { return success("") }
+        if j == 32 || json.getString(block.value, "type")? != "output_text" {
+            return failure("expected hosted output text")
+        }
+        push(mut textParts, json.getString(block.value, "text")?)
+    }
+    return failure("too many hosted content blocks")
+}
+
+fn completed(reply: string) -> Result {
+    if json.getString(reply, "status")? != "completed" { return failure("incomplete hosted response") }
+    output = json.raw(reply, "output")?
+    textParts = stringVector()
+    i = 0
+    item = json.at(output, i)
+    while item.ok {
+        if i == 32 { return failure("too many hosted output items") }
+        inspect(item.value, mut textParts)?
+        i = i + 1
+        item = json.at(output, i)
+    }
+    answer = joinText(textParts, "")
+    if answer == "" { return failure("missing hosted output text") }
+    return success(answer)
+}
+
+// Return the original response with source annotations for a citation UI.
+// Use completed(reply) to extract only the visible assistant text.
+fn openai(model: string, input: string, webSearch: bool, fileStore: string, maxCalls: u64) -> Result {
+    if !aiProviders.valid("openai", model) || input == "" || input.len > 131072 ||
+        maxCalls == 0 || maxCalls > 8 { return failure("invalid hosted prompt or call limit") }
+    tools = stringVector()
+    if webSearch { push(mut tools, "{\"type\":\"web_search\"}") }
+    if fileStore != "" {
+        if !storeId(fileStore) { return failure("expected an OpenAI vector store ID") }
+        push(mut tools, "{\"type\":\"file_search\",\"vector_store_ids\":[" + json.quote(fileStore) + "]}")
+    }
+    if tools.len == 0 { return failure("choose a hosted tool") }
+    payload = "{\"model\":" + json.quote(model) + ",\"input\":" + json.quote(input) +
+        ",\"store\":false,\"max_tool_calls\":" + text(maxCalls) + ",\"tools\":[" + joinText(tools, ",") + "]}"
+    reply = ai.call("/responses", payload)?
+    completed(reply)?
+    return success(reply)
+}
+
+// Skip intermediate code and execution records. They are never evaluated
+// by the application. Retain the full provider response for grounding data.
+fn geminiText(reply: string) -> Result {
+    candidate = json.at(json.raw(reply, "candidates")?, 0)?
+    if json.getString(candidate, "finishReason")? != "STOP" { return failure("incomplete hosted response") }
+    parts = json.raw(json.raw(candidate, "content")?, "parts")?
+    visible = stringVector()
+    i = 0
+    item = json.at(parts, i)
+    while item.ok {
+        if i == 32 { return failure("too many hosted output items") }
+        thought = json.raw(item.value, "thought")
+        if thought.ok && thought.value != "true" && thought.value != "false" {
+            return failure("invalid AI thought flag")
+        }
+        code = json.raw(item.value, "executableCode")
+        execution = json.raw(item.value, "codeExecutionResult")
+        if (!thought.ok || thought.value == "false") && !code.ok && !execution.ok {
+            push(mut visible, json.getString(item.value, "text")?)
+        }
+        i = i + 1
+        item = json.at(parts, i)
+    }
+    answer = joinText(visible, "")
+    if answer == "" { return failure("missing hosted output text") }
+    return success(answer)
+}
+
+fn gemini(model: string, input: string, tool: string) -> Result {
+    if !aiProviders.valid("gemini", model) || input == "" || input.len > 131072 {
+        return failure("invalid hosted prompt")
+    }
+    name = ""
+    if tool == "web_search" { name = "googleSearch" }
+    if tool == "web_fetch" { name = "urlContext" }
+    if tool == "code_execution" { name = "codeExecution" }
+    if name == "" { return failure("unsupported Gemini hosted tool") }
+    prompt = aiProviders.payload("gemini", model, input, false, "", "")?
+    data = slice(prompt, 0, prompt.len - 1)? + ",\"tools\":[{" + json.quote(name) + ":{}}]}"
+    path = aiProviders.route("gemini", model, false)
+    response = aiProviders.send("gemini", path, data, false)?
+    reply = json.parse(httpClient.requireSuccess(response)?)?
+    geminiText(reply)?
+    return success(reply)
+}

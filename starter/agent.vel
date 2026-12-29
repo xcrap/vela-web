@@ -21,7 +21,12 @@ fn taskSchema() -> string {
 // A sub-agent is offered to the model as a function taking one task string.
 fn parametersFor(name: string, agents: string) -> Result {
     spec = subagent(agents, name)
-    if spec.ok { return success(taskSchema()) }
+    if spec.ok {
+        // Runtime tools supply a checked object schema. Sub-agents use task.
+        schema = json.raw(spec.value, "parameters")
+        if schema.ok { return schema }
+        return success(taskSchema())
+    }
     return aiTools.parameters(name)
 }
 

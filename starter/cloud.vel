@@ -1,4 +1,5 @@
 import json
+import scan
 import web
 
 // Object keys come from the application after it authorizes the caller.
@@ -168,4 +169,41 @@ fn temporaryUploadUrlWithType(key: string, media: string, seconds: u64) -> Resul
 
 fn temporaryUploadUrlWithHeaders(key: string, media: string, seconds: u64) -> Result {
     return cloudTemporary("UPLOAD", key, seconds, "", media)
+}
+
+// Public: Upload one private file by ID. Authorize the owner and destination
+// before calling this synchronous helper in a job.
+extern fn cloudUploadFrom(database: string, owner: string, file: string, key: string, maxBytes: u64) -> Result
+
+fn uploadFrom(database: string, owner: string, file: string, key: string, maxBytes: u64) -> Result {
+    return cloudUploadFrom(database, owner, file, key, maxBytes)
+}
+
+extern fn cloudVersionRange(key: string, version: string, offset: u64, total: u64, mut output: u8[]) -> Result
+
+// Public: Visit bounded binary ranges at a fixed ETag. Return success(false)
+// to stop after the current chunk. The result counts delivered bytes.
+fn visit(key: string, maxBytes: u64, chunkBytes: u64,
+    visitor: scoped fn(u64, u8[]) -> Result<bool>) -> Result<u64> {
+    if maxBytes == 0 || chunkBytes == 0 || chunkBytes > 8388608 { return failure("Invalid object or chunk limit") }
+    info = metadata(key)?
+    raw = json.get(info, "size")?
+    length = scan.integer(raw, 0)
+    if length.end != raw.len || length.value < 0 || u64(length.value) > maxBytes {
+        return failure("Invalid or oversized object")
+    }
+    total = u64(length.value)
+    if total == 0 { return success(0) }
+    version = json.getString(info, "etag")?
+    offset = 0
+    while offset < total {
+        count = chunkBytes
+        if total - offset < count { count = total - offset }
+        bytes = heap(count)
+        cloudVersionRange(key, version, offset, total, mut bytes)?
+        more = visitor(offset, bytes)?
+        offset = offset + count
+        if !more { return success(offset) }
+    }
+    return success(offset)
 }

@@ -1,0 +1,33 @@
+import ai
+import aiDynamic
+import json
+import orm
+import ormVector
+
+fn schema() -> string {
+    return "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}," +
+        "\"required\":[\"query\"],\"additionalProperties\":false}"
+}
+
+fn register(tools: string, description: string) -> Result {
+    return aiDynamic.register(tools, "similarity_search", description, schema())
+}
+
+// The model supplies text only. Application code scopes the rows, selects
+// public columns and chooses an encoder compatible with the stored vectors.
+fn invoke(query: orm.Query, column: string, fields: string, options: ormVector.Options,
+    arguments: string, encode: scoped fn(string) -> Result) -> Result {
+    if arguments.len > 16384 { return failure("tool arguments too large") }
+    ai.aiCheck(schema(), json.parse(arguments)?)?
+    input = json.getString(arguments, "query")?
+    if input == "" || input.len > 4096 { return failure("invalid similarity query") }
+    ormVector.checkOptions(options)?
+    names = stringVector()
+    ormVector.columns(fields, column, mut names)?
+    if query.ordering != "" || query.number != 0 || query.size != 0 {
+        return failure("expected an unordered, unpaged similarity scope")
+    }
+    hits = ormVector.nearest(query, column, encode(input)?, fields, options)?
+    if hits.len > 16384 { return failure("similarity results too large") }
+    return success(hits)
+}

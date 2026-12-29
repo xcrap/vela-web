@@ -1,5 +1,7 @@
 # Local and S3-compatible storage
 
+See [large S3 transfers](storage-streams.md) for private-file exports and version-checked chunk callbacks.
+
 The [cloud module](../starter/cloud.vel) supports private objects and multipart uploads with a path-style S3 API. Configure a pre-existing bucket, keep it private and grant the app only the permissions it needs. Each request is synchronous and signed with AWS Signature Version 4 using CommonCrypto on macOS and OpenSSL on Linux. In-memory object reads and writes are limited to 2 MiB. A [streaming download](#download-large-objects-to-private-storage) can exceed this limit. Multipart writes accept up to 8 MiB per part.
 
 Set these variables in the server process environment. The adapter does not search local credential files or contact a metadata service.
