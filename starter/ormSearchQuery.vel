@@ -12,7 +12,7 @@ struct Options {
     clauses: string
 }
 
-// Public: start a Meilisearch query with comma-separated public fields.
+// Public: start a typed search query with comma-separated public fields.
 fn options(filterable: string, sortable: string) -> Options {
     return Options(filterable, sortable, "")
 }
@@ -124,7 +124,13 @@ fn operand(kind: string, op: string, value: string) -> Result {
     return failure("Invalid search filter")
 }
 
-fn render(options: Options, words: string) -> Result {
+// Keep values typed for hosted engines. The host renders its own operator
+// grammar and owns both the provider credentials and the actual index name.
+fn renderFor(provider: string, options: Options, words: string) -> Result {
+    meili = provider == "meilisearch"
+    if !meili && provider != "typesense" && provider != "turbopuffer" {
+        return failure("Search options require Meilisearch, Typesense or Turbopuffer")
+    }
     raw = options.clauses
     if raw.len > 65536 || words.len > 4096 { return failure("Search query too large") }
     filterable = dict()
@@ -150,11 +156,25 @@ fn render(options: Options, words: string) -> Result {
             if !hasKey(sortable, field) || hasKey(sorted, field) || sorts.len == 8 ||
                 (op != "asc" && op != "desc") || value != "" { return failure("Invalid search sort") }
             sorted[field] = 1
-            push(mut sorts, json.quote(field + ":" + op))
+            if provider == "typesense" && (field == "id" || sorts.len >= 3) {
+                return failure("Typesense accepts up to three sort fields excluding id")
+            }
+            if meili {
+                push(mut sorts, json.quote(field + ":" + op))
+            } else {
+                push(mut sorts, "[" + json.quote(field) + "," + json.quote(op) + "]")
+            }
         } else {
             if !hasKey(filterable, field) || filters.len == 16 { return failure("Invalid search filter field or count") }
-            filter = field + " " + op + " " + operand(kind, op, value)?
-            push(mut filters, json.quote(filter))
+            data = operand(kind, op, value)?
+            if meili {
+                push(mut filters, json.quote(field + " " + op + " " + data))
+            } else {
+                if field == "id" && (kind == "boolean" || op != "=" && op != "!=" && kind != "list") {
+                    return failure("Hosted search IDs support equality and membership only")
+                }
+                push(mut filters, "[" + json.quote(field) + "," + json.quote(op) + "," + data + "]")
+            }
         }
         i = json.skip(clauses, end)
         if i < clauses.len && clauses[i] == ',' { i = json.skip(clauses, i + 1) }
@@ -163,14 +183,40 @@ fn render(options: Options, words: string) -> Result {
         "],\"sort\":[" + joinText(sorts, ",") + "]}")
 }
 
-// Public: filter and order in Meilisearch before taking the requested page.
+fn render(options: Options, words: string) -> Result {
+    return renderFor("meilisearch", options, words)
+}
+
+fn hits(provider: string, index: string, body: string, offset: u64, limit: u64) -> Result {
+    if provider == "meilisearch" {
+        reply = ormsearch.ormSearch("query", index, body, offset, limit)?
+        return json.raw(reply, "hits")
+    }
+    reply = ormsearch.jsonObject(ormsearch.ormSearchHosted(provider, "query", index, body, offset, limit)?)?
+    error = json.raw(reply, "error")
+    if error.ok { return failure("Search service rejected the query") }
+    if provider == "turbopuffer" {
+        // The provider already applied the offset. Validate this page only.
+        return json.raw(ormsearch.rankedPage(reply, 0, limit)?, "hits")
+    }
+    results = json.raw(reply, "results")?
+    extra = json.at(results, 1)
+    if extra.ok { return failure("Unexpected Typesense result count") }
+    search = ormsearch.jsonObject(json.at(results, 0)?)?
+    problem = json.raw(search, "error")
+    if problem.ok { return failure("Search service rejected the query") }
+    if !ormsearch.wholeText(json.raw(search, "found")?) { return failure("Invalid Typesense result count") }
+    return ormsearch.stored(provider, json.raw(search, "hits")?, limit)
+}
+
+// Public: apply filters and sorting on the selected engine before pagination.
 // Only return current SQL rows, preserving the visibility query and hit rank.
 fn models(scope: orm.Query, index: string, columns: string, words: string, options: Options,
     offset: u64, limit: u64) -> Result {
-    if ormsearch.provider()? != "meilisearch" { return failure("Search options require Meilisearch") }
+    provider = ormsearch.provider()?
     ormsearch.checkScope(scope, index, columns, "check")?
-    reply = ormsearch.ormSearch("query", index, render(options, words)?, offset, limit)?
-    ids = ormsearch.documentKeys(json.raw(reply, "hits")?)?
+    body = renderFor(provider, options, words)?
+    ids = ormsearch.documentKeys(hits(provider, index, body, offset, limit)?)?
     return ormsearch.loadKeys(scope, columns, ids, limit, false)
 }
 

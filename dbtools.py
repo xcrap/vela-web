@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from build import compile_app
+from build import compiler_environment, compile_app
 from dbschema import Blueprint, identifier, quoted
 
 HERE = Path(__file__).resolve().parent
@@ -44,6 +44,7 @@ def add_commands(commands, *, packaged=False):
         if name == "db:model":
             command.add_argument("table")
             command.add_argument("--refresh", action="store_true", help="regenerate an unchanged generated file")
+            command.add_argument("--writes", action="store_true", help="include typed drafts and model writes")
 
 # The compiled driver speaks JSON lines on private pipes. URLs never enter argv.
 DRIVER = """extern fn ormConnection(fallback: string) -> string
@@ -339,7 +340,8 @@ def run(args, app, local, bundled=False):
             os.close(os.open(local, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     with session(app, local, bundled) as db:
         if args.command in ("db:model", "db:check"):
-            return models(db, app, getattr(args, "table", None), getattr(args, "refresh", False))
+            return models(db, app, getattr(args, "table", None), getattr(args, "refresh", False),
+                          getattr(args, "writes", False))
         print(migrate(db, app, args.command, getattr(args, "steps", 1)))
 
 
@@ -374,7 +376,91 @@ def columns(db, table):
     return fields
 
 
-def record_source(table, fields):
+def check_write_key(db, table):
+    """The lifecycle helpers require a unique scalar ID for scoped writes."""
+    catalog = {
+        "sqlite": 'SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk',
+        "postgres": """SELECT k.column_name AS name FROM information_schema.key_column_usage k
+            JOIN information_schema.table_constraints c ON c.constraint_schema=k.constraint_schema
+            AND c.constraint_name=k.constraint_name AND c.table_name=k.table_name
+            WHERE k.table_schema=current_schema() AND k.table_name=? AND c.constraint_type='PRIMARY KEY'
+            ORDER BY k.ordinal_position""",
+        "mysql": """SELECT column_name AS name FROM information_schema.key_column_usage
+            WHERE table_schema=DATABASE() AND table_name=? AND constraint_name='PRIMARY'
+            ORDER BY ordinal_position""",
+    }
+    keys = db.rows(catalog[db.dialect], identifier(table))
+    if [row["name"] for row in keys] != ["id"]:
+        raise ValueError("Typed writes need id as the sole primary key")
+
+
+def write_methods(table, fields, timestamps):
+    """Generate a model-specific draft and validate even directly constructed drafts."""
+    kinds = {identifier(f["name"]): f["type"] for f in fields}
+    key = kinds.get("id")
+    if key not in ("string", "i64"):
+        raise ValueError("Typed writes need an integer or text id")
+    encode = "text(id)" if key == "i64" else "id"
+    generated = {"id", "rowid", "oid", "created_at", "updated_at"}
+    methods = ["struct Draft {", "    fields: string", "}", "",
+               "fn draft() -> Draft {", '    return Draft("{}")', "}", ""]
+    checks = []
+    projection = ["id"]
+    for field in fields:
+        name, kind = field["name"], field["type"]
+        if name in generated:
+            continue
+        projection.append(name)
+        setter = {"string": "withText", "i64": "withInteger", "bool": "withBoolean"}[kind]
+        methods += [f"fn set_{name}(changes: Draft, value: {kind}) -> Result<Draft> {{",
+                    f'    return success(Draft(ormModel.{setter}(changes.fields, "{name}", value)?))', "}", ""]
+        checks.append(f'        if column == "{name}" {{')
+        if kind == "i64":
+            checks += ["            number = scan.integer(raw, 0)",
+                       "            valid = number.end == raw.len && text(number.value) == raw"]
+        elif kind == "string":
+            checks.append("            valid = raw[0] == '\"'")
+        else:
+            checks.append('            valid = raw == "true" || raw == "false" || raw == "0" || raw == "1"')
+        if not field["required"]:
+            methods += [f"fn clear_{name}(changes: Draft) -> Result<Draft> {{",
+                        f'    return success(Draft(ormModel.withNull(changes.fields, "{name}")?))', "}", ""]
+            checks.append('            if raw == "null" { valid = true }')
+        checks.append("        }")
+    methods.append("fn checked(changes: Draft) -> Result {")
+    if not timestamps:
+        methods += [f'    if modelHooks.timestamps("{table}") {{',
+                    f'        return failure("Disable timestamps for {table} in modelHooks.timestamps")', "    }"]
+    methods += [
+        "    names = dict()", "    fields = ormModel.columns(changes.fields, mut names)?",
+        "    for i in 0..names.len {", "        column = keyAt(names, i)",
+        "        raw = json.raw(fields, column)?", "        valid = false", *checks,
+        '        if !valid { return failure("Invalid model field " + column) }', "    }",
+        "    return success(fields)", "}", "",
+        "fn create(database: string, changes: Draft) -> Result {",
+        f'    return ormModel.create(database, "{table}", checked(changes)?)', "}", "",
+        f"fn scopedKey(scope: orm.Query, id: {key}) -> Result {{",
+        f'    if scope.model != "{table}" || scope.ordering != "" || scope.number != 0 || scope.size != 0 {{',
+        f'        return failure("Expected an unordered, unpaged {table} scope")', "    }",
+        *(['    if id == "" { return failure("Missing model ID") }'] if key == "string" else []),
+        f"    return success({encode})", "}", "",
+        f"fn update(scope: orm.Query, id: {key}, changes: Draft) -> Result {{",
+        "    return ormModel.update(scope, scopedKey(scope, id)?, checked(changes)?)", "}", "",
+        f"fn delete(scope: orm.Query, id: {key}) -> Result {{",
+        "    return ormModel.delete(scope, scopedKey(scope, id)?)", "}", "",
+        f"fn replicate(scope: orm.Query, id: {key}, changes: Draft) -> Result<Draft> {{",
+        "    key = scopedKey(scope, id)?", "    overrides = checked(changes)?",
+        '    target = orm.page(orm.where(scope, "id", key), 1, 1)',
+        f'    row = json.at(orm.select(target, "{",".join(projection)}")?, 0)?',
+        '    if json.get(row, "id")? != key { return failure("Expected one canonical model ID") }',
+        "    copy = Draft(ormModel.replicate(row, overrides)?)",
+        "    return success(Draft(checked(copy)?))", "}", "",
+    ]
+    return methods
+
+
+def record_source(table, fields, writes=False):
+    identifier(table)
     members = ["    valid: bool"]
     checks, values, methods = [], [], []
     for i, field in enumerate(fields):
@@ -410,18 +496,34 @@ def record_source(table, fields):
         methods += [f'    return orm.where(query, "{name}", {encode})', "}", ""]
     if len(members) > 8:
         raise ValueError("A Vela record fits seven fields, including nullable flags. Use an explicit projection.")
-    lines = ["import orm", "import json", "import scan", "", "struct Record {", *members, "}", "",
+    imports = ["import orm", "import json", "import scan"]
+    if writes:
+        timestamps = {"created_at", "updated_at"} <= {f["name"] for f in fields}
+        imports.append("import ormModel")
+        if not timestamps:
+            imports.append("import modelHooks")
+        methods.extend(write_methods(table, fields, timestamps))
+    lines = [*imports, "", "struct Record {", *members, "}", "",
              "fn query(database: string) -> orm.Query {", f'    return orm.table(database, "{table}")', "}", "",
              "fn decode(row: string) -> Record {", "    valid = true", *checks,
              "    return Record(valid, " + ", ".join(values) + ")", "}", "", *methods]
     body = "\n".join(lines)
     schema = sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
     digest = sha256(body.encode()).hexdigest()
-    return f"// vela web db:model {table} {schema} {digest}\n" + body
+    mode = "writes " if writes else ""
+    return f"// vela web db:model {table} {mode}{schema} {digest}\n" + body
 
 
-def models(db, app, table, refresh):
-    if not table:
+def generated_source(db, table, writes):
+    fields = columns(db, table)
+    if writes:
+        check_write_key(db, table)
+    return record_source(table, fields, writes)
+
+
+def models(db, app, table, refresh, writes=False):
+    compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
+    if table is None:
         found = 0
         for path in sorted(app.glob("*_record.vel")):
             if path.is_symlink():
@@ -430,14 +532,15 @@ def models(db, app, table, refresh):
             if not text.startswith("// vela web db:model "):
                 continue
             name = path.name[:-len("_record.vel")]
-            if record_source(name, columns(db, name)) != text:
+            with_writes = text.startswith(f"// vela web db:model {name} writes ")
+            if generated_source(db, name, with_writes) != text:
                 raise ValueError(f"Schema or generated code changed for {name}. Review the changes before regenerating.")
-            subprocess.run([ROOT / "vela", "check", path], check=True)
+            subprocess.run([compiler, "check", path], env=compiler_environment(), check=True)
             found += 1
         if not found:
             raise ValueError("No generated models. Run db:model APP TABLE first.")
         return
-    source = record_source(table, columns(db, table))
+    identifier(table)
     target = app / f"{table}_record.vel"
     if target.is_symlink():
         raise ValueError(f"Refusing a linked model file: {target}")
@@ -445,15 +548,18 @@ def models(db, app, table, refresh):
         if not refresh:
             raise ValueError(f"Model already exists: {target}")
         header, _, body = target.read_text(encoding="utf-8").partition("\n")
-        if (not header.startswith(f"// vela web db:model {table} ") or
-                header.split()[-1] != sha256(body.encode()).hexdigest()):
+        marker = re.fullmatch(rf"// vela web db:model {table} (writes )?[0-9a-f]{{64}} ([0-9a-f]{{64}})", header)
+        if not marker or marker[2] != sha256(body.encode()).hexdigest():
             raise ValueError(f"Refusing to overwrite an edited model: {target}")
+        writes = writes or bool(marker[1])
+    source = generated_source(db, table, writes)
     with tempfile.NamedTemporaryFile("w", dir=app, suffix=".vel", delete=False, encoding="utf-8") as file:
         staging = Path(file.name)
         file.write(source)
     try:
         # Type-check as a sibling so the user's installed orm.vel participates.
-        subprocess.run([ROOT / "vela", "check", staging], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([compiler, "check", staging], env=compiler_environment(),
+                       check=True, stdout=subprocess.DEVNULL)
         if refresh:
             staging.replace(target)
         else:

@@ -674,7 +674,7 @@ Use `ormsearch.keys(visible, "public_essays", words, 0, 20)?` for current IDs al
 
 ### Filter, sort and load related search results
 
-Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for Meilisearch filters and sorting before pagination. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
+Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for filters and sorting before pagination on Meilisearch, Typesense and Turbopuffer. Review [engine limits](search-profiles.md#filter-and-order-across-engines) before selecting fields. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
 
 ```vela
 import orm
@@ -694,9 +694,9 @@ fn findEssays(database: string, author: string, words: string, offset: u64) -> R
 }
 ```
 
-For just the parent records call `ormSearchQuery.models(visible, "public_essays", "id, title", words, options, offset, 20)`. Both calls request only IDs from Meilisearch, then load current SQL values in rank order using the caller's visibility scope. Keep every authorization condition in that scope. The helper applies relation conditions separately. Here the approved notes for all visible essays take one additional query. Include any local foreign key required by an owner relation in the parent projection.
+For just the parent records call `ormSearchQuery.models(visible, "public_essays", "id, title", words, options, offset, 20)`. Both calls request only IDs from the search engine, then load current SQL values in rank order using the caller's visibility scope. Keep every authorization condition in that scope. The helper applies relation conditions separately. Here the approved notes for all visible essays take one additional query. Include any local foreign key required by an owner relation in the parent projection.
 
-Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
+Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Typesense limits sorting to three fields and excludes `id`. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
 
 ### Synchronize models after commit
 
@@ -1022,7 +1022,7 @@ For manual control, call `orm.begin(db)?` and then `return orm.finish(db, writeP
 
 ## Typed records
 
-`db:model APP tags` reads column metadata and writes `tags_record.vel` beside your controllers. Import the generated module to use typed filters and field access.
+`db:model APP tags` reads column metadata and writes `tags_record.vel` beside your controllers. Import the generated module to use typed filters and field access. Add `--writes` for [typed drafts and scoped changes](model-lifecycle.md#generate-typed-writes) on a table with a single primary key named `id`.
 
 ```vela
 import orm

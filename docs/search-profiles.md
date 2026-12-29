@@ -55,3 +55,30 @@ print(words.failed + vectorsDone.failed)
 Only `refresh` and `nearest` in this module call an AI provider. Pass an explicitly configured `openai` or `gemini` provider and a matching model, or use [custom encoders](database.md#refresh-embeddings-after-commit) for local inference. Monitor delivery results and parked IDs. Backfill existing rows with `ormsearch.enqueueAll` and `ormSemantic.enqueueAll`. When changing embedding models, choose a fresh name and column and complete a new backfill.
 
 [Regression tests](../test_search_profiles.py) use disposable SQLite, a loopback settings endpoint and fake AI responses.
+
+## Filter and order across engines
+
+[Typed queries](../starter/ormSearchQuery.vel) use the same field lists on Meilisearch, Typesense and Turbopuffer. Pass trusted lists, validate user choices and use a SQL visibility query for each reader. The provider filters and sorts before applying the offset and limit. The ORM fetches authorized rows from SQL in provider order, so hidden or deleted hits can shorten a page.
+
+```vela
+import orm
+import ormSearchQuery
+
+fn largeBooks(database: string, words: string) -> Result {
+    public = orm.where(orm.table(database, "books"), "visible", "1")
+    options = ormSearchQuery.options("size", "size")
+    options = ormSearchQuery.whereInteger(options, "size", ">=", i64(20))
+    options = ormSearchQuery.orderBy(options, "size", true)
+    return ormSearchQuery.models(public, "books", "id, title", words, options, 0, 10)
+}
+```
+
+All three engines support text and boolean equality or inequality, integer comparisons, membership and exclusion. Combine up to 16 filters. Use 1–100 values of one type for a list. A hosted ID is text, including an integer written from SQL. Use equality or membership for ID filters. Configure each field's index type and filtering or sorting capability before querying it.
+
+| Engine | Ordering and page limits |
+| --- | --- |
+| Meilisearch | Up to eight sort fields. The index must allow each field. |
+| [Typesense](https://typesense.org/docs/29.0/api/search.html) | Up to three sort fields, excluding `id`. Text uses exact backtick literals. Backticks, wildcards, ampersands and vertical bars in text filters are rejected. |
+| [Turbopuffer](https://turbopuffer.com/docs/query) | Up to eight sort fields. Without sorting, results use BM25 relevance. Attribute sorting uses the [ContainsAnyToken filter](https://turbopuffer.com/docs/filtering) on the configured full-text field to retain matching documents. Use nonempty terms and keep offset plus limit within 1,000. |
+
+The two hosted engines require a separate search key. Each request asks for IDs only. Unsupported clauses and Algolia typed queries fail without sending a provider request. Use `ormsearch.models` for a basic Algolia search. The [TLS tests](../test_orm_search_query.py) check the outgoing JSON, credential selection, visibility and result ordering with synthetic records.

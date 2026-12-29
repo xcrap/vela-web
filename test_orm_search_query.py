@@ -1,4 +1,4 @@
-"""Exercise typed Meilisearch requests and ranked, scoped eager loads on loopback."""
+"""Exercise typed search requests and ranked, scoped eager loads on loopback."""
 
 from http.server import ThreadingHTTPServer
 import json
@@ -12,7 +12,9 @@ import unittest
 
 from build import HERE, SCRATCH, compile_app
 import test_orm_search as search
+import test_orm_search_hosted as hosted
 from test_orm_search_models import Provider
+from test_services_production import certificates
 
 
 SOURCE = r'''import json
@@ -28,14 +30,14 @@ fn run(op: string, index: string, input: string) -> Result {
     if op == "paged" { scope = orm.page(scope, 1, 2) }
     if op == "projection" { columns = "title" }
     settings = ormSearchQuery.options("tag, price, printed", "price,id")
-    if op == "models" || op == "eager" {
+    if op == "models" || op == "eager" || op == "typesense" || op == "relevance" {
         settings = ormSearchQuery.whereText(settings, "tag", "=", "a OR b")
         settings = ormSearchQuery.whereInteger(settings, "price", ">=", i64(0) - 5)
         settings = ormSearchQuery.whereBoolean(settings, "printed", "!=", false)
         settings = ormSearchQuery.whereIn(settings, "id", "[1,4,5]")
         settings = ormSearchQuery.whereNotIn(settings, "tag", "[\"rare\", \"été\"]")
-        settings = ormSearchQuery.orderBy(settings, "price", true)
-        settings = ormSearchQuery.orderBy(settings, "id", false)
+        if op != "relevance" { settings = ormSearchQuery.orderBy(settings, "price", true) }
+        if op == "models" || op == "eager" { settings = ormSearchQuery.orderBy(settings, "id", false) }
     }
     if op == "field" { settings = ormSearchQuery.whereText(settings, value, "=", "ok") }
     if op == "literal" { settings = ormSearchQuery.whereText(settings, "tag", "=", value) }
@@ -44,6 +46,14 @@ fn run(op: string, index: string, input: string) -> Result {
     if op == "list" { settings = ormSearchQuery.whereIn(settings, "id", value) }
     if op == "invalid" { settings.clauses = value }
     if op == "fields" { settings.filterable = value }
+    if op == "bad-id" { settings = ormSearchQuery.whereInteger(settings, "id", ">", i64(1)) }
+    if op == "many-sorts" {
+        settings.sortable = "price,title,printed,tag"
+        settings = ormSearchQuery.orderBy(settings, "price", true)
+        settings = ormSearchQuery.orderBy(settings, "title", true)
+        settings = ormSearchQuery.orderBy(settings, "printed", true)
+        settings = ormSearchQuery.orderBy(settings, "tag", true)
+    }
     if op == "duplicate" {
         settings = ormSearchQuery.orderBy(settings, "id", false)
         settings = ormSearchQuery.orderBy(settings, "id", true)
@@ -69,6 +79,24 @@ fn main() {
 '''
 
 
+class HostedQuery(hosted.Fixture):
+    def typesense(self, body, lines):
+        if (self.path != "/multi_search" or self.headers.get("X-TYPESENSE-API-KEY") != hosted.READ
+                or "Authorization" in self.headers):
+            return self.send(401, {"error": hosted.WRITE})
+        result = {"found": 100, "hits": [{"document": row} for row in self.server.hits]}
+        if self.server.failed:
+            result = {"error": hosted.READ}
+        return self.send(200, {"results": [result]})
+
+    def turbopuffer(self, body):
+        if (self.path != "/v2/namespaces/staging_books/query"
+                or self.headers.get("Authorization") != "Bearer " + hosted.READ
+                or "X-TYPESENSE-API-KEY" in self.headers):
+            return self.send(401, {"error": hosted.WRITE})
+        return self.send(200, {"error": hosted.READ} if self.server.failed else {"rows": self.server.hits})
+
+
 class SearchQuery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -90,8 +118,29 @@ class SearchQuery(unittest.TestCase):
                    "VELA_ENV": "testing", "VELA_MEILI_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
                    "VELA_MEILI_SEARCH_KEY": search.READ, "VELA_MEILI_API_KEY": search.ADMIN}
 
+        context = certificates(cls.base)
+        secure = cls.secure = ThreadingHTTPServer(("127.0.0.1", 0), HostedQuery)
+        cls.addClassCleanup(secure.server_close)
+        secure.socket = context.wrap_socket(secure.socket, server_side=True)
+        Thread(target=secure.serve_forever, daemon=True).start()
+        cls.addClassCleanup(secure.shutdown)
+        cls.origin = f"https://127.0.0.1:{secure.server_port}"
+        cls.providers = {}
+        for provider in ("typesense", "turbopuffer"):
+            prefix = "VELA_" + provider.upper() + "_"
+            cls.providers[provider] = {
+                "VELA_SEARCH_PROVIDER": provider, "VELA_MEILI_API_KEY": hosted.MEILI,
+                prefix + "SEARCH_KEY": hosted.READ, prefix + "WRITE_KEY": hosted.WRITE,
+                prefix + "ENDPOINT": cls.origin, prefix + "CA": str(cls.base / "ca.pem"),
+                prefix + "INDEX_PREFIX": "staging_", prefix + "QUERY_BY": "title",
+            }
+
     def setUp(self):
         self.server.calls = []
+        self.secure.calls = []
+        self.secure.failed = False
+        self.secure.hits = [{"id": "2"}, {"id": "4", "title": "Stale", "debug": hosted.READ},
+                            {"id": "3"}, {"id": "1"}]
         self.server.hits = [{"id": 2}, {"id": 9}, {"id": "4", "title": "Stale", "private": "do not leak"},
                             {"id": 3, "tenant": "red"}, {"id": 1}, {"id": 5}]
         self.path = self.base / (self._testMethodName + ".sqlite")
@@ -108,6 +157,56 @@ class SearchQuery(unittest.TestCase):
 
     def client(self, op, value="", **options):
         return search.Search.invoke(self, op, json.dumps([str(self.path), value]), **options)
+
+    def query(self, provider, op, value="", **options):
+        return hosted.HostedSearch.invoke(self, provider, op, json.dumps([str(self.path), value]), **options)
+
+    def test_typesense_applies_allowlisted_fields_before_the_page(self):
+        self.assertEqual(self.query("typesense", "typesense", VELA_TYPESENSE_WRITE_KEY=None),
+                         [[{"id": 4, "title": "Current"}, {"id": 1, "title": "One"}], 1])
+        self.assertEqual(self.secure.calls, [("POST", "/multi_search", {"searches": [{
+            "collection": "staging_books", "q": "read", "query_by": "title", "include_fields": "id",
+            "limit": 8, "offset": 3, "sort_by": "price:desc",
+            "filter_by": "tag:=`a OR b` && price:>=-5 && printed:!=false && id:=[1,4,5] && tag:!=[`rare`,`été`]",
+        }]})])
+
+    def test_turbopuffer_filters_text_when_ordering_by_attributes(self):
+        self.assertEqual(self.query("turbopuffer", "eager", VELA_TURBOPUFFER_WRITE_KEY=None), [[
+            {"id": 4, "title": "Current", "notes": [{"body": "first"}, {"body": "second"}]},
+            {"id": 1, "title": "One", "notes": [{"body": "one"}]}], 2])
+        filters = [["tag", "Eq", "a OR b"], ["price", "Gte", -5], ["printed", "NotEq", False],
+                   ["id", "In", ["1", "4", "5"]], ["tag", "NotIn", ["rare", "été"]]]
+        self.assertEqual(self.secure.calls, [("POST", "/v2/namespaces/staging_books/query", {
+            "rank_by": [["price", "desc"], ["id", "asc"]], "limit": 8, "offset": 3,
+            "include_attributes": False, "filters": ["And", [*filters, ["title", "ContainsAnyToken", "read"]]],
+        })])
+        self.query("turbopuffer", "relevance")
+        self.assertEqual(self.secure.calls[-1][2], {"rank_by": ["title", "BM25", "read"], "limit": 8,
+                                                  "offset": 3, "include_attributes": False, "filters": ["And", filters]})
+
+    def test_unsupported_hosted_expressions_never_send_a_request(self):
+        for provider in self.providers:
+            for op, value in (("bad-id", ""), ("field", "private"), ("operator", "LIKE"),
+                              ("sort", "private"), ("list", "[null]")):
+                with self.subTest(provider=provider, op=op):
+                    self.query(provider, op, value, ok=False)
+            self.query(provider, "plain", ok=False, **{"VELA_" + provider.upper() + "_SEARCH_KEY": None})
+        for op, value in (("models", ""), ("many-sorts", ""), ("literal", "a` || price:>1"),
+                          ("literal", "*"), ("literal", "a && b")):
+            with self.subTest(op=op, value=value):
+                self.query("typesense", op, value, ok=False)
+        self.assertEqual(self.secure.calls, [])
+        self.assertEqual(self.server.calls, [])
+
+    def test_hosted_rejections_and_invalid_rankings_never_return_partial_pages(self):
+        for provider in self.providers:
+            self.secure.failed = True
+            self.query(provider, "plain", ok=False)
+            self.secure.failed = False
+            for hits in ([{"id": "1"}, {"id": 1}], [{"id": "01"}], [{"id": "1"}] * 9):
+                self.secure.hits = hits
+                self.query(provider, "plain", ok=False)
+        self.assertEqual(self.server.calls, [])
 
     def test_request_carries_bounded_filters_sort_and_paging_and_preserves_scope(self):
         self.assertEqual(self.client("models"), [[{"id": 4, "title": "Current"}, {"id": 1, "title": "One"},
@@ -152,8 +251,9 @@ class SearchQuery(unittest.TestCase):
     def test_invalid_queries_and_unsupported_providers_never_fall_back(self):
         for op in ("transaction", "paged", "projection", "count", "duplicate"):
             self.client(op, ok=False)
-        for provider in ("typesense", "algolia", "turbopuffer"):
-            self.assertIn("require Meilisearch", self.client("models", ok=False, VELA_SEARCH_PROVIDER=provider))
+        self.assertIn("require Meilisearch", self.client("models", ok=False, VELA_SEARCH_PROVIDER="algolia"))
+        for provider in ("typesense", "turbopuffer"):
+            self.client("plain", ok=False, VELA_SEARCH_PROVIDER=provider)
         self.assertEqual(self.server.calls, [])
 
     def test_bad_hits_and_failed_relation_queries_fail_the_whole_page(self):

@@ -66,8 +66,10 @@ def verify_tools(test, database):
                                      "down": ["ALTER TABLE tags DROP COLUMN category"]}))
         test.assertIn("up 002", web("db:migrate"))
         test.assertIn("Schema or generated code changed", web("db:check", ok=False))
-        web("db:model", "tags", "--refresh")
+        # Exercise primary-key discovery on every configured database engine.
+        web("db:model", "tags", "--refresh", "--writes")
         web("db:check")
+        test.assertIn("fn set_label(", (app / "tags_record.vel").read_text())
         source = (app / "tags_record.vel").read_text()
         test.assertIn("category_is_null: bool", source)
         (app / "tags_record.vel").write_text(source + "// manual edit\n")

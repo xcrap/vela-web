@@ -59,3 +59,29 @@ fn duplicate(database: string, tenant: string, id: string, title: string) -> Res
 ```
 
 The example copies a snapshot. Wrap the read and insert in a transaction and use a locking read when a concurrent edit must wait. Exclude relationships, private fields and any other generated columns from the source projection. See the [SQLite tests](../test_model_lifecycle.py) for hook vetoes, frozen time, explicit overrides and rollback.
+
+## Generate typed writes
+
+Run `./vela web db:model APP books --writes` against a trusted, migrated schema. The generated `books_record.vel` keeps the [typed records and filters](database.md#typed-records) and adds a table-specific `Draft`. The table needs a single integer or text primary key named `id`. Let the database or the creating hook assign it. The existing limit of seven record fields, counting nullable flags, still applies.
+
+For a book with a nullable integer `price`, the compiler checks both the field types and the ID type. The caller supplies an authorized scope.
+
+```vela
+import books_record
+import orm
+
+fn revise(scope: orm.Query, id: i64, title: string) -> Result {
+    changes = books_record.set_title(books_record.draft(), title)?
+    changes = books_record.clear_price(changes)?
+    return books_record.update(scope, id, changes)
+}
+```
+
+* Start with `draft()`. Each `set_COLUMN` takes the matching Vela value type and returns a new draft. Only nullable columns have `clear_COLUMN`. The generator reserves identity fields, `created_at` and `updated_at` for the database and model policy.
+* `create(database, draft)` always inserts into the generated table. Set every required field without a database or hook default. `update(scope, id, draft)`, `delete(scope, id)` and `replicate(scope, id, overrides)` require an unordered, unpaged query for that table. They keep its filters.
+* `replicate` returns a draft with all writable columns from the matching row and applies the overrides. Call `create` to save it. For models with private fields, copy an approved projection with `ormModel.replicate` instead.
+* If the table lacks either timestamp column, return false for that table in `modelHooks.timestamps`. The generated helpers check this policy before creating, updating or replicating. If a single timestamp column is required, set it in an application hook or provide a database default.
+
+Keep authorization and field selection in application code. A draft validates column names, scalar types and nullability before calling the hooks. The database enforces constraints and defaults. Keep untrusted JSON out of draft constructors.
+
+Without `--writes` new records retain the original read API. Add writes to an existing, unedited record with `./vela web db:model APP books --refresh --writes`. Later `--refresh` calls preserve this choice, and `./vela web db:check APP` checks both modes. See the [generator tests](../test_typed_writes.py).
