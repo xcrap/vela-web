@@ -213,8 +213,66 @@ def webhook_sender(channel):
     return send
 
 
+PHONE = r"\+[1-9][0-9]{6,14}"
+TELNYX_URL = "https://api.telnyx.com/v2/messages"
+
+
+def telnyx_outcome(status, data):
+    """Only a 2xx reply carrying a Telnyx message ID confirms acceptance."""
+    if 200 <= status < 300:
+        try:
+            reply = json.loads(data)
+        except (ValueError, RecursionError):
+            return "uncertain"
+        message = reply.get("data") if isinstance(reply, dict) else None
+        accepted = message.get("id") if isinstance(message, dict) else None
+        return "sent" if isinstance(accepted, str) and accepted else "uncertain"
+    if status == 429:
+        return "retry"
+    # A 408 or 409 can follow a request Telnyx is still processing.
+    if 300 <= status < 500 and status not in (408, 409):
+        return "failed"
+    return "uncertain"
+
+
+def telnyx_sender():
+    """Telnyx Messaging over verified HTTPS. The API key comes only from the worker environment."""
+    endpoint = https_url("VELA_TELNYX_URL", TELNYX_URL)
+    key, sender = os.getenv("VELA_TELNYX_API_KEY", ""), os.getenv("VELA_SMS_FROM", "")
+    profile = os.getenv("VELA_TELNYX_PROFILE", "")
+    if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+        raise ValueError("Set VELA_TELNYX_API_KEY to the Telnyx API key without spaces")
+    if not re.fullmatch(PHONE, sender):
+        raise ValueError("Set VELA_SMS_FROM to an international number with a leading plus")
+    if profile and not re.fullmatch(r"[0-9a-fA-F-]{36}", profile):
+        raise ValueError("Set VELA_TELNYX_PROFILE to a messaging profile ID")
+    context = tls("VELA_TELNYX_CA")
+
+    def send(row):
+        recipient, text = row["recipient"], row["body"]
+        if (not isinstance(recipient, str) or not re.fullmatch(PHONE, recipient) or recipient == sender
+                or not isinstance(text, str) or not 0 < len(text) <= 1600):
+            raise DeliveryError("failed")
+        fields = {"from": sender, "to": recipient, "text": text}
+        if profile:
+            fields["messaging_profile_id"] = profile
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Authorization": "Bearer " + key}
+        reply = post(endpoint, context, json.dumps(fields).encode(), headers, mail_http.REPLY_LIMIT)
+        state = telnyx_outcome(*reply)
+        if state != "sent":
+            raise DeliveryError(state)
+        return "telnyx"
+    return send
+
+
 def channel_sender(channel):
-    return mail_sender() if channel == "mail" else webhook_sender(channel)
+    if channel == "mail":
+        return mail_sender()
+    provider = os.getenv("VELA_SMS_PROVIDER", "") if channel == "sms" else ""
+    if provider not in ("", "webhook", "telnyx"):
+        raise ValueError("Set VELA_SMS_PROVIDER to webhook or telnyx")
+    return telnyx_sender() if provider == "telnyx" else webhook_sender(channel)
 
 
 def recover(db):

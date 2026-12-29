@@ -1,0 +1,241 @@
+import services
+import sqlite
+import json
+import mail
+
+// Public. One notification. The key names this event across retries, so resend with the same key.
+// Channels is a comma list of distinct names from mail, sms, inbox and slack.
+// Scope both key and Recipient.id to the tenant when sharing a database.
+// Slack uses one operator webhook per deployment and deduplicates by key alone.
+struct Notice {
+    key: string
+    channels: string
+    subject: string
+    message: string
+}
+
+// Public. Routes for one recipient. The id owns the inbox row. An empty email or phone skips that channel.
+struct Recipient {
+    id: string
+    email: string
+    phone: string
+}
+
+const mailBit = 1
+const smsBit = 2
+const inboxBit = 4
+const slackBit = 8
+
+// Visible ASCII only, so a key can never smuggle a separator or a line break.
+fn visible(s: string, limit: u64) -> bool {
+    if s == "" || s.len > limit { return false }
+    for c in s {
+        if c <= ' ' || c >= 127 { return false }
+    }
+    return true
+}
+
+// UTF-8 text without control bytes.
+fn plain(s: string, limit: u64) -> bool {
+    if s == "" || s.len > limit { return false }
+    for c in s {
+        if c < ' ' || c == 127 { return false }
+    }
+    return true
+}
+
+// Apply the outbox mailbox grammar and reject empty parts and invalid DNS labels.
+fn emailOk(address: string) -> bool {
+    if !mail.mailbox(address) || address[0] == '.' || contains(address, "..") { return false }
+    label = 0
+    for i in 0..address.len {
+        c = address[i]
+        if c == '@' {
+            if i > 64 || address[i - 1] == '.' { return false }
+            label = i + 1
+        } else if label != 0 {
+            if c == '.' {
+                if i == label || address[i - 1] == '-' { return false }
+                label = i + 1
+            } else if (i == label && c == '-') || i - label >= 63 {
+                return false
+            }
+        }
+    }
+    return label < address.len && address[address.len - 1] != '-'
+}
+
+fn phoneOk(p: string) -> bool {
+    if p.len < 8 || p.len > 16 || p[0] != '+' || p[1] == '0' { return false }
+    for i in 1..p.len {
+        if p[i] < '0' || p[i] > '9' { return false }
+    }
+    return true
+}
+
+fn channelBit(name: string) -> u64 {
+    if name == "mail" { return mailBit }
+    if name == "sms" { return smsBit }
+    if name == "inbox" { return inboxBit }
+    if name == "slack" { return slackBit }
+    return 0
+}
+
+fn channels(list: string) -> Result<u64> {
+    mask = 0
+    start = 0
+    at = 0
+    while at <= list.len {
+        if at == list.len || list[at] == ',' {
+            bit = channelBit(slice(list, start, at)?)
+            if bit == 0 || (mask & bit) != 0 {
+                return failure("expected distinct notification channels from mail, sms, inbox and slack")
+            }
+            mask = mask | bit
+            start = at + 1
+        }
+        at = at + 1
+    }
+    return success(mask)
+}
+
+// Check the whole notice once, before any row is written.
+fn prepare(notice: Notice) -> Result<u64> {
+    key = notice.key
+    if !visible(key, 128) { return failure("expected a notification key of 1 to 128 visible ASCII bytes") }
+    list = notice.channels
+    mask = channels(list)?
+    message = notice.message
+    if message == "" { return failure("expected a notification message") }
+    if (mask & inboxBit) != 0 && message.len > 16384 { return failure("invalid inbox message length") }
+    if (mask & mailBit) != 0 && message.len > 1048576 { return failure("invalid mail message length") }
+    if (mask & smsBit) != 0 && message.len > 1600 { return failure("invalid SMS message length") }
+    if (mask & slackBit) != 0 && message.len > 4000 { return failure("invalid Slack message length") }
+    subject = notice.subject
+    if (mask & mailBit) != 0 && !plain(subject, 998) { return failure("invalid notification mail subject") }
+    return success(mask)
+}
+
+fn check(mask: u64, to: Recipient) -> Result {
+    id = to.id
+    if !plain(id, 256) { return failure("invalid notification recipient id") }
+    email = to.email
+    if (mask & mailBit) != 0 && email != "" && !emailOk(email) {
+        return failure("invalid notification email address")
+    }
+    phone = to.phone
+    if (mask & smsBit) != 0 && phone != "" && !phoneOk(phone) {
+        return failure("expected an international phone number")
+    }
+    return success("")
+}
+
+// The length prefix keeps every key, channel and recipient combination distinct.
+fn operation(notice: Notice, channel: string, id: string) -> string {
+    key = notice.key
+    return "notification:" + text(key.len) + ":" + key + ":" + channel + ":" + id
+}
+
+// Each row holds just its channel, destination and operation key. Bind the
+// message once per INSERT, regardless of how many recipients share it.
+fn stage(mut rows: stringVector, notice: Notice, channel: string, id: string, target: string) -> Result {
+    if channel == "mail" {
+        if services.serviceFake("mail") == 1 {
+            return services.serviceRecord("mail", notice.subject, target, notice.message)
+        }
+    } else if services.serviceFake("notification") == 1 {
+        return services.serviceRecord("notification", channel, target, notice.message)
+    }
+    recipient = target
+    if channel == "slack" { recipient = "configured webhook" }
+    key = operation(notice, channel, id)
+    push(mut rows, "[" + json.quote(channel) + "," + json.quote(recipient) + "," + json.quote(key) + "]")
+    return success("")
+}
+
+fn routes(mut rows: stringVector, mask: u64, to: Recipient, notice: Notice) -> Result<u64> {
+    routed = 0
+    if (mask & inboxBit) != 0 {
+        stage(mut rows, notice, "inbox", to.id, to.id)?
+        routed = routed + 1
+    }
+    if (mask & mailBit) != 0 && to.email != "" {
+        stage(mut rows, notice, "mail", to.id, to.email)?
+        routed = routed + 1
+    }
+    if (mask & smsBit) != 0 && to.phone != "" {
+        stage(mut rows, notice, "sms", to.id, to.phone)?
+        routed = routed + 1
+    }
+    return success(routed)
+}
+
+// Only the durable writes share a transaction. Test fakes record attempts in
+// memory. External delivery is separate and can fail independently per route.
+fn commit(database: string, rows: stringVector, notice: Notice) -> Result {
+    if rows.len == 0 { return success("") }
+    return sqlite.batch(database,
+        "CREATE TEMP TABLE routes AS SELECT key AS pos, json_extract(value,'$[0]') AS channel, " +
+        "json_extract(value,'$[1]') AS recipient, json_extract(value,'$[2]') AS operation FROM json_each(?); " +
+        "BEGIN IMMEDIATE; INSERT INTO _vx_notifications(recipient,message,operation) " +
+        "SELECT recipient,?,operation FROM routes WHERE channel='inbox' ORDER BY pos " +
+        "ON CONFLICT(operation) DO NOTHING; " +
+        "INSERT INTO _vx_mail(channel,recipient,subject,body,operation) " +
+        "SELECT channel,recipient,CASE channel WHEN 'sms' THEN 'SMS' WHEN 'slack' THEN 'Slack' ELSE ? END," +
+        "?,operation FROM routes WHERE channel!='inbox' ORDER BY pos ON CONFLICT(operation) DO NOTHING; COMMIT",
+        "[" + joinText(rows, ",") + "]", notice.message, notice.subject, notice.message)
+}
+
+fn deliver(database: string, mask: u64, to: Recipient, notice: Notice) -> Result<u64> {
+    rows = stringVector()
+    routed = routes(mut rows, mask, to, notice)?
+    commit(database, rows, notice)?
+    return success(routed)
+}
+
+// Slack goes to the operator's webhook once per notice, regardless of recipient count.
+fn finish(database: string, mask: u64, mut rows: stringVector, notice: Notice) -> Result<u64> {
+    if (mask & slackBit) != 0 { stage(mut rows, notice, "slack", "", "")? }
+    commit(database, rows, notice)?
+    if (mask & slackBit) != 0 { return success(1) }
+    return success(0)
+}
+
+fn announce(database: string, mask: u64, notice: Notice) -> Result<u64> {
+    rows = stringVector()
+    return finish(database, mask, mut rows, notice)
+}
+
+// Public. Both send functions count selected routes, including retries, skipped
+// duplicates and fakes. A missing destination contributes zero. The same key
+// preserves the first row for each recipient and channel while that row exists.
+fn send(database: string, to: Recipient, notice: Notice) -> Result<u64> {
+    mask = prepare(notice)?
+    check(mask, to)?
+    rows = stringVector()
+    routed = routes(mut rows, mask, to, notice)?
+    return success(routed + finish(database, mask, mut rows, notice)?)
+}
+
+// Public. Parallel lists with one entry per recipient. Every input is checked before anything is written.
+fn sendMany(database: string, ids: stringVector, emails: stringVector, phones: stringVector, notice: Notice) -> Result<u64> {
+    mask = prepare(notice)?
+    if ids.len == 0 || emails.len != ids.len || phones.len != ids.len {
+        return failure("expected one id, email and phone entry per recipient")
+    }
+    seen = dict()
+    for i in 0..ids.len {
+        person = Recipient(ids[i], emails[i], phones[i])
+        check(mask, person)?
+        id = ids[i]
+        if hasKey(seen, id) { return failure("duplicate notification recipient id") }
+        seen[id] = 1
+    }
+    routed = 0
+    rows = stringVector()
+    for j in 0..ids.len {
+        target = Recipient(ids[j], emails[j], phones[j])
+        routed = routed + routes(mut rows, mask, target, notice)?
+    }
+    return success(routed + finish(database, mask, mut rows, notice)?)
+}
