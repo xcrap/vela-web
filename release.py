@@ -55,7 +55,7 @@ def management(stage):
     runtime = stage / "runtime"
     runtime.mkdir()
     for module in ("auth_rotate", "build", "cli", "dbtools", "dbschema", "deployment", "development", "migrations", "openapi", "release",
-                   "services", "snapshots", "switch", "transport"):
+                   "services", "snapshots", "switch", "trace_outbox", "transport"):
         shutil.copyfile(HERE / (module + ".py"), runtime / (module + ".py"))
     (runtime / "service").mkdir()
     for pattern in ("*.py", "*.lua"):

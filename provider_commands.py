@@ -11,6 +11,8 @@ import updates
 
 
 def add_commands(commands):
+    import registry_publish
+    registry_publish.add_command(commands)
     verify = commands.add_parser("package:verify", help="verify locked provider files offline")
     verify.add_argument("app", type=Path)
     index = commands.add_parser("package:index", help="build a static provider index in a new directory")
@@ -45,6 +47,9 @@ def add_commands(commands):
 
 def run(args, app=None):
     command = args.command
+    if command == "package:publish":
+        import registry_publish
+        return registry_publish.run(args)
     if command == "package:index":
         return catalog.build(args.directory.absolute(), args.output.absolute())
     if command == "package:list":

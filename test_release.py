@@ -131,6 +131,20 @@ class Release(unittest.TestCase):
         (self.release / "views" / "index.html").write_text("changed")
         self.assertIn("content changed", self.cli(*self.start, "https://notes.test", ok=False))
 
+    def test_explicit_domain_origins(self):
+        for invalid in ("https://*.notes.test", "https://notes.test", "http://plain.test",
+                        "https://pico.test,https://pico.test", "https://pico.test/"):
+            self.env["VELA_WEB_ORIGINS"] = invalid
+            self.assertIn("VELA_WEB_ORIGINS", self.cli(*self.start, "https://notes.test", ok=False))
+        self.env["VELA_WEB_ORIGINS"] = "https://pico.notes.test,https://admin.notes.test:8443"
+        with self.serving():
+            self.get("/up", 200, Host="pico.notes.test", Origin="https://pico.notes.test")
+            self.get("/up", 200, Host="admin.notes.test:8443")
+            self.get("/up", 403, Host="pico.notes.test", Origin="https://notes.test")
+            self.get("/up", 400, Host="admin.notes.test")
+            self.get("/up", 400, Host="other.notes.test", **{"X-Forwarded-Host": "pico.notes.test"})
+            self.get("/up", 200)
+
     def test_secure_requests_logging_and_shutdown(self):
         with self.serving() as host:
             self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
@@ -274,6 +288,9 @@ class Release(unittest.TestCase):
                                   check=True, capture_output=True, timeout=15, text=True).stdout
 
         self.assertIn("GET\t/ready", run("routes"))
+        traces = self.storage / "traces"
+        self.assertEqual(json.loads(run("traces:status", traces))["pending"], 0)
+        self.assertEqual(json.loads(run("traces:replay", traces))["replayed"], 0)
         self.assertIn("pending", run("db:status", "--storage", self.storage))
         self.assertIn("No pending", run("migrate", "--storage", self.storage))
         backup = self.storage / "backup.sqlite3"
@@ -282,6 +299,9 @@ class Release(unittest.TestCase):
         run("db:restore", backup, "-o", restored)
         self.assertIn("OK", run("db:verify", restored))
         self.assertEqual(len(json.loads(run("call", "notes:list", "--storage", self.storage))), 2)
+        ticks = run("tick:work", "inspect", "--storage", self.storage, "--interval-ms", "10",
+                    "--immediate", "--max-runs", "2")
+        self.assertEqual(ticks.splitlines(), ["{}", "{}"])
         run("service:plan", "--origin", "https://notes.test", "--socket", self.path, "--key-file", self.key,
             "--storage", self.storage, "--output", plan)
         self.assertIn(str(self.path), (plan / "Caddyfile").read_text())

@@ -1,5 +1,8 @@
 #import "trace.h"
+#import "trace_outbox.h"
 #import <curl/curl.h>
+#include <stdlib.h>
+#include <string.h>
 
 // The listener owns spans. A worker crash cannot prevent an error span.
 static NSString *identifier(BOOL span) {
@@ -53,15 +56,28 @@ static void submit(NSString *url, NSData *data) {
 }
 
 void VWTraceEnd(VWRequest *r, uint64_t start) {
-    if (!getenv("VELA_TRACES_ENDPOINT") || ![r.state[@"sampled"] boolValue]) return;
+    const char *path = getenv("VELA_TRACES_OUTBOX");
+    const char *target = getenv("VELA_TRACES_ENDPOINT");
+    BOOL durable = path && *path;
+    if ((!durable && (!target || !*target)) || ![r.state[@"sampled"] boolValue]) return;
     static dispatch_once_t once;
     static dispatch_queue_t queue;
     static dispatch_semaphore_t slots;
-    static NSString *url;
+    static NSString *url, *outbox;
     dispatch_once(&once, ^{
-        NSString *endpoint = @(getenv("VELA_TRACES_ENDPOINT"));
-        if (!VWMatch(endpoint, @"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/[a-zA-Z0-9._/-]+") &&
-            !VWMatch(endpoint, @"http://127[.]0[.]0[.]1:[0-9]{1,5}/[a-zA-Z0-9._/-]+")) {
+        // An outbox replaces direct export. The forwarder owns delivery.
+        if (durable) {
+            if (!(outbox = VWTraceOutbox())) return;
+            queue = dispatch_queue_create("vela.web.otlp", DISPATCH_QUEUE_SERIAL);
+            slots = dispatch_semaphore_create(64);
+            return;
+        }
+        NSString *endpoint = @(target);
+        const char *port = strrchr(target, ':');
+        unsigned long number = port && port[1] != '/' ? strtoul(port + 1, NULL, 10) : 443;
+        if ((!VWMatch(endpoint, @"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/[a-zA-Z0-9._/-]+") &&
+             !VWMatch(endpoint, @"http://127[.]0[.]0[.]1:[0-9]{1,5}/[a-zA-Z0-9._/-]+")) ||
+            !number || number > 65535) {
             fprintf(stderr, "{\"event\":\"trace.invalid_endpoint\"}\n");
             return;
         }
@@ -69,7 +85,11 @@ void VWTraceEnd(VWRequest *r, uint64_t start) {
         queue = dispatch_queue_create("vela.web.otlp", DISPATCH_QUEUE_SERIAL);
         slots = dispatch_semaphore_create(64);
     });
-    if (!url || dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) return;
+    if (!queue) return;
+    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+        fprintf(stderr, "{\"event\":\"trace.queue_full\"}\n");
+        return;
+    }
     uint64_t end = clock_gettime_nsec_np(CLOCK_REALTIME);
     uint64_t begin = end - (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start);
     NSString *method = r.head ? @"HEAD" : r.method;
@@ -96,7 +116,8 @@ void VWTraceEnd(VWRequest *r, uint64_t start) {
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:batch options:0 error:NULL];
     dispatch_async(queue, ^{
         @autoreleasepool {
-            if (encoded) submit(url, encoded);
+            if (encoded && outbox) VWTraceOutboxWrite(outbox, encoded);
+            else if (encoded) submit(url, encoded);
             dispatch_semaphore_signal(slots);
         }
     });

@@ -26,10 +26,18 @@ def add_commands(commands, *, packaged=False):
         package.add_argument("--service", metavar="TYPE", help="generate a typed service record and factory")
         package.add_argument("--lifetime", choices=("scoped", "singleton", "transient"))
     call = commands.add_parser("call", help="invoke a command registered in commands.vel")
-    call.add_argument("app", type=Path, nargs="?", default=Path.cwd())
-    call.add_argument("name")
-    call.add_argument("--input", type=Path)
-    call.add_argument("--storage", type=Path)
+    tick = commands.add_parser("tick:work", help="repeat a Vela command in isolated, non-overlapping processes")
+    for parser in (call, tick):
+        parser.add_argument("app", type=Path, nargs="?", default=Path.cwd())
+        parser.add_argument("name")
+        parser.add_argument("--input", type=Path)
+        parser.add_argument("--storage", type=Path)
+    tick.add_argument("--interval-ms", type=int, required=True)
+    tick.add_argument("--jitter-ms", type=int, default=0)
+    tick.add_argument("--timeout-ms", type=int, default=30000)
+    tick.add_argument("--max-runs", type=int)
+    tick.add_argument("--immediate", action="store_true")
+    tick.add_argument("--on-shutdown", action="store_true")
 
 
 def call(args, app, program, database):
@@ -37,7 +45,12 @@ def call(args, app, program, database):
     if len(payload) > 16384 or b"\0" in payload:
         raise ValueError("Command input must be NUL-free UTF-8 of at most 16 KiB")
     payload.decode()
-    subprocess.run([program, "--command", args.name, database], input=payload, cwd=app, check=True)
+    command = [program, "--command", args.name, database]
+    if args.command == "tick:work":
+        from service import ticks
+        ticks.work(args, command, payload, app)
+    else:
+        subprocess.run(command, input=payload, cwd=app, check=True)
 
 
 def signature(app):

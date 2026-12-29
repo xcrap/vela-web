@@ -20,6 +20,7 @@ import services
 from build import compile_app
 import snapshots
 from migrations import migrate
+import trace_outbox
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -32,6 +33,7 @@ def arguments():
         epilog=None if PACKAGED else "Select a starter with vela web --framework new APP or vela web --portable new APP.")
     commands = parser.add_subparsers(dest="command", required=True)
     snapshots.register(commands)
+    trace_outbox.register(commands)
     auth_rotate.add_commands(commands)
     if not PACKAGED:
         import frontend
@@ -144,7 +146,7 @@ def list_routes(args, app, program):
 
 def main():
     args = arguments()
-    if snapshots.dispatch(args):
+    if snapshots.dispatch(args) or trace_outbox.dispatch(args):
         return
     if args.command in ("new", "scaffold"):
         scaffold(args.app.absolute(), args.typed)
@@ -162,7 +164,7 @@ def main():
     if args.command == "package:new":
         development.new_provider(args.directory.absolute(), args.service, args.lifetime)
         return
-    if args.command in ("package:index", "package:search"):
+    if args.command in ("package:index", "package:search", "package:publish"):
         import provider_commands
         provider_commands.run(args)
         return
@@ -176,7 +178,7 @@ def main():
     database = (storage.absolute() if storage else app / "storage") / "app.sqlite3"
     bundle = (app / "release.json").is_file() and (app / "server").is_file()
     service = getattr(args, "service", False)
-    bundled = bundle and (args.command in ("service:plan", "auth:rewrap", "call", "migrate", "start", "db:migrate", "db:status",
+    bundled = bundle and (args.command in ("service:plan", "auth:rewrap", "call", "tick:work", "migrate", "start", "db:migrate", "db:status",
                                           "db:rollback", "db:seed", "db:setup", "routes", "openapi") or service)
     if args.command in ("start", "service:plan") or bundled:
         os.environ["VELA_ENV"] = "production"
@@ -234,7 +236,7 @@ def main():
         if bundle or args.command != "queue:work":
             services.run(args, app, database, app / "server" if bundle else None)
             return
-    if args.command == "call":
+    if args.command in ("call", "tick:work"):
         migrate(app, database, check=True)
         if bundled:
             development.call(args, app, app / "server", database)
@@ -258,7 +260,7 @@ def main():
             suite.run(args, app, program)
             return
         compile_app(app, program)
-        if args.command == "call":
+        if args.command in ("call", "tick:work"):
             development.call(args, app, program, database)
         elif args.command == "db:setup":
             subprocess.run([program, "--setup-db"], cwd=app, check=True)
