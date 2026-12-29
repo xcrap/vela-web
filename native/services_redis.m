@@ -272,6 +272,10 @@ static int valid_scope(const char *s) {
 vx_result VWSQSPush(const char *name, const char *payload, const char *delay, const char *unique);
 
 vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const char *c, const char *d) {
+    // The transport accepts C strings. A key must reach Redis byte-for-byte.
+    if (vx_len(op) != strlen(op) || vx_len(a) != strlen(a) || vx_len(b) != strlen(b) ||
+        vx_len(c) != strlen(c) || vx_len(d) != strlen(d))
+        return vx_error("Embedded NUL in queue argument");
     const char *driver = setting("VELA_QUEUE_DRIVER");
     const char *scope = setting("VELA_REDIS_NAMESPACE"), *queue = setting("VELA_QUEUE");
     if (driver && !strcmp(driver, "sqs")) {

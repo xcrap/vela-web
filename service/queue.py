@@ -7,20 +7,24 @@ import signal
 import subprocess
 import time
 
+from . import calendar_jobs
+from .batches import ELIGIBLE
+
 Job = namedtuple("Job", "number name payload attempt generation timeout")
 
 
-def tick(db):
+def tick(db, now=None):
     """Advance the clock even if a previous occurrence is still pending."""
     with db:
         db.execute("BEGIN IMMEDIATE")
-        now, = db.execute("SELECT unixepoch()").fetchone()
+        if now is None:
+            now, = db.execute("SELECT unixepoch()").fetchone()
         jobs = db.execute("""INSERT INTO _vx_jobs(name,payload,dedupe)
             SELECT name,payload,'schedule:'||name FROM _vx_schedules
             WHERE next_at<=? ORDER BY next_at,name ON CONFLICT DO NOTHING""", (now,))
         db.execute("""UPDATE _vx_schedules SET next_at=next_at+((?-next_at)/period+1)*period
                    WHERE next_at<=?""", (now, now))
-        return jobs.rowcount
+        return jobs.rowcount + calendar_jobs.dispatch(db, now)
 
 
 def reserve(db):
@@ -30,9 +34,9 @@ def reserve(db):
             return
         db.execute("""UPDATE _vx_jobs SET failed_at=unixepoch(),error='lease expired'
                    WHERE failed_at IS NULL AND attempts>=tries AND available_at<=unixepoch()""")
-        row = db.execute("""SELECT id,name,payload,attempts+1,generation+1,timeout FROM _vx_jobs
+        row = db.execute(f"""SELECT id,name,payload,attempts+1,generation+1,timeout FROM _vx_jobs AS j
                          WHERE failed_at IS NULL AND attempts<tries AND available_at<=unixepoch()
-                         ORDER BY available_at,id LIMIT 1""").fetchone()
+                         AND {ELIGIBLE} ORDER BY available_at,id LIMIT 1""").fetchone()
         if row:
             db.execute("""UPDATE _vx_jobs SET available_at=unixepoch()+timeout+30,attempts=attempts+1,
                        generation=generation+1,error=NULL WHERE id=?""", (row[0],))

@@ -31,7 +31,7 @@ local function due(key, now, limit)
     return redis.call("ZRANGEBYSCORE", key, "-inf", now, "LIMIT", 0, limit)
 end
 
-local function insert(k, now, name, payload, delay, unique, tries, timeout, debounce)
+local function insert(k, now, name, payload, delay, unique, tries, timeout, debounce, batch)
     local state, ready = k[1], k[2]
     if unique ~= "" then
         local existing = redis.call("HGET", state, unique)
@@ -47,7 +47,7 @@ local function insert(k, now, name, payload, delay, unique, tries, timeout, debo
         end
     end
     local id = tostring(redis.call("HINCRBY", state, "serial", 1))
-    local job = {id=id, name=name, payload=payload, unique=unique, attempts=0,
+    local job = {id=id, name=name, payload=payload, unique=unique, attempts=0, batch=batch,
                  tries=tries or 3, timeout=timeout or 30}
     save(state, "job:" .. id, job)
     if unique ~= "" then redis.call("HSET", state, unique, id) end
@@ -61,6 +61,8 @@ local function releaseUnique(state, job)
     end
 end
 
+local settleBatch
+
 local function finish(k, now, job, message)
     local state, ready, reserved, failed = k[1], k[2], k[3], k[4]
     redis.call("ZREM", reserved, job.id)
@@ -68,6 +70,7 @@ local function finish(k, now, job, message)
     if message == "" then
         releaseUnique(state, job)
         redis.call("HDEL", state, "job:" .. job.id)
+        if job.batch then settleBatch(k, now, job, true) end
         return
     end
     job.error = message
@@ -80,6 +83,7 @@ local function finish(k, now, job, message)
         redis.call("ZADD", ready, now + delay, job.id)
     end
     save(state, "job:" .. job.id, job)
+    if job.batch then settleBatch(k, now, job, false) end
 end
 
 local function jobs(k, a, now)
@@ -116,6 +120,7 @@ local function jobs(k, a, now)
         local function add(name, count)
             if count > 0 then table.insert(rows, {state=name, count=count}) end
         end
+        add("blocked", tonumber(redis.call("HGET", state, "blocked") or "0"))
         add("delayed", redis.call("ZCARD", ready) - waiting)
         add("failed", redis.call("ZCARD", failed))
         add("ready", waiting)
@@ -137,6 +142,7 @@ local function jobs(k, a, now)
         return "1"
     end
     if not job then return problem("Unknown job") end
+    if job.batch then return problem("Manage this job through its batch") end
     if op == "queue:cancel" then
         redis.call("ZREM", ready, id)
         redis.call("ZREM", failed, id)

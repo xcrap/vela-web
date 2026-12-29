@@ -1,0 +1,42 @@
+import services
+import support
+import sqlite
+import json
+
+// Public Schedule a named job at a local wall time. Use ISO weekdays (1 to 7)
+// and zero for any day of the month. Editing a task preserves its last occurrence.
+fn at(database: string, key: string, job: string, payload: string, clock: string, zone: string, days: string, day: u64) -> Result {
+    if services.distributed() { return failure("Calendar jobs require the SQLite queue") }
+    if zone.len > 128 || day > 31 { return failure("Invalid calendar job") }
+    support.dateText(0, zone, "yyyy")?
+    config = "[" + json.quote(clock) + "," + json.quote(zone) + "," + json.quote(days) + "," + text(day) + "]"
+    return sqlite.exec(database, "WITH config(c) AS (VALUES(?)) " +
+        "INSERT INTO _vx_calendar(task,name,payload,clock,zone,days,monthday) " +
+        "SELECT ?,?,?,json_extract(c,'$[0]'),json_extract(c,'$[1]'),json_extract(c,'$[2]'),json_extract(c,'$[3]') " +
+        "FROM config WHERE true ON CONFLICT(task) DO UPDATE SET name=excluded.name,payload=excluded.payload," +
+        "clock=excluded.clock,zone=excluded.zone,days=excluded.days,monthday=excluded.monthday",
+        config, key, job, payload)
+}
+
+fn daily(database: string, key: string, job: string, payload: string, clock: string, zone: string) -> Result {
+    return at(database, key, job, payload, clock, zone, "1234567", 0)
+}
+
+fn weekdays(database: string, key: string, job: string, payload: string, clock: string, zone: string) -> Result {
+    return at(database, key, job, payload, clock, zone, "12345", 0)
+}
+
+fn weekly(database: string, key: string, job: string, payload: string, clock: string, zone: string, day: u64) -> Result {
+    if day < 1 || day > 7 { return failure("Expected ISO weekday 1 to 7") }
+    return at(database, key, job, payload, clock, zone, text(day), 0)
+}
+
+fn monthly(database: string, key: string, job: string, payload: string, clock: string, zone: string, day: u64) -> Result {
+    if day == 0 { return failure("Expected a day of the month") }
+    return at(database, key, job, payload, clock, zone, "1234567", day)
+}
+
+fn remove(database: string, key: string) -> Result {
+    if services.distributed() { return failure("Calendar jobs require the SQLite queue") }
+    return sqlite.exec(database, "DELETE FROM _vx_calendar WHERE task=?", key)
+}

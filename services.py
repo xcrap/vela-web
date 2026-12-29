@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from service import delivery, distributed, redis, workflows
+from service import batches, calendar_jobs, delivery, distributed, redis, workflows
 from service.queue import finish, reserve, tick, work
 from service.schema import prepare
 
@@ -29,6 +29,7 @@ def add_commands(subparsers):
             cmd.add_argument(field, type=positive if field == "id" else str)
         return cmd
 
+    batches.commands(command)
     push = command("queue:push", "enqueue a registered handler", "name", "payload")
     push.add_argument("--delay", type=positive, default=0, metavar="SECONDS")
     push.add_argument("--unique", metavar="KEY")
@@ -47,6 +48,11 @@ def add_commands(subparsers):
     command("queue:stats", "count ready, reserved, delayed and failed jobs")
     schedule = command("schedule:add", "register a recurring handler", "name", "payload")
     schedule.add_argument("--every", type=positive, required=True, metavar="SECONDS")
+    calendar = command("schedule:at", "register a local wall time", "task", "name", "payload", "clock")
+    calendar.add_argument("--timezone", default="UTC")
+    calendar.add_argument("--days", default="1234567", help="ISO weekdays, e.g. 12345")
+    calendar.add_argument("--day-of-month", type=positive, default=0)
+    command("schedule:remove-at", "remove a calendar job", "task")
     command("schedule:remove", "remove a recurring handler", "name")
     command("schedule:run", "enqueue due recurring handlers once")
     command("schedule:work", "check recurring handlers every second")
@@ -122,6 +128,12 @@ def run(args, app, database, program=None):
     driver = os.getenv("VELA_QUEUE_DRIVER") or "sqlite"
     if driver not in ("sqlite", "redis", "sqs"):
         raise ValueError("Expected VELA_QUEUE_DRIVER=sqlite, redis or sqs")
+    if driver != "sqlite" and cmd in ("schedule:at", "schedule:remove-at"):
+        raise ValueError("Calendar jobs require the SQLite queue")
+    if driver == "sqs" and cmd.startswith("batch:"):
+        raise ValueError("Job batches require the SQLite or Redis queue")
+    if driver == "redis" and cmd.startswith("batch:"):
+        return batches.run(args)
     if driver == "sqs" and cmd.startswith(("queue:", "schedule:", "workflow:", "event:", "flag:")):
         from service import sqs
         return sqs.run(args, app, database, program)
@@ -138,7 +150,9 @@ def run(args, app, database, program=None):
         if cmd not in ("schedule:run", "schedule:work"):
             return distributed.action(args)
     with closing(sqlite3.connect(database)) as db, db:
-        if cmd.startswith("workflow:"):
+        if cmd.startswith("batch:"):
+            batches.run(args, db)
+        elif cmd.startswith("workflow:"):
             workflows.command(args, db)
         elif cmd.startswith("mail:"):
             mail(args, db)
@@ -147,7 +161,7 @@ def run(args, app, database, program=None):
         elif cmd == "queue:restart":
             db.execute("UPDATE _vx_queue_control SET generation=generation+1 WHERE id=1")
         elif cmd == "queue:cancel":
-            if not db.execute("DELETE FROM _vx_jobs WHERE id=?", (args.id,)).rowcount:
+            if not db.execute("DELETE FROM _vx_jobs WHERE id=? AND batch_key IS NULL", (args.id,)).rowcount:
                 raise ValueError("Unknown job")
         elif cmd == "queue:push":
             if args.delay > 31536000 or args.unique == "":
@@ -164,13 +178,14 @@ def run(args, app, database, program=None):
             listing(db.execute("SELECT id,name,attempts,failed_at,error FROM _vx_jobs "
                                "WHERE failed_at IS NOT NULL ORDER BY id"))
         elif cmd == "queue:stats":
-            listing(db.execute("""SELECT CASE WHEN failed_at IS NOT NULL THEN 'failed'
+            listing(db.execute(f"""SELECT CASE WHEN failed_at IS NOT NULL THEN 'failed'
+                WHEN NOT {batches.ELIGIBLE} THEN 'blocked'
                 WHEN available_at<=unixepoch() THEN 'ready'
                 WHEN attempts>0 AND error IS NULL THEN 'reserved' ELSE 'delayed' END state,
-                count(*) count FROM _vx_jobs GROUP BY state ORDER BY state"""))
+                count(*) count FROM _vx_jobs AS j GROUP BY state ORDER BY state"""))
         elif cmd == "queue:retry":
             result = db.execute("UPDATE _vx_jobs SET failed_at=NULL, error=NULL, available_at=unixepoch(), "
-                                "attempts=0, generation=generation+1 WHERE id=? AND failed_at IS NOT NULL",
+                                "attempts=0, generation=generation+1 WHERE id=? AND failed_at IS NOT NULL AND batch_key IS NULL",
                                 (args.id,))
             if not result.rowcount:
                 raise ValueError("Expected a failed job ID")
@@ -178,10 +193,20 @@ def run(args, app, database, program=None):
             db.execute("INSERT INTO _vx_schedules(name,payload,period) VALUES (?,?,?) ON CONFLICT(name) "
                        "DO UPDATE SET payload=excluded.payload, period=excluded.period",
                        (args.name, args.payload, args.every))
+        elif cmd == "schedule:at":
+            calendar_jobs.register(args, db)
+        elif cmd == "schedule:remove-at":
+            db.execute("DELETE FROM _vx_calendar WHERE task=?", (args.task,))
         elif cmd == "schedule:remove":
             db.execute("DELETE FROM _vx_schedules WHERE name=?", (args.name,))
         elif cmd == "schedule:list":
-            listing(db.execute("SELECT name, period, next_at FROM _vx_schedules ORDER BY name"))
+            if db.execute("SELECT 1 FROM _vx_calendar LIMIT 1").fetchone():
+                listing(db.execute("""SELECT name,period,next_at,NULL task,NULL clock,NULL zone,NULL days,
+                                   NULL monthday,NULL last_day FROM _vx_schedules UNION ALL
+                                   SELECT name,NULL,NULL,task,clock,zone,days,monthday,last_day FROM _vx_calendar
+                                   ORDER BY name, task"""))
+            else:
+                listing(db.execute("SELECT name, period, next_at FROM _vx_schedules ORDER BY name"))
         elif cmd in ("schedule:run", "schedule:work"):
             while True:
                 count = int(redis.call("schedule:run")) if remote else tick(db)
@@ -208,6 +233,9 @@ def run(args, app, database, program=None):
             listing(db.execute("SELECT name,scope,value,percent FROM _vx_features ORDER BY name,scope"))
         elif cmd == "cache:clear":
             db.execute("DELETE FROM _vx_cache")
+            for table in ("_vx_swr", "_vx_cache_counters"):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    db.execute(f"DELETE FROM {table}")
         elif cmd == "notifications:list":
             listing(db.execute("SELECT id, message, created_at, read_at FROM _vx_notifications "
                                "WHERE recipient=? ORDER BY id DESC LIMIT 100", (args.recipient,)))

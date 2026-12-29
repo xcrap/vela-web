@@ -32,7 +32,17 @@ class Distributed(unittest.TestCase):
         app = cls.root / "source"
         cls.bundle = cls.root / "bundle"
         shutil.copytree(HERE / "starter", app)
-        (app / "main.vel").write_text(PROGRAM)
+        (app / "main.vel").write_text("import batches\nimport json\n" + PROGRAM.replace("    op = arg(1)", """
+    op = arg(1)
+    if op == "chain-jobs" { batches.chain(arg(2), arg(3), arg(4))? }
+    if op == "extend-jobs" { batches.add(arg(2), arg(3), "part", arg(4))? }
+    if op == "after-jobs" { batches.after(arg(2), arg(3), arg(4), "count")? }
+    if op == "inspect-jobs" { print(batches.status(arg(2), arg(3))?) }
+    if op == "retry-jobs" { batches.retry(arg(2), arg(3))? }
+    if op == "forget-jobs" { batches.forget(arg(2), arg(3))? }
+    if op == "cancel-jobs" { batches.cancel(arg(2), arg(3))? }
+    if op == "cancel-from-json" { batches.cancel(arg(2), json.getString(arg(3), "key")?)? }
+"""))
         with redirect_stdout(io.StringIO()):
             release.build(app, cls.bundle)
 
@@ -71,6 +81,84 @@ class Distributed(unittest.TestCase):
 
     def invoke(self, volume, name, *args, error=False):
         return self.execute([self.bundle / "server", name, volume / "app.sqlite3", *args], error)
+
+    def test_batch_chain_and_hooks_across_volumes(self):
+        plan = '[{"name":"gate","payload":"one","tries":1},{"name":"count","payload":"two"}]'
+        extra = '[{"name":"count","payload":"three"}]'
+        with self.server():
+            self.invoke(self.a, "chain-jobs", "daily", plan)
+            self.invoke(self.b, "chain-jobs", "daily", plan)
+            self.invoke(self.b, "extend-jobs", "daily", extra)
+            self.invoke(self.a, "extend-jobs", "daily", extra)
+            self.invoke(self.a, "extend-jobs", "daily", plan, error=True)
+            self.invoke(self.b, "after-jobs", "daily", "done")
+            self.web(self.a, "queue:work", "--concurrency", "3", error=True)
+            state = json.loads(self.invoke(self.b, "inspect-jobs", "daily"))
+            self.assertEqual((state["total"], state["pending"], state["failed"]), (3, 2, 1))
+            self.assertEqual(redis.call("queue:reserve"), "")
+            self.invoke(self.a, "enable", "")
+            self.invoke(self.b, "retry-jobs", "daily")
+            self.web(self.b, "queue:work", "--concurrency", "2")
+            self.assertEqual(json.loads(self.web(self.a, "batch:status", "daily"))["state"], "done")
+            self.invoke(self.b, "after-jobs", "daily", "done")
+            self.assertEqual(redis.call("queue:reserve"), "")
+            messages = json.loads(self.web(self.b, "notifications:list", "count"))
+            self.assertEqual(len(messages), 3)
+            self.assertEqual({m["message"] for m in messages}, {"two", "three", "daily"})
+            self.invoke(self.b, "forget-jobs", "daily")
+            self.invoke(self.a, "inspect-jobs", "daily", error=True)
+
+    def test_hooks_hold_batch_key_until_acknowledged(self):
+        with self.server():
+            self.web(self.a, "batch:start", "daily", '[{"name":"count","payload":"one"}]')
+            self.invoke(self.a, "cancel-from-json", json.dumps({"key": "daily" + chr(0) + "other"}), error=True)
+            self.web(self.b, "batch:after", "daily", "done", "count")
+            self.web(self.a, "queue:work", "--limit", "1")
+            self.web(self.b, "batch:forget", "daily", error=True)
+            hook = json.loads(redis.call("queue:reserve"))
+            self.assertEqual(hook["payload"], "daily")
+            self.invoke(self.a, "forget-jobs", "daily", error=True)
+            self.assertEqual(redis.call("queue:finish", hook["id"], hook["lease"], ""), "1")
+            self.invoke(self.a, "forget-jobs", "daily")
+            self.web(self.a, "batch:start", "daily", '[{"name":"count","payload":"one"}]')
+
+    def test_batch_fencing_pause_retry_cancel(self):
+        job = '{"name":"count","tries":1}'
+        plan = "[" + ",".join([job] * 4) + "]"
+        with self.server():
+            for bad in ("{}", "[]", '[{"name":"good"},{"name":"/"}]', '[{"name":"a","tries":0}]',
+                        '[{"name":"x","name":"y"}]', '[{"name":"x","tries":1.0}]'):
+                self.web(self.a, "batch:start", "bad", bad, error=True)
+                self.invoke(self.a, "chain-jobs", "bad", bad, error=True)
+            self.assertEqual(redis.call("queue:reserve"), "")
+            self.web(self.a, "batch:start", "p", plan)
+            first, second = [json.loads(redis.call("queue:reserve")) for _ in range(2)]
+            redis.call("queue:finish", first["id"], first["lease"], "failed")
+            self.assertEqual(redis.call("queue:reserve"), "")
+            self.web(self.a, "queue:retry", first["id"], error=True)
+            self.web(self.b, "queue:cancel", second["id"], error=True)
+            self.web(self.b, "batch:retry", "p")
+            self.assertTrue(redis.call("queue:reserve"))
+            self.invoke(self.a, "cancel-jobs", "p")
+            self.assertEqual(redis.call("queue:finish", second["id"], second["lease"], ""), "0")
+            self.assertEqual(json.loads(self.web(self.a, "batch:status", "p"))["cancelled"], 4)
+            self.assertEqual(json.loads(self.web(self.b, "queue:stats")), [])
+            self.web(self.b, "batch:prune", "--hours", "1")
+            self.invoke(self.a, "forget-jobs", "p")
+
+    def test_batch_continues_after_exhaustion_and_reports_only_counts(self):
+        plan = '[{"name":"gate","tries":1},{"name":"count","payload":"private"}]'
+        with self.server():
+            self.web(self.a, "batch:start", "continue", plan, "--allow-failures")
+            self.web(self.a, "batch:after", "continue", "failed", "count")
+            self.web(self.b, "queue:work", error=True)
+            data = self.web(self.a, "batch:status", "continue")
+            self.assertNotIn("private", data)
+            status = json.loads(data)
+            self.assertEqual((status["state"], status["completed"], status["failed"]), ("failed", 1, 1))
+            self.assertEqual(len(json.loads(self.web(self.b, "notifications:list", "count"))), 2)
+            self.web(self.b, "batch:forget", "continue")
+            self.assertEqual(json.loads(self.web(self.a, "queue:stats")), [])
 
     def test_cluster_routing(self):
         from test_redis_cluster import cluster, on

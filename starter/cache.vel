@@ -1,0 +1,258 @@
+import sqlite
+import json
+import scan
+import services
+
+// Public: stale-while-revalidate entries, request memos and windowed counters
+// in the app database. Tables are created on first use.
+
+const maxSeconds = 31_536_000
+const leaseSeconds = 300
+const memoLimit = 4096
+
+// A non-empty lease makes this caller the only refresher of a stale entry
+// until it calls refresh or release, or the lease expires.
+struct Entry {
+    value: string
+    fresh: bool
+    lease: string
+}
+
+fn entries() -> string {
+    return "CREATE TABLE IF NOT EXISTS _vx_swr(key TEXT PRIMARY KEY CHECK(length(key) BETWEEN 1 AND 1024), " +
+        "value TEXT NOT NULL, fresh_until INTEGER NOT NULL, stale_until INTEGER NOT NULL, " +
+        "lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID; " +
+        "CREATE INDEX IF NOT EXISTS _vx_swr_expiry ON _vx_swr(stale_until); "
+}
+
+fn counters() -> string {
+    return "CREATE TABLE IF NOT EXISTS _vx_cache_counters(key TEXT PRIMARY KEY CHECK(length(key) BETWEEN 1 AND 1024), " +
+        "value INTEGER NOT NULL CHECK(typeof(value)='integer'), expires_at INTEGER NOT NULL) WITHOUT ROWID; " +
+        "CREATE INDEX IF NOT EXISTS _vx_cache_counter_expiry ON _vx_cache_counters(expires_at); "
+}
+
+fn validKey(key: string) -> bool {
+    return key != "" && key.len <= 1024
+}
+
+fn validLease(lease: string) -> bool {
+    if lease.len != 32 { return false }
+    for c in lease {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    return true
+}
+
+fn validHandler(name: string) -> bool {
+    if name == "" || name.len > 80 { return false }
+    for c in name {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '.' || c == '_' || c == '-') { return false }
+    }
+    return true
+}
+
+fn checkWindow(key: string, fresh: u64, stale: u64) -> Result<bool> {
+    if !validKey(key) { return failure("invalid cache key") }
+    if fresh == 0 || fresh > maxSeconds || stale > maxSeconds { return failure("invalid cache TTL") }
+    return success(true)
+}
+
+fn signed(doc: string, field: string) -> Result<i64> {
+    raw = json.get(doc, field)?
+    n = scan.integer(raw, 0)
+    if raw == "" || n.end != raw.len { return failure("invalid cache number") }
+    return success(n.value)
+}
+
+fn whole(doc: string, field: string) -> Result<u64> {
+    n = signed(doc, field)?
+    if n < 0 { return failure("invalid cache number") }
+    return success(u64(n))
+}
+
+// A fresh hit reads without a write lock. A stale hit claims the lease in one
+// transaction, so exactly one concurrent reader receives it.
+fn lookup(database: string, key: string, lease: u64) -> Result<Entry> {
+    if !validKey(key) { return failure("invalid cache key") }
+    if lease == 0 || lease > 86_400 { return failure("invalid cache lease") }
+    rows = sqlite.batch(database, entries() +
+        "SELECT value, fresh_until>unixepoch() AS fresh FROM _vx_swr WHERE key=? AND stale_until>unixepoch()", key)?
+    if rows == "[]" { return failure("cache miss") }
+    row = json.at(rows, 0)?
+    if json.get(row, "fresh")? == "1" { return success(Entry(json.getString(row, "value")?, true, "")) }
+    rows = sqlite.batch(database,
+        "BEGIN IMMEDIATE; DROP TABLE IF EXISTS temp._vx_token; DROP TABLE IF EXISTS temp._vx_read; " +
+        "CREATE TEMP TABLE _vx_token AS SELECT lower(hex(randomblob(16))) AS token; " +
+        "UPDATE _vx_swr SET lease=(SELECT token FROM temp._vx_token), lease_until=unixepoch()+? " +
+        "WHERE key=? AND fresh_until<=unixepoch() AND stale_until>unixepoch() AND lease_until<=unixepoch(); " +
+        "CREATE TEMP TABLE _vx_read AS SELECT value, fresh_until>unixepoch() AS fresh, " +
+        "CASE WHEN lease=(SELECT token FROM temp._vx_token) THEN lease ELSE '' END AS lease " +
+        "FROM _vx_swr WHERE key=? AND stale_until>unixepoch(); COMMIT; " +
+        "SELECT value, fresh, lease FROM temp._vx_read", text(lease), key, key)?
+    if rows == "[]" { return failure("cache miss") }
+    row = json.at(rows, 0)?
+    return success(Entry(json.getString(row, "value")?, json.get(row, "fresh")? == "1",
+        json.getString(row, "lease")?))
+}
+
+// Replace the entry and drop any lease. It is fresh for fresh seconds and may
+// be served stale for stale more.
+fn store(database: string, key: string, value: string, fresh: u64, stale: u64) -> Result {
+    checkWindow(key, fresh, stale)?
+    return sqlite.batch(database, entries() +
+        "BEGIN IMMEDIATE; DELETE FROM _vx_swr WHERE stale_until<=unixepoch(); " +
+        "INSERT INTO _vx_swr(key,value,fresh_until,stale_until) VALUES (?,?,unixepoch()+" + text(fresh) +
+        ",unixepoch()+" + text(fresh + stale) + ") ON CONFLICT(key) DO UPDATE SET value=excluded.value, " +
+        "fresh_until=excluded.fresh_until, stale_until=excluded.stale_until, lease=NULL, lease_until=0; COMMIT",
+        key, value)
+}
+
+// Store only while this lease is current. False means another writer stored
+// or claimed the entry first, and nothing changed.
+fn refresh(database: string, key: string, lease: string, value: string, fresh: u64, stale: u64) -> Result<bool> {
+    checkWindow(key, fresh, stale)?
+    if !validLease(lease) { return failure("invalid cache lease") }
+    rows = sqlite.batch(database, entries() +
+        "UPDATE _vx_swr SET value=?, fresh_until=unixepoch()+" + text(fresh) + ", stale_until=unixepoch()+" +
+        text(fresh + stale) + ", lease=NULL, lease_until=0 WHERE key=? AND lease=? " +
+        "AND lease_until>unixepoch() AND stale_until>unixepoch(); SELECT changes() AS stored",
+        value, key, lease)?
+    return success(json.get(json.at(rows, 0)?, "stored")? == "1")
+}
+
+// Give up a lease so the next stale reader can claim it.
+fn release(database: string, key: string, lease: string) -> Result {
+    if !validKey(key) || !validLease(lease) { return failure("invalid cache lease") }
+    return sqlite.batch(database, entries() +
+        "UPDATE _vx_swr SET lease=NULL, lease_until=0 WHERE key=? AND lease=?", key, lease)
+}
+
+fn forget(database: string, key: string) -> Result {
+    return sqlite.batch(database, entries() + "DELETE FROM _vx_swr WHERE key=?", key)
+}
+
+// Insert a computed miss unless a live entry appeared, then return the winner.
+fn fillMiss(database: string, key: string, value: string, fresh: u64, stale: u64) -> Result {
+    rows = sqlite.batch(database, entries() +
+        "BEGIN IMMEDIATE; DELETE FROM _vx_swr WHERE stale_until<=unixepoch(); " +
+        "INSERT INTO _vx_swr(key,value,fresh_until,stale_until) VALUES (?,?,unixepoch()+" + text(fresh) +
+        ",unixepoch()+" + text(fresh + stale) + ") ON CONFLICT(key) DO NOTHING; " +
+        "DROP TABLE IF EXISTS temp._vx_read; CREATE TEMP TABLE _vx_read AS SELECT value FROM _vx_swr WHERE key=?; " +
+        "COMMIT; SELECT value FROM temp._vx_read", key, value, key)?
+    if rows == "[]" { return failure("cache miss") }
+    return json.getString(json.at(rows, 0)?, "value")
+}
+
+// Serve fresh and stale hits at once. The reader that claims a stale lease
+// queues the registered handler once per key; that handler calls revalidate.
+// A miss runs load in this request and a concurrent writer wins the race.
+fn flexible(database: string, key: string, fresh: u64, stale: u64, handler: string,
+    load: scoped fn(string) -> Result) -> Result {
+    checkWindow(key, fresh, stale)?
+    if !validHandler(handler) { return failure("invalid refresh handler") }
+    if services.distributed() { return failure("Cache refresh jobs require the SQLite queue") }
+    found = lookup(database, key, leaseSeconds)
+    if found.ok {
+        entry = found.value
+        if entry.lease != "" {
+            payload = "{\"key\":" + json.quote(key) + ",\"lease\":" + json.quote(entry.lease) +
+                ",\"fresh\":" + text(fresh) + ",\"stale\":" + text(stale) + "}"
+            queued = services.unique(database, handler, payload, "cache:" + entry.lease)
+            if !queued.ok {
+                release(database, key, entry.lease)?
+                return failure(queued.error)
+            }
+        }
+        return success(entry.value)
+    }
+    if found.error != "cache miss" { return failure(found.error) }
+    value = load(key)?
+    return fillMiss(database, key, value, fresh, stale)
+}
+
+// Run from the handler named in flexible. A failed load keeps the lease, so a
+// queue retry can still store; it lapses after leaseSeconds otherwise.
+fn revalidate(database: string, payload: string, load: scoped fn(string) -> Result) -> Result<bool> {
+    key = json.getString(payload, "key")?
+    lease = json.getString(payload, "lease")?
+    fresh = whole(payload, "fresh")?
+    stale = whole(payload, "stale")?
+    checkWindow(key, fresh, stale)?
+    if !validLease(lease) { return failure("invalid cache lease") }
+    active = sqlite.batch(database, entries() +
+        "SELECT 1 FROM _vx_swr WHERE key=? AND lease=? AND lease_until>unixepoch() AND stale_until>unixepoch()",
+        key, lease)?
+    if active == "[]" { return success(false) }
+    value = load(key)?
+    return refresh(database, key, lease, value, fresh, stale)
+}
+
+// Reuse successful loads within one request. Keep seen and values local to
+// the handler. Failures are not kept, and past memoLimit loads run directly.
+fn memo(mut seen: dict, mut values: stringVector, key: string, load: scoped fn(string) -> Result) -> Result {
+    if !validKey(key) { return failure("invalid cache key") }
+    at = seen[key]
+    if at != 0 { return success(values[at - 1]) }
+    value = load(key)?
+    if values.len < memoLimit {
+        push(mut values, value)
+        seen[key] = values.len
+    }
+    return success(value)
+}
+
+fn memoPut(mut seen: dict, mut values: stringVector, key: string, value: string) -> Result {
+    if !validKey(key) { return failure("invalid cache key") }
+    at = seen[key]
+    if at != 0 {
+        values[at - 1] = value
+    } else if values.len < memoLimit {
+        push(mut values, value)
+        seen[key] = values.len
+    }
+    return success("")
+}
+
+fn memoForget(mut seen: dict, key: string) {
+    if hasKey(seen, key) { seen[key] = 0 }
+}
+
+// Add by atomically and return the new total. The ttl window starts with the
+// first increment and later increments keep its deadline. Overflow fails
+// without changing the counter.
+fn increment(database: string, key: string, by: i64, ttl: u64) -> Result<i64> {
+    if !validKey(key) { return failure("invalid cache key") }
+    if ttl == 0 || ttl > maxSeconds { return failure("invalid cache TTL") }
+    result = sqlite.batch(database, counters() +
+        "BEGIN IMMEDIATE; DELETE FROM _vx_cache_counters WHERE expires_at<=unixepoch(); " +
+        "INSERT INTO _vx_cache_counters(key,value,expires_at) VALUES (?,?,unixepoch()+" + text(ttl) + ") " +
+        "ON CONFLICT(key) DO UPDATE SET value=value+excluded.value; " +
+        "DROP TABLE IF EXISTS temp._vx_count; " +
+        "CREATE TEMP TABLE _vx_count AS SELECT value FROM _vx_cache_counters WHERE key=?; COMMIT; " +
+        "SELECT value FROM temp._vx_count", key, text(by), key)
+    if !result.ok {
+        if contains(result.error, "CHECK constraint") { return failure("cache counter overflow") }
+        return failure(result.error)
+    }
+    rows = result.value
+    return signed(json.at(rows, 0)?, "value")
+}
+
+fn decrement(database: string, key: string, by: i64, ttl: u64) -> Result<i64> {
+    if by == -9_223_372_036_854_775_807 - 1 { return failure("cache counter overflow") }
+    return increment(database, key, i64(0) - by, ttl)
+}
+
+// An absent or expired counter reads as zero.
+fn counter(database: string, key: string) -> Result<i64> {
+    if !validKey(key) { return failure("invalid cache key") }
+    rows = sqlite.batch(database, counters() +
+        "SELECT value FROM _vx_cache_counters WHERE key=? AND expires_at>unixepoch()", key)?
+    if rows == "[]" { return success(i64(0)) }
+    return signed(json.at(rows, 0)?, "value")
+}
+
+fn resetCounter(database: string, key: string) -> Result {
+    return sqlite.batch(database, counters() + "DELETE FROM _vx_cache_counters WHERE key=?", key)
+}

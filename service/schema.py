@@ -3,9 +3,12 @@
 from contextlib import closing
 import sqlite3
 
+from . import batches
+
 # All ALTER inputs are static framework declarations.
 ADDITIONS = {
     "_vx_jobs": [
+        "batch_key TEXT",
         "generation INTEGER NOT NULL DEFAULT 0",
         "timeout INTEGER NOT NULL DEFAULT 30 CHECK(timeout BETWEEN 1 AND 3600)",
         "tries INTEGER NOT NULL DEFAULT 3 CHECK(tries BETWEEN 1 AND 100)",
@@ -50,6 +53,15 @@ def prepare(database):
                 {JOB_FIELDS}, period INTEGER NOT NULL CHECK(period BETWEEN 1 AND 31536000),
                 next_at INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(name)
             );
+            CREATE TABLE IF NOT EXISTS _vx_calendar (
+                task TEXT PRIMARY KEY NOT NULL CHECK(length(task) BETWEEN 1 AND 160),
+                {JOB_FIELDS},
+                clock TEXT NOT NULL CHECK(clock GLOB '[0-2][0-9]:[0-5][0-9]' AND clock<='23:59'),
+                zone TEXT NOT NULL CHECK(length(zone) BETWEEN 1 AND 128 AND zone NOT GLOB '*[^A-Za-z0-9_+./-]*'),
+                days TEXT NOT NULL CHECK(length(days) BETWEEN 1 AND 7 AND days NOT GLOB '*[^1-7]*'),
+                monthday INTEGER NOT NULL CHECK(monthday BETWEEN 0 AND 31), last_day TEXT
+            );
+            CREATE INDEX IF NOT EXISTS _vx_wall_time ON _vx_calendar(zone,clock);
             CREATE TABLE IF NOT EXISTS _vx_notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recipient TEXT NOT NULL CHECK(length(recipient) BETWEEN 1 AND 256),
@@ -156,3 +168,5 @@ def prepare(database):
                 UPDATE _vx_runs SET prior='ready',available_at=unixepoch()
                     WHERE run_key=NEW.run_key AND state='paused' AND waiting_for=NEW.name;
             END""")
+        for statement in batches.SCHEMA:
+            db.execute(statement)

@@ -1,0 +1,104 @@
+import services
+import sqlite
+import json
+
+// Public Dispatch a durable parallel or ordered batch. Only the same plan may
+// reuse a submission token. The queue driver is shared with services.enqueue.
+// SQLite and Redis decode repeated JSON keys differently. Reject ambiguous
+// job objects before dispatch, including equivalent escaped field names.
+fn validatePlan(plan: string) -> Result {
+    if plan.len > 1048576 { return failure("Batch submission too large") }
+    json.parse(plan)?
+    start = json.skip(plan, 0)
+    if plan[start] != '[' { return failure("Expected an array of jobs") }
+    pos = json.skip(plan, start + 1)
+    if plan[pos] == ']' { return failure("Expected at least one job") }
+    while plan[pos] != ']' {
+        if plan[pos] != '{' { return failure("Expected a job object") }
+        fields = dict()
+        pos = json.skip(plan, pos + 1)
+        while plan[pos] != '}' {
+            field = json.stringAt(plan, pos)?
+            if hasKey(fields, field) { return failure("Duplicate job field") }
+            if field != "name" && field != "payload" && field != "tries" && field != "timeout" {
+                return failure("Unknown job field")
+            }
+            fields[field] = 1
+            colon = json.skip(plan, json.next(plan, pos))
+            value = json.skip(plan, colon + 1)
+            end = json.next(plan, value)
+            if field == "tries" || field == "timeout" {
+                for i in value..end {
+                    if plan[i] < '0' || plan[i] > '9' { return failure("Expected integer job limits") }
+                }
+            }
+            pos = json.skip(plan, end)
+            if plan[pos] == ',' { pos = json.skip(plan, pos + 1) }
+        }
+        if !hasKey(fields, "name") { return failure("Missing job name") }
+        pos = json.skip(plan, pos + 1)
+        if plan[pos] == ',' { pos = json.skip(plan, pos + 1) }
+    }
+    return success("")
+}
+
+fn submit(database: string, key: string, mode: string, token: string, plan: string) -> Result {
+    if key == "" || key.len > 160 || token.len > 160 { return failure("Invalid batch key or token") }
+    validatePlan(plan)?
+    if services.serviceFake("queue") == 1 { return services.serviceRecord("queue", key, mode, plan) }
+    if services.distributed() { return services.queueCall("batch:submit", key, mode, token, plan) }
+    return sqlite.exec(database, "INSERT INTO _vx_batch_submit(batch_key,mode,token,plan) VALUES(?,?,?,?)",
+        key, mode, token, plan)
+}
+
+fn dispatch(database: string, key: string, plan: string, allowFailures: bool) -> Result {
+    if allowFailures { return submit(database, key, "continue", "", plan) }
+    return submit(database, key, "parallel", "", plan)
+}
+
+fn chain(database: string, key: string, plan: string) -> Result {
+    return submit(database, key, "chain", "", plan)
+}
+
+fn add(database: string, key: string, token: string, plan: string) -> Result {
+    if token == "" { return failure("Expected a nonempty submission token") }
+    return submit(database, key, "", token, plan)
+}
+
+fn status(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("batch:status", key, "", "", "") }
+    rows = sqlite.query(database, "SELECT * FROM _vx_batch_status WHERE batch_key=?", key)?
+    if rows == "[]" { return failure("Unknown batch") }
+    return json.at(rows, 0)
+}
+
+fn change(database: string, key: string, statement: string) -> Result {
+    rows = sqlite.batch(database, statement + "; SELECT changes() AS changed", key)?
+    if json.get(json.at(rows, 0)?, "changed")? != "1" { return failure("Invalid batch state") }
+    return success("")
+}
+
+fn cancel(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("batch:cancel", key, "", "", "") }
+    return change(database, key, "UPDATE _vx_batches SET cancelled=total-completed-failed,finished_at=unixepoch() " +
+        "WHERE batch_key=? AND completed+failed<total AND cancelled=0")
+}
+
+fn retry(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("batch:retry", key, "", "", "") }
+    return change(database, key, "UPDATE _vx_batches SET failed=0,finished_at=NULL " +
+        "WHERE batch_key=? AND failed>0 AND cancelled=0")
+}
+
+fn forget(database: string, key: string) -> Result {
+    if services.distributed() { return services.queueCall("batch:forget", key, "", "", "") }
+    return change(database, key, "DELETE FROM _vx_batches WHERE batch_key=? AND (completed+failed=total OR cancelled>0)")
+}
+
+// A hook queues the named handler with the batch key as payload, at most
+// once per event and name. Registration also covers already reached states.
+fn after(database: string, key: string, event: string, name: string) -> Result {
+    if services.distributed() { return services.queueCall("batch:after", key, event, name, "") }
+    return sqlite.exec(database, "INSERT INTO _vx_batch_hooks(batch_key,event,name) VALUES(?,?,?) " +
+        "ON CONFLICT(batch_key,event,name) DO NOTHING", key, event, name)
+}

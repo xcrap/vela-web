@@ -142,7 +142,7 @@ def raw(*args, key=None):
 def install():
     root = Path(__file__).parent
     library = "\n".join((root / (name + ".lua")).read_text()
-                        for name in ("queue", "workflow", "dispatch"))
+                        for name in ("queue", "batches", "workflow", "dispatch"))
     client = Client()
     targets = client.nodes
     if len(targets) > 1:
