@@ -2,9 +2,10 @@ import httpClient
 import json
 
 // Application-selected names only. HTTPS origins and credentials stay in the host.
-// Groq, Mistral and DeepSeek share the Chat Completions protocol with openai.
+// Groq, Mistral, DeepSeek, xAI and Ollama share the Chat Completions protocol with openai.
 fn compatible(provider: string) -> bool {
-    return provider == "openai" || provider == "groq" || provider == "mistral" || provider == "deepseek"
+    return provider == "openai" || provider == "groq" || provider == "mistral" || provider == "deepseek" ||
+        provider == "xai" || provider == "ollama"
 }
 
 fn valid(provider: string, model: string) -> bool {
@@ -70,7 +71,7 @@ fn controls(provider: string, options: string) -> Result {
     if tokens.ok {
         if !whole(tokens.value, 65536) { return failure("expected maxTokens from 1 to 65536") }
         field = "\"max_tokens\":"
-        if provider == "openai" || provider == "groq" { field = "\"max_completion_tokens\":" }
+        if provider == "openai" || provider == "groq" || provider == "xai" { field = "\"max_completion_tokens\":" }
         if provider == "gemini" { field = "\"maxOutputTokens\":" }
         push(mut fields, field + tokens.value)
     } else if provider == "anthropic" {

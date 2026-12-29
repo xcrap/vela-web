@@ -178,13 +178,14 @@ static vx_result VWSendHTTP(NSURLRequest *request, NSString *ca, uint64_t timeou
 
 #endif
 
-// Each profile has its own base, credential and CA variables. Groq, Mistral and
-// DeepSeek use the OpenAI-compatible protocol but never read VELA_AI_* settings.
+// Each profile has its own base, credential and CA variables. Groq, Mistral,
+// DeepSeek, xAI and Ollama use the OpenAI-compatible protocol but never read
+// VELA_AI_* settings.
 static NSString *settings(const char *profile) {
     NSString *name = @(profile);
     return name ? @{@"http":@"VELA_HTTP", @"ai":@"VELA_AI", @"anthropic":@"VELA_ANTHROPIC",
                     @"gemini":@"VELA_GEMINI", @"groq":@"VELA_GROQ", @"mistral":@"VELA_MISTRAL",
-                    @"deepseek":@"VELA_DEEPSEEK"}[name] : nil;
+                    @"deepseek":@"VELA_DEEPSEEK", @"xai":@"VELA_XAI", @"ollama":@"VELA_OLLAMA"}[name] : nil;
 }
 
 // Fixed operation paths per provider. Embeddings use VELA_AI or Gemini only.
@@ -263,7 +264,10 @@ static vx_result perform(const char *profile, const char *method, const char *pa
             return [reader open];
         }
         NSString *key = env[ai ? [prefix stringByAppendingString:@"_KEY"] : @"VELA_HTTP_TOKEN"];
-        if (ai && !key.length) return vx_error([NSString stringWithFormat:@"set %@_KEY", prefix].UTF8String);
+        // Ollama has no credential of its own. Its optional key is for an
+        // authenticating TLS proxy or a hosted endpoint.
+        if (ai && !key.length && ![prefix isEqual:@"VELA_OLLAMA"])
+            return vx_error([NSString stringWithFormat:@"set %@_KEY", prefix].UTF8String);
         // Production resolves a private root independently of the working directory.
         NSString *ca = env[[prefix stringByAppendingString:@"_CA"]];
         if (ca.length && VWProduction() && !ca.isAbsolutePath) return vx_error("expected an absolute HTTP CA path");
@@ -294,6 +298,15 @@ static vx_result text(const char *profile, const char *method, const char *path,
 vx_result vx_ext_clientRequest(const char *profile, const char *method, const char *path, const char *fields,
                                const char *body, uint64_t seconds) {
     return text(profile, method, path, fields, body, seconds, 0);
+}
+
+// services_attachment.m supplies a binary body and a metadata-only fake.
+vx_result VWAttachmentHTTP(const char *path, NSString *type, NSData *body, NSString *record) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"Content-Type":type} options:0 error:NULL];
+    vx_result fields = vx_ok(json.bytes, json.length);
+    vx_result reply = perform("http", "POST", path, fields.value, body, record, 10, 0, VWHeader(@"traceparent"));
+    vx_release(fields.value);
+    return reply;
 }
 
 vx_result vx_ext_clientEvents(const char *profile, const char *method, const char *path, const char *fields,

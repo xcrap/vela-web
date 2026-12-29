@@ -1,0 +1,176 @@
+import ai
+import json
+import scan
+import sqlite
+
+// Durable ai.chat memory scoped to one tenant and user. Each paired write
+// checks the version the caller read, so a concurrent writer is never lost.
+const keep = 100
+const turnBytes = 65536
+const titleBytes = 200
+const ownerBytes = 128
+const perOwner = 1000
+
+struct Pending {
+    version: u64
+    messages: string
+}
+
+// Run once from an application migration. Nothing installs these tables by default.
+fn install(database: string) -> Result {
+    sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "CREATE TABLE IF NOT EXISTS _vx_conversations(scope TEXT PRIMARY KEY, owner TEXT NOT NULL, " +
+        "id TEXT NOT NULL, title TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, " +
+        "positions INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); " +
+        "CREATE INDEX IF NOT EXISTS _vx_conversations_owner ON _vx_conversations(owner, updated_at); " +
+        "CREATE TABLE IF NOT EXISTS _vx_conversation_turns(scope TEXT NOT NULL, position INTEGER NOT NULL, " +
+        "role TEXT NOT NULL CHECK (role IN ('user','assistant')), content TEXT NOT NULL, " +
+        "PRIMARY KEY(scope, position)) WITHOUT ROWID; COMMIT")?
+    return success("")
+}
+
+fn plain(value: string, limit: u64) -> bool {
+    if value.len == 0 || value.len > limit { return false }
+    for c in value {
+        if c < 32 || c == 127 { return false }
+    }
+    return true
+}
+
+fn owner(tenant: string, user: string) -> Result {
+    if !plain(tenant, ownerBytes) || !plain(user, ownerBytes) { return failure("invalid conversation owner") }
+    return success("[" + json.quote(tenant) + "," + json.quote(user) + "]")
+}
+
+fn scope(tenant: string, user: string, id: string) -> Result {
+    base = owner(tenant, user)?
+    valid = id.len == 32
+    for c in id {
+        if (c < '0' || c > '9') && (c < 'a' || c > 'f') { valid = false }
+    }
+    if !valid { return failure("invalid conversation id") }
+    return success(slice(base, 0, base.len - 1)? + "," + json.quote(id) + "]")
+}
+
+fn whole(value: string) -> Result<u64> {
+    n = scan.integer(value, 0)
+    if value.len == 0 || n.end != value.len || n.value < 0 { return failure("invalid conversation version") }
+    return success(u64(n.value))
+}
+
+fn changed(rows: string) -> Result {
+    if json.get(json.at(rows, 0)?, "changed")? != "1" { return failure("unknown conversation") }
+    return success("")
+}
+
+// Return a random 32-character id. Each owner keeps at most 1,000 conversations.
+fn create(database: string, tenant: string, user: string, title: string) -> Result {
+    base = owner(tenant, user)?
+    if !plain(title, titleBytes) { return failure("invalid conversation title") }
+    prefix = slice(base, 0, base.len - 1)?
+    rows = sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "CREATE TEMP TABLE fresh AS SELECT lower(hex(randomblob(16))) AS id; " +
+        "INSERT INTO _vx_conversations(scope,owner,id,title,created_at,updated_at) " +
+        "SELECT ? || ',\"' || id || '\"]', ?, id, ?, unixepoch(), unixepoch() FROM fresh " +
+        "WHERE (SELECT count(*) FROM _vx_conversations WHERE owner=?) < " + text(perOwner) + "; " +
+        "CREATE TEMP TABLE made AS SELECT changes() AS n; COMMIT; " +
+        "SELECT id, (SELECT n FROM made) AS changed FROM fresh", prefix, base, title, base)?
+    row = json.at(rows, 0)?
+    if json.get(row, "changed")? != "1" { return failure("conversation limit reached") }
+    return json.getString(row, "id")
+}
+
+// Most recently updated first, 1 to 100 rows without turn contents.
+fn list(database: string, tenant: string, user: string, limit: u64) -> Result {
+    base = owner(tenant, user)?
+    if limit == 0 || limit > 100 { return failure("invalid conversation limit") }
+    return sqlite.query(database, "SELECT id,title,version,MIN(positions," + text(keep) + ") AS turns,updated_at " +
+        "FROM _vx_conversations WHERE owner=? ORDER BY updated_at DESC, rowid DESC LIMIT CAST(? AS INTEGER)",
+        base, text(limit))
+}
+
+// Read the version and ordered turns in one SQLite snapshot. The model
+// request below runs after the read has released its database connection.
+fn readHistory(database: string, key: string) -> Result {
+    rows = sqlite.query(database, "SELECT id,title,version, " +
+        "(SELECT json_group_array(json_object('role',role,'content',content)) FROM " +
+        "(SELECT role,content FROM _vx_conversation_turns WHERE scope=c.scope ORDER BY position)) AS turns " +
+        "FROM _vx_conversations c WHERE scope=?", key)?
+    if rows == "[]" { return failure("unknown conversation") }
+    return json.at(rows, 0)
+}
+
+fn read(database: string, tenant: string, user: string, id: string) -> Result {
+    key = scope(tenant, user, id)?
+    row = readHistory(database, key)?
+    turns = json.getString(row, "turns")?
+    return success("{\"id\":" + json.quote(json.getString(row, "id")?) +
+        ",\"title\":" + json.quote(json.getString(row, "title")?) +
+        ",\"version\":" + text(whole(json.get(row, "version")?)?) + ",\"turns\":" + turns + "}")
+}
+
+fn rename(database: string, tenant: string, user: string, id: string, title: string) -> Result {
+    key = scope(tenant, user, id)?
+    if !plain(title, titleBytes) { return failure("invalid conversation title") }
+    return changed(sqlite.batch(database, "UPDATE _vx_conversations SET title=?,updated_at=unixepoch() " +
+        "WHERE scope=?; SELECT changes() AS changed", title, key)?)
+}
+
+fn delete(database: string, tenant: string, user: string, id: string) -> Result {
+    key = scope(tenant, user, id)?
+    return changed(sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "DELETE FROM _vx_conversation_turns WHERE scope=?; DELETE FROM _vx_conversations WHERE scope=?; " +
+        "CREATE TEMP TABLE gone AS SELECT changes() AS n; COMMIT; SELECT n AS changed FROM gone", key, key)?)
+}
+
+// The stored turns plus one new user message, ready for ai.chat.
+fn prepare(database: string, tenant: string, user: string, id: string, input: string) -> Result<Pending> {
+    key = scope(tenant, user, id)?
+    if input == "" || input.len > turnBytes { return failure("invalid conversation turn") }
+    row = readHistory(database, key)?
+    version = whole(json.get(row, "version")?)?
+    turns = json.getString(row, "turns")?
+    message = "{\"role\":\"user\",\"content\":" + json.quote(input) + "}"
+    if turns == "[]" { return success(Pending(version, "[" + message + "]")) }
+    prior = slice(turns, 0, turns.len - 1)?
+    return success(Pending(version, prior + "," + message + "]"))
+}
+
+// Store a user turn and its reply together if the version is still expected.
+// Keep the newest 100 turns. Return the new version.
+fn append(database: string, tenant: string, user: string, id: string, expected: u64, prompt: string, reply: string) -> Result<u64> {
+    key = scope(tenant, user, id)?
+    if prompt == "" || prompt.len > turnBytes || reply == "" || reply.len > turnBytes {
+        return failure("invalid conversation turn")
+    }
+    rows = sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "CREATE TEMP TABLE args AS SELECT ? AS scope, CAST(? AS INTEGER) AS expected, ? AS prompt, ? AS reply; " +
+        "UPDATE _vx_conversations SET version=version+1,positions=positions+2,updated_at=unixepoch() " +
+        "WHERE scope=(SELECT scope FROM args) AND version=(SELECT expected FROM args); " +
+        "CREATE TEMP TABLE applied AS SELECT changes() AS n, " +
+        "EXISTS(SELECT 1 FROM _vx_conversations c JOIN args a ON c.scope=a.scope) AS found; " +
+        "INSERT INTO _vx_conversation_turns(scope,position,role,content) " +
+        "SELECT c.scope,c.positions-2,'user',a.prompt FROM _vx_conversations c JOIN args a ON c.scope=a.scope " +
+        "WHERE (SELECT n FROM applied)=1 UNION ALL " +
+        "SELECT c.scope,c.positions-1,'assistant',a.reply FROM _vx_conversations c JOIN args a ON c.scope=a.scope " +
+        "WHERE (SELECT n FROM applied)=1; " +
+        "DELETE FROM _vx_conversation_turns WHERE scope=(SELECT scope FROM args) AND position<" +
+        "(SELECT positions FROM _vx_conversations WHERE scope=(SELECT scope FROM args))-" + text(keep) + "; " +
+        "COMMIT; SELECT n AS changed, found FROM applied",
+        key, text(expected), prompt, reply)?
+    row = json.at(rows, 0)?
+    if json.get(row, "found")? != "1" { return failure("unknown conversation") }
+    if json.get(row, "changed")? != "1" { return failure("conversation changed; reload and retry") }
+    return success(expected + 1)
+}
+
+// Send the stored turns and input through ai.chat. The pair is stored only
+// after a complete nonempty reply, and only if no write happened since expected.
+fn chat(database: string, tenant: string, user: string, id: string, expected: u64, model: string, input: string) -> Result {
+    pending = prepare(database, tenant, user, id, input)?
+    if pending.version != expected { return failure("conversation changed; reload and retry") }
+    reply = ai.chat(model, pending.messages, "")?
+    if reply == "" || reply.len > turnBytes { return failure("invalid chat reply") }
+    append(database, tenant, user, id, expected, input, reply)?
+    return success(reply)
+}

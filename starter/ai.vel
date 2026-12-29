@@ -91,7 +91,7 @@ fn promptUsing(provider: string, model: string, input: string, options: string) 
     return aiProviders.textOf(provider, httpClient.requireSuccess(reply)?)
 }
 
-// OpenAI, Groq and Mistral receive a strict json_schema response format.
+// OpenAI, Groq, Mistral, xAI and Ollama receive a strict json_schema response format.
 // Gemini receives responseJsonSchema. Every answer is checked locally.
 fn structuredWith(provider: string, model: string, input: string, schema: string) -> Result {
     if !aiProviders.valid(provider, model) { return failure("invalid AI provider or model") }

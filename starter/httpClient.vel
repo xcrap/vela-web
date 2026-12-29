@@ -41,6 +41,26 @@ fn form(path: string, fields: string) -> Result {
         parameters(fields)?, 10)
 }
 
+// One authenticated storage owner for the entire upload. The host resolves
+// each key under that owner's private directory, never as a filesystem path.
+extern fn clientMultipart(path: string, owner: string, document: string) -> Result
+
+fn multipart(path: string, owner: string, fields: string, files: string) -> Result {
+    if fields.len > 65536 || files.len > 16384 { return failure("Multipart metadata exceeds limit") }
+    document = "{\"fields\":" + json.parse(fields)? + ",\"files\":" + json.parse(files)? + "}"
+    return clientMultipart(path, owner, document)
+}
+
+fn attachment(key: string, field: string, filename: string, media: string) -> string {
+    return "{\"key\":" + json.quote(key) + ",\"field\":" + json.quote(field) +
+        ",\"name\":" + json.quote(filename) + ",\"type\":" + json.quote(media) + "}"
+}
+
+fn attach(path: string, owner: string, key: string, field: string, filename: string, media: string, fields: string) -> Result {
+    file = attachment(key, field, filename, media)
+    return multipart(path, owner, fields, "[" + file + "]")
+}
+
 fn head(path: string) -> Result {
     return request("HEAD", path, "{}", "", 10)
 }

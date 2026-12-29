@@ -1,6 +1,8 @@
 """A compiled Vela client talks exclusively to a disposable HTTPS listener."""
 
 from contextlib import contextmanager
+from email.parser import BytesParser
+from email.policy import default
 import gzip
 import json
 import os
@@ -13,6 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from build import compile_app
+from checks import request
+from transport import local_server
 from test_services import fixture, HERE, SCRATCH, Relay
 from test_services_production import certificates
 
@@ -21,7 +25,31 @@ import httpClient
 import ai
 import agent
 import testing
+import web
+import json
+
+fn upload(r: web.Request) -> Result {
+    if r.path == "/fake" {
+        testing.preventStrayRequests()?
+        testing.reply("POST", "/upload", 201, "done")?
+    }
+    key = json.getString(r.body, "key")?
+    if r.path == "/many" {
+        return httpClient.multipart("/upload", "fixture", "{}", json.raw(r.body, "files")?)
+    }
+    reply = httpClient.attach("/upload", "fixture", key, "document", "report.bin",
+        "application/octet-stream", "{\"caption\":\"São Miguel\"}")?
+    if r.path == "/fake" { return testing.recorded("http", "POST") }
+    return success(reply)
+}
+
 fn main() {
+    if web.header("X-Test-Upload") == "1" {
+        sent = upload(web.request())
+        if !sent.ok { web.send(web.error(422, sent.error)) }
+        else { web.send(web.data(200, sent.value)) }
+        return
+    }
     op = arg(1)
     if op == "tools" {
         testing.preventStrayRequests()?
@@ -93,7 +121,12 @@ class API(Relay):
             key, value = line.decode().split(":", 1)
             headers[key.lower()] = value.strip()
         body = self.rfile.read(int(headers.get("content-length", 0)))
-        if headers.get("content-type") == "application/x-www-form-urlencoded":
+        if headers.get("content-type", "").startswith("multipart/form-data;"):
+            message = BytesParser(policy=default).parsebytes(
+                b"Content-Type: " + headers["content-type"].encode() + b"\r\n\r\n" + body)
+            payload = [(part.get_param("name", header="Content-Disposition"), part.get_filename(),
+                        part.get_content_type(), part.get_payload(decode=True)) for part in message.iter_parts()]
+        elif headers.get("content-type") == "application/x-www-form-urlencoded":
             payload = body.decode("ascii")
         else:
             payload = json.loads(body) if body else {}
@@ -129,7 +162,8 @@ class Client(unittest.TestCase):
         cls.root = Path(tmp.name)
         cls.tls = certificates(cls.root)
         cls.program = cls.root / "compiled"
-        for name in ("httpClient", "ai", "aiProviders", "testing", "agent", "aiTools"):
+        for name in ("httpClient", "ai", "aiProviders", "testing", "agent", "aiTools",
+                     "web", "validate", "accept", "input", "strings", "support"):
             shutil.copyfile(HERE / f"starter/{name}.vel", cls.root / f"{name}.vel")
         (cls.root / "main.vel").write_text(PROGRAM)
         compile_app(cls.root, cls.program)
@@ -231,6 +265,44 @@ class Client(unittest.TestCase):
             self.invoke("form", '{"bad":1}', error="expected a JSON string")
             self.invoke("form", json.dumps({str(i): "" for i in range(129)}), error="too many")
             self.assertEqual(len(server.commands), 3)
+
+    def test_controlled_attachments(self):
+        key = "12345678-1234-1234-1234-000000000001"
+        binary = b"\x00\xff\x01\r\n\r\n--data"
+        storage = self.root / "storage"
+        uploads = storage / "uploads" / "fixture"
+        uploads.mkdir(parents=True)
+        (uploads / key).write_bytes(binary)
+        (uploads / (key[:-1] + "2")).symlink_to(self.root / "main.vel")
+        (uploads / (key[:-1] + "3")).write_bytes(b"a" * 1048576)
+        with self.server() as server, patch.dict(os.environ, VELA_ENV="testing"), \
+                local_server(self.root, self.program, storage / "test.sqlite3") as host:
+            def send(path, **args):
+                reply, body = request(host, {}, "POST", path, {"key": key, **args}, {"X-Test-Upload": "1"})
+                return reply.status, json.loads(body)
+
+            status, body = send("/single")
+            self.assertEqual((status, body.get("status")), (200, 200), body)
+            line, headers, payload = server.commands[-1]
+            self.assertEqual(line, "POST /v1/upload HTTP/1.1")
+            self.assertEqual(headers["authorization"], "Bearer fixture-http")
+            self.assertEqual(payload, [("caption", None, "text/plain", "São Miguel".encode()),
+                                       ("document", "report.bin", "application/octet-stream", binary)])
+            part = {"key": key, "field": "first", "name": "a.bin", "type": "application/octet-stream"}
+            self.assertEqual(send("/many", files=[part, dict(part, field="second")])[0], 200)
+            self.assertEqual([p[0] for p in server.commands[-1][2]], ["first", "second"])
+            status, calls = send("/fake")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(calls[0]["payload"])["files"], [{"field": "document", "bytes": len(binary)}])
+            self.assertNotIn(key, str(calls))
+            self.assertNotIn("Miguel", str(calls))
+            for bad in ("../main.vel", key[:-1] + "2", key[:-1] + "3", key[:-1] + "4"):
+                self.assertEqual(send("/single", key=bad)[0], 422)
+            for files in ([], [part] * 9, [None], [dict(part, field="a\r\nheader")],
+                          [dict(part, name="../a.bin")], [dict(part, name="a\"")],
+                          [dict(part, type="text/plain\r\nX-Test: yes")], [dict(part, key=1)]):
+                self.assertEqual(send("/many", files=files)[0], 422)
+            self.assertEqual(len(server.commands), 2)
 
     def test_https(self):
         with self.server() as server:
