@@ -356,15 +356,35 @@ fn documentKeys(rows: string) -> Result {
     return success("[" + joinText(ids, ",") + "]")
 }
 
+// Backfills need only keys. Loading complete documents here can expose
+// unrelated data to the client or reject an otherwise valid binary column.
+fn backfill(query: orm.Query, scope: string, size: u64) -> Result {
+    if size == 0 || size > 100 { return failure("Expected a search batch size from 1 to 100") }
+    high = orm.max(query, "id")?
+    if high == "null" { return success("0") }
+    if !wholeText(high) { return failure("Expected nonnegative integer search IDs of up to 16 digits") }
+    bounded = orm.whereCompare(query, "id", "<=", high)
+    remaining = bounded
+    batches = 0
+    while true {
+        ids = orm.pluck(orm.page(remaining, 1, size), "id")?
+        if ids == "[]" { return success(text(batches)) }
+        stageList(query.database, scope, ids)?
+        batches = batches + 1
+        last = json.at(ids, size - 1)
+        if !last.ok || last.value == high { return success(text(batches)) }
+        remaining = orm.whereCompare(bounded, "id", ">", last.value)
+    }
+    return success(text(batches))
+}
+
 // Public: backfill a visibility scope up to the initial maximum ID.
 // Commit one page at a time. A stopped import can safely be run again.
 fn enqueueAll(query: orm.Query, index: string, columns: string, size: u64) -> Result {
     if size == 0 || size > 100 { return failure("Expected a search batch size from 1 to 100") }
     scope = outboxKey(query, index, columns)?
     checkScope(query, index, columns, "check")?
-    return orm.chunkById(query, size, fn[scope](database, rows) {
-        return stageList(database, scope, documentKeys(rows)?)
-    })
+    return backfill(query, scope, size)
 }
 
 // Public: list the document IDs that exhausted their retry budget.

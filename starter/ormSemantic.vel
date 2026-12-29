@@ -1,3 +1,4 @@
+import db
 import embeddings
 import json
 import orm
@@ -53,9 +54,7 @@ fn enqueueAll(query: orm.Query, index: Index, size: u64) -> Result {
     if size == 0 || size > 100 { return failure("Expected a search batch size from 1 to 100") }
     scope = destination(query, index)?
     ormsearch.checkScope(query, index.name, "id," + index.fields, "check")?
-    return orm.chunkById(query, size, fn[scope](database, rows) {
-        return ormsearch.stageList(database, scope, ormsearch.documentKeys(rows)?)
-    })
+    return ormsearch.backfill(query, scope, size)
 }
 
 fn input(row: string, index: Index) -> Result {
@@ -79,11 +78,23 @@ fn checked(vector: string, dimensions: u64) -> Result {
     return success(vector)
 }
 
+// Delivery owns a short transaction after the encoder returns. Fail before
+// claiming work if another task would prevent that transaction from starting.
+fn ready(query: orm.Query, index: Index) -> Result {
+    if db.pending() != 0 { return failure("Settle pending database tasks before embedding delivery") }
+    return ormsearch.checkScope(query, index.name, "id," + index.fields, "check")
+}
+
+fn projection(index: Index) -> string {
+    return "id," + index.fields + "," + index.column
+}
+
 // The provider runs outside a transaction. Lock the model first, then its
 // delivery row in the same order used by a concurrent model writer.
 fn publish(target: orm.Query, index: Index, current: orm.Query, id: string, original: string,
     replacement: string) -> Result {
-    rows = orm.forUpdate(orm.page(target, 1, 1))?
+    // Recheck exactly the approved columns, even on tables with private BLOBs.
+    rows = orm.execute(orm.page(target, 1, 1), "forUpdate", projection(index))?
     if rows == "[]" { return failure("Embedding target left scope") }
     row = json.at(rows, 0)?
     if json.get(row, "id")? != id || input(row, index)? != original {
@@ -102,7 +113,7 @@ fn refresh(query: orm.Query, index: Index, id: string, current: orm.Query,
     embed: scoped fn(string) -> Result) -> Result {
     target = orm.where(query, "id", id)
     // Verify the storage column before sending text to the embedder.
-    rows = orm.select(orm.page(target, 1, 2), "id," + index.fields + "," + index.column)?
+    rows = orm.select(orm.page(target, 1, 2), projection(index))?
     if rows == "[]" { return success(ormsearch.finished(index.name)) }
     row = json.at(rows, 0)?
     extra = json.at(rows, 1)
@@ -112,6 +123,7 @@ fn refresh(query: orm.Query, index: Index, id: string, current: orm.Query,
     replacement = "null"
     if content != "" {
         replacement = json.quote(checked(embed(content)?, index.dimensions)?)
+        ready(query, index)?
     }
     orm.begin(query.database)?
     return orm.finish(query.database, publish(target, index, current, id, content, replacement))
@@ -123,7 +135,7 @@ fn drain(query: orm.Query, index: Index, limit: u64,
     embed: scoped fn(string) -> Result) -> Result<ormsearch.Delivery> {
     if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
     scope = destination(query, index)?
-    ormsearch.checkScope(query, index.name, "id," + index.fields, "check")?
+    ready(query, index)?
     queue = searchOutbox.entries(query.database, scope)
     rows = searchOutbox.candidates(queue, limit)?
     succeeded = 0
@@ -140,6 +152,9 @@ fn drain(query: orm.Query, index: Index, limit: u64,
             leased = orm.where(entry, "lease", token)
             owned = orm.where(current, "lease", token)
             outcome = refresh(query, index, json.getString(row, "doc_id")?, owned, embed)
+            // A failing callback may also leave a transaction or future open.
+            // Leave this lease to expire instead of acknowledging in that scope.
+            if !outcome.ok { ready(query, index)? }
             state = searchOutbox.finish(leased, row, outcome)?
             if state == "succeeded" { succeeded = succeeded + 1 }
             else if state == "pending" { pending = pending + 1 }

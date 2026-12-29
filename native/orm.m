@@ -160,7 +160,9 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
             if (!column) return vwDatabaseError(error, @"Invalid aggregate column");
             projection = [NSString stringWithFormat:@"%@(%@) AS total", op.uppercaseString, column];
         }
-        if (select) {
+        // A locking read may request the same bounded projection as select.
+        // Ordinary forUpdate callers keep the full model row.
+        if (select || (lock && fields.length)) {
             NSMutableArray *names = [NSMutableArray array];
             for (NSString *key in [fields componentsSeparatedByString:@","]) {
                 NSString *name = vwIdentifier([key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet], mysql);

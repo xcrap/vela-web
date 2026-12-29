@@ -12,8 +12,10 @@ import unittest
 from build import HERE, SCRATCH, compile_app
 
 
-SOURCE = r'''import json
+SOURCE = r'''import db
+import json
 import orm
+import ormAsync
 import ormsearch
 import ormSemantic
 import ormVector
@@ -32,6 +34,25 @@ fn run(path: string, op: string) -> Result {
     if op == "bad-name" { index.column = "other,embedding" }
     if op == "batch" { return ormSemantic.enqueueAll(scope, index, 2) }
     if op == "repair" { return ormSemantic.enqueueMany(scope, index, "[1,2,3,4,99]") }
+    if op == "pending" {
+        task = ormAsync.count(scope, 10000)?
+        attempt = ormSemantic.drain(scope, index, 10, fn[](s) {
+            fail("Unexpected embedder call")
+            return failure("Unreachable")
+        })
+        if attempt.ok || !db.live(task) { return failure("Expected the caller to retain its future") }
+        db.cancel(task)?
+        return success(json.quote(attempt.error))
+    }
+    if op == "unbalanced" {
+        attempt = ormSemantic.drain(scope, index, 10, fn[path](s) {
+            orm.begin(path)?
+            return success("[0,1]")
+        })
+        if attempt.ok { return failure("Acknowledged in the encoder's transaction") }
+        orm.rollback(path)?
+        return success(json.quote(attempt.error))
+    }
     if op == "create" || op == "undo" {
         return ormSemantic.durable(scope, index, fn[op](db) {
             orm.insert(db, "notes", "{\"title\":\"  First \",\"body\":\"Draft\",\"tenant\":\"red\"}")?
@@ -91,7 +112,8 @@ class Semantic(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
         cls.exe = cls.base / "client"
-        for module in ("orm", "ormVector", "ormsearch", "searchOutbox", "ormSemantic", "strings", "support",
+        for module in ("db", "ormAsync", "ormBatch", "orm", "ormVector", "ormsearch", "searchOutbox",
+                       "ormSemantic", "strings", "support",
                        "embeddings", "ai", "aiProviders", "services", "httpClient"):
             shutil.copyfile(HERE / f"starter/{module}.vel", cls.base / f"{module}.vel")
         (cls.base / "main.vel").write_text(SOURCE)
@@ -162,6 +184,30 @@ class Semantic(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT title,embedding FROM notes").fetchone(), ("Revised", None))
         self.assertEqual(self.client("drain"), [1, 0, 0])
         self.assertEqual(self.queued(), [])
+
+    def test_backfill_and_projected_lock_skip_unrelated_blobs(self):
+        self.db.execute("ALTER TABLE notes ADD COLUMN attachment BLOB")
+        self.db.execute("INSERT INTO notes(id,title,body,tenant,attachment) VALUES(1,'First','Final','red',X'00FF')")
+        self.assertEqual(self.client("batch"), 1)
+        self.assertEqual(self.queued(), [("1", 0)])
+        self.assertEqual(self.client("drain"), [1, 0, 0])
+        self.assertEqual(self.db.execute("SELECT embedding,hex(attachment) FROM notes").fetchone(), ("[0,1]", "00FF"))
+        self.assertEqual(self.queued(), [])
+
+    def test_pending_future_keeps_the_delivery_unclaimed(self):
+        self.client("create")
+        self.assertIn("pending database tasks", self.client("pending"))
+        self.assertEqual(self.db.execute("SELECT lease,lease_until,failures FROM _vx_search_outbox").fetchone(),
+                         ("", 0, 0))
+        self.assertEqual(self.client("drain"), [1, 0, 0])
+
+    def test_unbalanced_encoder_cannot_acknowledge_inside_its_transaction(self):
+        self.client("create")
+        self.assertIn("outermost transaction", self.client("unbalanced"))
+        self.assertEqual(self.queued(), [("1", 0)])
+        self.assertEqual(self.db.execute("SELECT embedding FROM notes").fetchone(), (None,))
+        self.db.execute("UPDATE _vx_search_outbox SET lease_until=0")
+        self.assertEqual(self.client("drain"), [1, 0, 0])
 
     def test_invalid_profiles_are_rejected(self):
         self.assertIn("Invalid vector search options", self.client("invalid-options", ok=False))

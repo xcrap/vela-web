@@ -149,6 +149,14 @@ class SearchModels(unittest.TestCase):
         self.assertEqual(self.queued(), [])
         self.assertEqual(self.server.calls, [])
 
+    def test_backfill_reads_only_ids_and_preserves_binary_data(self):
+        self.db.execute("ALTER TABLE books ADD COLUMN attachment BLOB")
+        self.db.execute("UPDATE books SET attachment = X'00FF'")
+        self.assertEqual(self.client("all"), 2)
+        self.assertEqual(self.queued(), ["1", "4", "5"])
+        self.assertEqual(self.db.execute("SELECT DISTINCT attachment FROM books").fetchall(), [(b"\x00\xff",)])
+        self.assertEqual(self.server.calls, [])
+
     def test_backfill_is_bounded_and_resumable(self):
         self.client("bad-size", ok=False)
         self.db.executescript("""
