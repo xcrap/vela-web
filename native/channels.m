@@ -42,11 +42,12 @@ vx_result vx_ext_channelsUser(const char *key, const char *identifier, const cha
 
 vx_result vx_ext_channelsSignFor(const char *key, const char *identifier, const char *channel, const char *member) {
     NSString *name = @(channel);
-    if (!VWPusherSocket(@(identifier)) || !VWPusherChannel(name) ||
+    VWPusherApp *app = VWPusherAppForKey(@(key));
+    if (!VWPusherSocket(@(identifier)) || !VWPusherAllows(app, name) ||
         (![name hasPrefix:@"private-"] && ![name hasPrefix:@"presence-"]) ||
         !VWPusherUser(@(member))) return vx_error("Invalid subscription");
     NSString *data = [name hasPrefix:@"presence-"] ? json(@{@"user_id":@(member), @"user_info":@{}}) : nil;
-    NSString *auth = signature(VWPusherAppForKey(@(key)), @(identifier), name, data);
+    NSString *auth = signature(app, @(identifier), name, data);
     if (!auth) return vx_error("Channels unavailable");
     NSString *text = json(data ? @{@"auth":auth, @"channel_data":data} : @{@"auth":auth});
     return vx_ok(text.UTF8String, strlen(text.UTF8String));
@@ -109,7 +110,7 @@ static NSData *denied(void) {
 
 - (NSData *)clientEvent:(NSDictionary *)request at:(uint64_t)now broadcast:(NSDictionary **)broadcast {
     NSString *name = request[@"channel"], *action = request[@"event"];
-    if (!_app.clientEvents || !VWPusherChannel(name) || !_subscriptions[name] ||
+    if (!_app.clientEvents || !VWPusherChannel(name) || VWPusherEncrypted(name) || !_subscriptions[name] ||
         (![name hasPrefix:@"private-"] && !_snapshots[name]) ||
         !VWMatch(action, @"client-[A-Za-z0-9_.-]{1,193}") || !request[@"data"] ||
         (_sent[_next] && now - _sent[_next] < NSEC_PER_SEC)) return denied();
@@ -139,7 +140,7 @@ static NSData *denied(void) {
     NSDictionary *data = request[@"data"];
     if (![data isKindOfClass:NSDictionary.class]) return denied();
     if ([action isEqual:@"pusher:signin"]) return [self signin:data];
-    if (!VWPusherChannel(data[@"channel"]) && ![_destination isEqual:data[@"channel"]]) return denied();
+    if (!VWPusherAllows(_app, data[@"channel"]) && ![_destination isEqual:data[@"channel"]]) return denied();
     NSString *name = data[@"channel"];
     BOOL presence = [name hasPrefix:@"presence-"];
     if ([action isEqual:@"pusher:unsubscribe"]) {
@@ -149,6 +150,9 @@ static NSData *denied(void) {
         return [NSData data];
     }
     if (![action isEqual:@"pusher:subscribe"] || _subscriptions.count >= 16 || _subscriptions[name]) return denied();
+    // The client must consume shared_secret at the application auth endpoint.
+    // The relay needs exactly the channel name and the ordinary auth signature.
+    if (VWPusherEncrypted(name) && data.count != 2) return denied();
     NSString *user = @"";
     if (presence || [name hasPrefix:@"private-"]) {
         NSString *info = presence ? data[@"channel_data"] : nil;

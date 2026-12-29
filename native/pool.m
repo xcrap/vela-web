@@ -1,4 +1,5 @@
 #import "broker.h"
+#import "pusher.h"
 #import "inspect.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -74,7 +75,7 @@ NSDictionary *VWControlCall(NSDictionary *message) {
 }
 
 uint64_t VWBroadcast(NSString *channel, NSString *message) {
-    if (!insideWorker) return VWPublish(channel, message);
+    if (!insideWorker) return VWPusherRelay(channel, message) ? VWPublish(channel, message) : UINT64_MAX;
     NSDictionary *receipt = VWControlCall(@{@"publish":channel, @"text":message});
     if (!receipt[@"count"]) _exit(1);
     return [receipt[@"count"] unsignedLongLongValue];

@@ -64,7 +64,7 @@ static NSDictionary *subscriptions(VWPusherApp *app) {
             ![row[@"rooms"] isKindOfClass:NSDictionary.class]) continue;
         for (NSString *name in row[@"rooms"]) {
             NSString *user = row[@"rooms"][name];
-            if (![user isKindOfClass:NSString.class]) continue;
+            if (![user isKindOfClass:NSString.class] || !VWPusherAllows(app, name)) continue;
             if (!rooms[name]) rooms[name] = [NSMutableArray array];
             [rooms[name] addObject:user];
         }
@@ -95,7 +95,7 @@ static BOOL inventory(VWRequest *r, VWPusherApp *app, NSArray *parts) {
     NSString *prefix = r.query[@"filter_by_prefix"] ?: @"";
     NSString *info = r.query[@"info"];
     BOOL users = parts.count == 6;
-    if (parts.count > 6 || (name && (prefix.length || !VWPusherChannel(name))) ||
+    if (parts.count > 6 || (name && (prefix.length || !VWPusherAllows(app, name))) ||
         (users && (![parts.lastObject isEqual:@"users"] || ![name hasPrefix:@"presence-"] || info)) ||
         !validInfo(info, name ?: prefix)) return invalid(r);
     NSDictionary *rooms = subscriptions(app);
@@ -136,8 +136,9 @@ static BOOL publish(VWRequest *r, VWPusherApp *app, BOOL batch) {
         if (![targets isKindOfClass:NSArray.class] || !targets.count || targets.count > 100) return invalid(r);
         NSMutableSet *seen = [NSMutableSet set];
         for (NSString *room in targets) {
-            if ((!VWPusherChannel(room) && !VWPusherRecipient(room)) || !validInfo(item[@"info"], room) || [seen containsObject:room])
+            if ((!VWPusherAllows(app, room) && !VWPusherRecipient(room)) || !validInfo(item[@"info"], room) || [seen containsObject:room])
                 return invalid(r);
+            if (VWPusherEncrypted(room) && (targets.count != 1 || !VWPusherEnvelope(data))) return invalid(r);
             [seen addObject:room];
             NSDictionary *frame = @{@"event":name, @"channel":room, @"data":data};
             NSString *text = VWDecode([NSJSONSerialization dataWithJSONObject:frame options:0 error:NULL]);

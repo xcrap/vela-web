@@ -33,6 +33,7 @@ static NSString *encode(id value) {
 }
 
 static uint64_t distribute(NSString *channel, NSString *message) {
+    if (!VWPusherRelay(channel, message)) return UINT64_MAX;
     if (!prefix) return VWPublish(channel, message);
     if (!VWMatch(channel, @"[A-Za-z0-9._:=@,;#-]{1,288}") || VWUTF8(message).length > 65535) return UINT64_MAX;
     NSString *key = command(@[@"XADD", stream(), @"MAXLEN", @"~", @"1024", @"*",
@@ -93,7 +94,7 @@ static void receiveEvents(void) {
                 ![fields[0] isEqual:@"node"] || ![fields[2] isEqual:@"channel"] ||
                 ![fields[4] isEqual:@"message"] || [fields[1] isEqual:node] ||
                 ![fields[3] isKindOfClass:NSString.class] || ![fields[5] isKindOfClass:NSString.class]) continue;
-            VWPublish(fields[3], fields[5]);
+            if (VWPusherRelay(fields[3], fields[5])) VWPublish(fields[3], fields[5]);
         }
         if ([rows count] < 2) break;
     }

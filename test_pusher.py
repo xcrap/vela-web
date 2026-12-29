@@ -1,5 +1,6 @@
 """Channels client messages, app boundaries and independently signed HTTP calls."""
 
+from base64 import b64encode
 from contextlib import ExitStack, closing
 import hashlib
 import hmac
@@ -26,6 +27,10 @@ from transport import local_server
 
 PRIMARY = "fixture-secret-one-" * 2
 OTHER = "fixture-secret-two-" * 2
+VAULT = "private-encrypted-vault"
+# Generated offline by libsodium crypto_secretbox_easy for {"ok":true}
+# with a synthetic sequential 32-byte key and sequential 24-byte nonce.
+BOX = {"nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX", "ciphertext": "DJPcBbdPhULtQO5/5jaW9iXdVyTl8NZizlny"}
 
 
 def signature(secret, text):
@@ -95,6 +100,21 @@ class Channels(unittest.TestCase):
         if !sent.ok { return web.error(422, "Invalid member") }
         return web.data(200, sent.value)
     }
+    if request.path == "/fixture/encrypted" {
+        sent = channels.send("private-encrypted-vault", "sealed", request.body)
+        if !sent.ok { return web.error(422, "Invalid frame") }
+        return web.data(200, sent.value)
+    }
+    if request.path == "/fixture/sign" {
+        signed = channels.channelsSignFor("", web.query("socket"), "private-encrypted-vault", "one")
+        if !signed.ok { return web.error(422, "Invalid subscription") }
+        return web.data(200, signed.value)
+    }
+    if request.path == "/fixture/raw" {
+        sent = web.publish("pusher:primary:private-encrypted-vault", request.body)
+        if !sent.ok { return web.error(422, "Invalid frame") }
+        return web.data(200, sent.value)
+    }
 """
         marker = "    r = router.start(request)"
         main.write_text(main.read_text().replace(marker, routes + marker, 1))
@@ -146,6 +166,70 @@ class Channels(unittest.TestCase):
         self.assertEqual(self.call(host, "events", data=data), {})
         self.assertEqual(second.read(), dict(channel="notes", event="note.saved", data=data["data"]))
         self.assertEqual(first.next_after_ping(), "pusher:pong")
+
+    def test_encrypted_relay_requires_opt_in_and_signed_subscription(self):
+        os.environ["VELA_PUSHER_ENCRYPTED_CHANNELS"] = "1"
+        host = self.host()
+        sender, peer = self.join(host, VAULT), self.join(host, VAULT)
+        self.assertEqual(sender.ack["event"], "pusher_internal:subscription_succeeded")
+        newcomer = self.join(host, "private-encrypted-")
+        for rejected in (self.join(host, VAULT, secret=OTHER), self.join(host, VAULT, "secondary", OTHER), newcomer):
+            self.assertEqual(rejected.ack["event"], "pusher:error")
+        # An application can authorize a socket without giving a shared key
+        # to the relay. The client must remove it from its subscription.
+        reply, response = request(host, {}, "GET", "/fixture/sign?socket=" + newcomer.id)
+        self.assertEqual(reply.status, 200)
+        signed = json.loads(response)
+        self.assertEqual(signed, {"auth": "primary:" + signature(PRIMARY, newcomer.id + ":" + VAULT)})
+        newcomer.send(event="pusher:subscribe", data=dict(signed, channel=VAULT, shared_secret="fixture"))
+        self.assertEqual(newcomer.read()["event"], "pusher:error")
+        sender.send(event="client-whisper", channel=VAULT, data=BOX)
+        self.assertEqual(sender.read()["event"], "pusher:error")
+        data = dict(name="sealed", channel=VAULT, data=json.dumps(BOX), socket_id=sender.id)
+        self.call(host, "events", data=data)
+        self.assertEqual(peer.read(), dict(channel=VAULT, event="sealed", data=data["data"]))
+        self.assertEqual(sender.next_after_ping(), "pusher:pong")
+        self.assertEqual(self.call(host, "channels/" + VAULT, info="subscription_count")["subscription_count"], 2)
+        self.call(host, "events", 400, key="secondary", secret=OTHER, app="43", data=data)
+        reply, _ = request(host, {}, "POST", "/fixture/encrypted", BOX)
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(json.loads(sender.read()["data"]), BOX)
+        self.assertEqual(json.loads(peer.read()["data"]), BOX)
+        newcomer.send(event="pusher:subscribe", data=dict(signed, channel=VAULT))
+        self.assertEqual(newcomer.read()["event"], "pusher_internal:subscription_succeeded")
+
+    def test_encrypted_app_isolation_and_batch_validation(self):
+        os.environ["VELA_PUSHER_ENCRYPTED_CHANNELS"] = "1"
+        os.environ["VELA_PUSHER_APPS"] = json.dumps({
+            "secondary": {"id": "43", "secret": OTHER, "encrypted_channels": True}})
+        host = self.host()
+        first, second = self.join(host, VAULT), self.join(host, VAULT, "secondary", OTHER)
+        self.assertEqual(second.ack["event"], "pusher_internal:subscription_succeeded")
+        sealed = dict(channel=VAULT, name="sealed", data=json.dumps(BOX))
+        self.call(host, "events", key="secondary", secret=OTHER, app="43", data=sealed)
+        self.assertEqual(second.read()["event"], "sealed")
+        self.assertEqual(first.next_after_ping(), "pusher:pong")
+        for malformed in ("plain", "{}", "[]", json.dumps(dict(BOX, nonce="AA==")),
+                          json.dumps(dict(BOX, ciphertext="AA==")), json.dumps(dict(BOX, nonce="!" * 32)),
+                          json.dumps(dict(BOX, nonce=0)), json.dumps(dict(BOX, ciphertext=" " + BOX["ciphertext"])),
+                          json.dumps(dict(BOX, shared_secret="fixture")),
+                          '{"nonce":"duplicate",' + json.dumps(BOX)[1:]):
+            self.call(host, "batch_events", 400, data={"batch": [sealed, dict(sealed, data=malformed)]})
+        self.call(host, "events", 400, data=dict(channels=["notes", VAULT], name="sealed", data=sealed["data"]))
+        self.call(host, "events", 413, data=dict(sealed, data="." * 10241))
+        for path, body in (("encrypted", {"message": "plain"}), ("raw", {"data": sealed["data"]}),
+                           ("raw", {"channel": VAULT, "event": "sealed", "data": sealed["data"], "shared_secret": "fixture"}),
+                           ("raw", {"channel": "notes", "event": "sealed", "data": sealed["data"]}),
+                           ("raw", {"channel": VAULT, "event": "sealed", "data": "{}"})):
+            self.assertEqual(request(host, {}, "POST", "/fixture/" + path, body)[0].status, 422)
+        self.assertEqual(first.next_after_ping(), "pusher:pong")
+        # A structurally valid 10 KiB envelope is the maximum. The broker
+        # has no decryption key and cannot establish the authenticity of data.
+        maximum = json.dumps(dict(BOX, ciphertext=b64encode(b"a" * 7620).decode())).ljust(10240)
+        self.assertEqual(len(maximum), 10240)
+        self.call(host, "events", data=dict(sealed, data=maximum))
+        self.assertEqual(first.read()["data"], maximum)
+        self.assertEqual(second.next_after_ping(), "pusher:pong")
 
     def test_authentication_and_validation_before_publish(self):
         host = self.host()
@@ -254,7 +338,8 @@ class Channels(unittest.TestCase):
         os.environ.update(VELA_REDIS_PORT=port, VELA_REDIS_HOST="localhost",
                           VELA_REDIS_PASSWORD="only-this-test", VELA_REDIS_TLS="1",
                           VELA_REDIS_USER="default", VELA_REDIS_CA=str(self.root / "ca.pem"),
-                          VELA_REDIS_NAMESPACE="fixture", VELA_BROADCAST_DRIVER="redis")
+                          VELA_REDIS_NAMESPACE="fixture", VELA_BROADCAST_DRIVER="redis",
+                          VELA_PUSHER_ENCRYPTED_CHANNELS="1")
         left, right = self.host(), self.host()
         room = "presence-team"
         first = self.join(left, room)
@@ -267,6 +352,11 @@ class Channels(unittest.TestCase):
         self.call(left, "events", data=dict(channel=room, name="edited", data="{}", socket_id=first.id))
         self.assertEqual(second.read()["event"], "edited")
         self.assertEqual(first.next_after_ping(), "pusher:pong")
+        receiver = self.join(right, VAULT)
+        reply, _ = request(left, {}, "POST", "/fixture/encrypted", {"plain": "rejected"})
+        self.assertEqual(reply.status, 422)
+        self.call(left, "events", data=dict(channel=VAULT, name="sealed", data=json.dumps(BOX)))
+        self.assertEqual(json.loads(receiver.read()["data"]), BOX)
 
     def test_vela_to_others(self):
         host = self.host()
