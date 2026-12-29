@@ -1,0 +1,168 @@
+import embeddings
+import json
+import orm
+import ormsearch
+import ormVector
+import searchOutbox
+import strings
+import support
+
+// Use a new name and column when changing models. The name separates
+// worker queues, while the column separates the vectors read by queries.
+struct Index {
+    name: string
+    fields: string
+    column: string
+    dimensions: u64
+}
+
+fn destination(query: orm.Query, index: Index) -> Result {
+    if query.database == ":memory:" || index.dimensions == 0 || index.dimensions > 4096 ||
+        index.column == "" || contains(index.column, ",") || strings.trim(index.column)? != index.column {
+        return failure("Expected durable storage, an embedding column and 1 to 4096 dimensions")
+    }
+    key = strings.lower(index.column)?
+    if key == "id" || key == "rowid" || key == "_rowid_" || key == "oid" {
+        return failure("Embedding storage cannot change the primary key")
+    }
+    names = stringVector()
+    fields = ormVector.columns(index.fields, index.column, mut names)?
+    ormsearch.checkScope(query, index.name, "id," + fields, "validate")?
+    return searchOutbox.fingerprint(query, "embedding", index.name, fields + ":" + text(index.dimensions))
+}
+
+// Public: record changed keys with the model transaction. No embedder runs
+// in this callback, including on nested savepoint rollback.
+fn durable(query: orm.Query, index: Index, work: scoped fn(string) -> Result) -> Result {
+    scope = destination(query, index)?
+    return ormsearch.recordScope(query, index.name, "id," + index.fields, scope, false, work)
+}
+
+fn enqueueMany(query: orm.Query, index: Index, ids: string) -> Result {
+    return ormsearch.stageList(query.database, destination(query, index)?, ids)
+}
+
+fn parked(query: orm.Query, index: Index, limit: u64) -> Result {
+    if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
+    queue = searchOutbox.entries(query.database, destination(query, index)?)
+    exhausted = orm.whereCompare(queue, "failures", ">=", "10")
+    return orm.pluck(orm.page(exhausted, 1, limit), "doc_id")
+}
+
+fn enqueueAll(query: orm.Query, index: Index, size: u64) -> Result {
+    if size == 0 || size > 100 { return failure("Expected a search batch size from 1 to 100") }
+    scope = destination(query, index)?
+    ormsearch.checkScope(query, index.name, "id," + index.fields, "check")?
+    return orm.chunkById(query, size, fn[scope](database, rows) {
+        return ormsearch.stageList(database, scope, ormsearch.documentKeys(rows)?)
+    })
+}
+
+fn input(row: string, index: Index) -> Result {
+    names = stringVector()
+    ormVector.columns(index.fields, index.column, mut names)?
+    parts = stringVector()
+    for name in names {
+        if json.raw(row, name)? != "null" {
+            part = strings.trim(json.getString(row, name)?)?
+            if part != "" { push(mut parts, part) }
+        }
+    }
+    content = joinText(parts, "\n\n")
+    if content.len > 131072 { return failure("Embedding text exceeds 128 KiB") }
+    return success(content)
+}
+
+fn checked(vector: string, dimensions: u64) -> Result {
+    words = array(4096)
+    if embeddings.read(vector, mut words)? != dimensions { return failure("Embedding dimension mismatch") }
+    return success(vector)
+}
+
+// The provider runs outside a transaction. Lock the model first, then its
+// delivery row in the same order used by a concurrent model writer.
+fn publish(target: orm.Query, index: Index, current: orm.Query, id: string, original: string,
+    replacement: string) -> Result {
+    rows = orm.forUpdate(orm.page(target, 1, 1))?
+    if rows == "[]" { return failure("Embedding target left scope") }
+    row = json.at(rows, 0)?
+    if json.get(row, "id")? != id || input(row, index)? != original {
+        return failure("Embedding input changed during delivery")
+    }
+    live = orm.whereCompare(current, "lease_until", ">", text(support.unixTime()))
+    if orm.forUpdate(orm.page(live, 1, 1))? == "[]" { return failure("Embedding lease changed") }
+    if json.raw(row, index.column)? != replacement {
+        fields = "{" + json.quote(index.column) + ":" + replacement + "}"
+        if orm.update(target, fields)? != "1" { return failure("Could not save embedding") }
+    }
+    return success(ormsearch.finished(index.name))
+}
+
+fn refresh(query: orm.Query, index: Index, id: string, current: orm.Query,
+    embed: scoped fn(string) -> Result) -> Result {
+    target = orm.where(query, "id", id)
+    // Verify the storage column before sending text to the embedder.
+    rows = orm.select(orm.page(target, 1, 2), "id," + index.fields + "," + index.column)?
+    if rows == "[]" { return success(ormsearch.finished(index.name)) }
+    row = json.at(rows, 0)?
+    extra = json.at(rows, 1)
+    if extra.ok || json.get(row, "id")? != id { return failure("Expected one canonical search ID") }
+    json.raw(row, index.column)?
+    content = input(row, index)?
+    replacement = "null"
+    if content != "" {
+        replacement = json.quote(checked(embed(content)?, index.dimensions)?)
+    }
+    orm.begin(query.database)?
+    return orm.finish(query.database, publish(target, index, current, id, content, replacement))
+}
+
+// Public: supply a document embedder from the application. Store only a
+// checked JSON vector in SQL. An empty text projection clears the vector.
+fn drain(query: orm.Query, index: Index, limit: u64,
+    embed: scoped fn(string) -> Result) -> Result<ormsearch.Delivery> {
+    if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
+    scope = destination(query, index)?
+    ormsearch.checkScope(query, index.name, "id," + index.fields, "check")?
+    queue = searchOutbox.entries(query.database, scope)
+    rows = searchOutbox.candidates(queue, limit)?
+    succeeded = 0
+    pending = 0
+    failed = 0
+    i = 0
+    item = json.at(rows, i)
+    while item.ok {
+        row = item.value
+        entry = orm.where(queue, "id", json.getString(row, "id")?)
+        current = orm.where(entry, "revision", json.getString(row, "revision")?)
+        token = strings.uuid()
+        if searchOutbox.claim(current, row, token)? == "1" {
+            leased = orm.where(entry, "lease", token)
+            owned = orm.where(current, "lease", token)
+            outcome = refresh(query, index, json.getString(row, "doc_id")?, owned, embed)
+            state = searchOutbox.finish(leased, row, outcome)?
+            if state == "succeeded" { succeeded = succeeded + 1 }
+            else if state == "pending" { pending = pending + 1 }
+            else { failed = failed + 1 }
+        }
+        i = i + 1
+        item = json.at(rows, i)
+    }
+    return success(ormsearch.Delivery(succeeded, pending, failed))
+}
+
+// Public: use a query embedder compatible with the document model.
+fn nearest(query: orm.Query, index: Index, words: string, fields: string, settings: ormVector.Options,
+    embed: scoped fn(string) -> Result) -> Result {
+    ormVector.checkOptions(settings)?
+    destination(query, index)?
+    ormsearch.checkScope(query, index.name, fields, "check")?
+    clean = strings.trim(words)?
+    if clean == "" || words.len > 4096 { return failure("Expected nonblank semantic search terms") }
+    names = stringVector()
+    projection = ormVector.columns(fields, index.column, mut names)?
+    scope = orm.whereNotNull(query, index.column)
+    if orm.select(orm.page(scope, 1, 1), projection)? == "[]" { return success("[]") }
+    vector = checked(embed(clean)?, index.dimensions)?
+    return ormVector.nearest(query, index.column, vector, fields, settings)
+}

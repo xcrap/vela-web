@@ -1,0 +1,123 @@
+import json
+import orm
+import ormsearch
+import ormVector
+import strings
+
+// The same window is used on every page, so page size cannot change a
+// document's score. Each source contributes at most 100 distinct IDs.
+struct Options {
+    window: u64
+    candidates: u64
+    minimum: f64
+    textWeight: f64
+    semanticWeight: f64
+}
+
+fn options(window: u64, candidates: u64) -> Options {
+    return Options(window, candidates, 0.4, 1.0, 1.0)
+}
+
+// Weighted reciprocal rank fusion. Both lists are already authorized and
+// ordered by relevance. Keep text order followed by vector order on ties.
+fn addRanks(keys: string, weight: f64, mut positions: dict, mut ids: stringVector,
+    mut scores: u64[]) -> Result {
+    if keys == "[]" { return success("") }
+    ormsearch.keysArray(keys)?
+    rank = 0
+    item = json.at(keys, rank)
+    while item.ok {
+        id = item.value
+        at = positions[id]
+        if at == 0 {
+            push(mut ids, id)
+            at = ids.len
+            positions[id] = at
+            scores[at - 1] = floatBits(0.0)
+        }
+        rank = rank + 1
+        score = fromBits(scores[at - 1]) + weight / (60.0 + f64(rank))
+        scores[at - 1] = floatBits(score)
+        item = json.at(keys, rank)
+    }
+    return success("")
+}
+
+fn merge(lexical: string, semantic: string, settings: Options, offset: u64, limit: u64) -> Result {
+    positions = dict()
+    ids = stringVector()
+    scores = array(200)
+    addRanks(lexical, settings.textWeight, mut positions, mut ids, mut scores)?
+    addRanks(semantic, settings.semanticWeight, mut positions, mut ids, mut scores)?
+    order = array(ids.len)
+    for i in 0..ids.len {
+        pos = i
+        while pos > 0 && fromBits(scores[i]) > fromBits(scores[order[pos - 1]]) {
+            order[pos] = order[pos - 1]
+            pos = pos - 1
+        }
+        order[pos] = i
+    }
+    selected = stringVector()
+    i = offset
+    while i < ids.len && selected.len < limit {
+        push(mut selected, json.quote(ids[order[i]]))
+        i = i + 1
+    }
+    return success("[" + joinText(selected, ",") + "]")
+}
+
+fn vectorKeys(scope: orm.Query, column: string, vector: string, settings: Options) -> Result {
+    options = ormVector.Options(settings.window, settings.candidates, settings.minimum)
+    hits = ormVector.nearest(scope, column, vector, "id", options)?
+    keys = stringVector()
+    i = json.skip(hits, 1)
+    while i < hits.len && hits[i] != ']' {
+        end = json.next(hits, i)
+        if end == 0 { return failure("Invalid semantic hits") }
+        row = json.raw(slice(hits, i, end)?, "row")?
+        push(mut keys, json.raw(row, "id")?)
+        i = json.skip(hits, end)
+        if i < hits.len && hits[i] == ',' { i = json.skip(hits, i + 1) }
+    }
+    return success("[" + joinText(keys, ",") + "]")
+}
+
+fn ranked(scope: orm.Query, source: string, local: bool, words: string, column: string,
+    vector: string, fields: string, settings: Options, offset: u64, limit: u64) -> Result {
+    if limit == 0 || limit > 100 || offset >= 200 || words.len > 4096 || strings.trim(words)? == "" {
+        return failure("Expected nonblank search terms and a bounded hybrid page")
+    }
+    if !(settings.textWeight > 0.0 && settings.textWeight <= 1000000.0 &&
+        settings.semanticWeight > 0.0 && settings.semanticWeight <= 1000000.0) {
+        return failure("Expected positive finite hybrid weights up to 1000000")
+    }
+    index = source
+    if local { index = "local" }
+    ormsearch.checkScope(scope, index, fields, "check")?
+    names = stringVector()
+    ormVector.columns(fields, column, mut names)?
+    semantic = vectorKeys(scope, column, vector, settings)?
+    lexical = ""
+    if local {
+        matches = orm.orderBy(orm.search(scope, source, words), "id", false)
+        lexical = orm.pluck(orm.page(matches, 1, settings.window), "id")?
+    } else {
+        lexical = ormsearch.keys(scope, source, words, 0, settings.window)?
+    }
+    ids = merge(lexical, semantic, settings, offset, limit)?
+    return ormsearch.loadKeys(scope, fields, ids, limit, false)
+}
+
+// Public: combine scoped provider hits with stored vectors, projecting
+// only current SQL fields after ranking. Neither helper embeds remotely.
+fn page(scope: orm.Query, index: string, words: string, column: string, vector: string,
+    fields: string, settings: Options, offset: u64, limit: u64) -> Result {
+    return ranked(scope, index, false, words, column, vector, fields, settings, offset, limit)
+}
+
+// Public: literal SQL substring matches in ID order, plus semantic matches.
+fn local(scope: orm.Query, field: string, words: string, column: string, vector: string,
+    fields: string, settings: Options, offset: u64, limit: u64) -> Result {
+    return ranked(scope, field, true, words, column, vector, fields, settings, offset, limit)
+}

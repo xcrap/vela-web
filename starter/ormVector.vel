@@ -34,14 +34,20 @@ fn project(row: string, names: stringVector) -> Result {
     return success("{" + joinText(values, ",") + "}")
 }
 
-// Query one extra row to detect incomplete scans. The default ORM order
-// is ascending id, preserved by strict comparisons for equal scores.
-fn nearest(query: orm.Query, column: string, vector: string, fields: string, options: Options) -> Result {
+fn checkOptions(options: Options) -> Result {
     limit = options.limit
     if limit == 0 || limit > 100 || limit > options.candidates || options.candidates > 999 ||
         !(options.minimum >= -1.0 && options.minimum <= 1.0) {
         return failure("Invalid vector search options")
     }
+    return success("")
+}
+
+// Query one extra row to detect incomplete scans. The default ORM order
+// is ascending id, preserved by strict comparisons for equal scores.
+fn nearest(query: orm.Query, column: string, vector: string, fields: string, options: Options) -> Result {
+    checkOptions(options)?
+    limit = options.limit
     if query.ordering != "" || query.number != 0 || query.size != 0 {
         return failure("Vector search requires an unordered, unpaged query")
     }
