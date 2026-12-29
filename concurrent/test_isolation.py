@@ -1,6 +1,6 @@
 """Crash, deadline and recovery checks against a real compiled portable server."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import errno
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +22,12 @@ CLI = ROOT / "vela"
 # The held request can't complete until the test has observed the other
 # request's failure. A FIFO with no writer also simulates a stuck provider.
 HANDLER = '''
+    if request.path == "/hold0" || request.path == "/hold1" ||
+       request.path == "/hold2" || request.path == "/hold3" {
+        gate = readFile(request.database + ".gates" + request.path)
+        if !gate.ok { fail(gate.error) }
+        return web.html(200, gate.value)
+    }
     if request.path == "/hold" {
         gate = readFile(request.database + ".gate")
         if !gate.ok { fail(gate.error) }
@@ -88,6 +94,10 @@ class Isolation(unittest.TestCase):
         cls.database = cls.app / "storage/app.sqlite3"
         cls.gate = Path(f"{cls.database}.gate")
         os.mkfifo(cls.gate)
+        cls.gates = Path(f"{cls.database}.gates")
+        cls.gates.mkdir()
+        for i in range(4):
+            os.mkfifo(cls.gates / f"hold{i}")
         os.mkfifo(f"{cls.database}.stall")
         source = cls.app / "main.vel"
         declaration = "fn dispatch(request: web.Request) -> web.Response {"
@@ -131,15 +141,84 @@ class Isolation(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db:
             return db.execute("SELECT COUNT(*) FROM notes WHERE title=?", (path,)).fetchone()[0]
 
-    def hold_open(self):
+    def hold_open(self, path=None):
         for _ in range(300):
             try:
-                return os.open(self.gate, os.O_WRONLY | os.O_NONBLOCK)
+                return os.open(path or self.gate, os.O_WRONLY | os.O_NONBLOCK)
             except OSError as error:
                 if error.errno != errno.ENXIO:
                     raise
                 time.sleep(.01)
         self.fail("First Vela handler did not reach its gate")
+
+    def worker_pids(self):
+        processes = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "command="])
+        target = b" --vela-handler " + os.fsencode(self.database)
+        return {int(line.split(None, 1)[0]) for line in processes.splitlines() if line.endswith(target)}
+
+    def test_reuses_application_pid_and_replaces_it_after_a_trap(self):
+        with self.serving(workers=1), ThreadPoolExecutor(1) as clients:
+            initial = self.worker_pids()
+            self.assertEqual(len(initial), 1)
+            for cycle in range(2):
+                call = clients.submit(self.request, "/hold")
+                with os.fdopen(self.hold_open(), "wb") as gate:
+                    active = self.worker_pids()
+                    if cycle == 0:
+                        self.assertEqual(active, initial)
+                    else:
+                        self.assertEqual(len(active), 1)
+                        self.assertTrue(active.isdisjoint(initial))
+                    gate.write(b"ok")
+                self.assertEqual(call.result(), (200, b"ok"))
+                self.assertEqual(self.request("/api/notes")[0], 200)
+                self.assertEqual(self.worker_pids(), active)
+                if cycle == 0:
+                    self.assertEqual(self.request("/trap")[0], 500)
+
+    def test_four_prewarmed_workers_route_overlapping_replies(self):
+        with self.serving(workers=4), ThreadPoolExecutor(4) as clients:
+            initial = self.worker_pids()
+            self.assertEqual(len(initial), 4)
+            for cycle in range(2):
+                calls = [clients.submit(self.request, f"/hold{i}") for i in range(4)]
+                with ExitStack() as stack:
+                    gates = [stack.enter_context(os.fdopen(self.hold_open(self.gates / f"hold{i}"), "wb"))
+                             for i in range(4)]
+                    self.assertEqual(self.worker_pids(), initial)
+                    for i in reversed(range(4)):
+                        body = f"reply {cycle}/{i}".encode()
+                        gates[i].write(body)
+                        gates[i].close()
+                        self.assertEqual(calls[i].result(), (200, body))
+                self.assertEqual(self.worker_pids(), initial)
+        self.assertEqual(self.worker_pids(), set())
+
+    def test_lost_callback_releases_blocked_worker(self):
+        with self.serving(workers=1, deadline=10000) as server, ThreadPoolExecutor(1) as clients:
+            initial = self.worker_pids()
+            call = clients.submit(self.request, "/hold")
+            with os.fdopen(self.hold_open(), "wb", buffering=0) as gate:
+                processes = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "ppid=", "-o", "command="])
+                target = os.fsencode(f"{self.server} 0 {self.database} 1 10000")
+                callbacks = [int(pid) for pid, parent, cmd in (line.split(None, 2) for line in processes.splitlines())
+                             if int(parent) == server.pid and cmd == target]
+                self.assertEqual(len(callbacks), 1)
+                os.kill(callbacks[0], signal.SIGKILL)
+                with self.assertRaises((ConnectionError, OSError)):
+                    call.result(timeout=3)
+                for _ in range(300):
+                    try:
+                        os.write(gate.fileno(), b"x")
+                    except BrokenPipeError:
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("Abandoned application worker still blocked after callback loss")
+                self.assertEqual(self.request("/api/notes")[0], 200)
+                replacement = self.worker_pids()
+                self.assertEqual(len(replacement), 1)
+                self.assertTrue(replacement.isdisjoint(initial))
 
     def test_abort_after_write_preserves_inflight_request(self):
         with self.serving(), ThreadPoolExecutor(1) as clients:

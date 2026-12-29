@@ -8,6 +8,7 @@ import http
 extern fn announce(port: string)
 extern fn startHandlers(workers: u64, timeout: u64, database: string) -> Result
 extern fn stopHandlers()
+extern fn runBroker(workers: u64, database: string) -> Result
 extern fn watchLauncher(fd: u64) -> Result
 extern fn callHandler(frame: string) -> Result
 extern fn acceptCalls() -> Result
@@ -97,6 +98,10 @@ fn number(raw: string, maximum: u64) -> u64 {
 }
 
 fn main() {
+    if arg(1) == "--vela-broker" {
+        runBroker(number(arg(3), 32), arg(2))?
+        return
+    }
     if arg(1) == "--vela-handler" {
         acceptCalls()?
         while true {

@@ -1,11 +1,11 @@
 // One length-prefixed UTF-8 message per direction. The HTTP process always
-// supplies a single absolute deadline covering the whole exchange. A worker
-// may wait indefinitely because its supervisor can independently kill it.
+// supplies a single absolute deadline covering the whole exchange.
 #include "channel.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -59,26 +59,99 @@ vx_result web_read_frame(int fd, size_t limit, int64_t deadline) {
     return result;
 }
 
+// One descriptor and its absolute deadline travel together. The shared
+// submission queue is datagram based, so simultaneous writers cannot mix.
+// Only the broker writes to each worker's private stream, one call at a time.
+typedef union {
+    struct cmsghdr align;
+    char bytes[CMSG_SPACE(sizeof(int))];
+} envelope;
+
+bool web_send_call(int fd, int call, int64_t deadline) {
+    envelope control = {0};
+    struct iovec data = { &deadline, sizeof deadline };
+    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1,
+                             .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof call);
+    memcpy(CMSG_DATA(header), &call, sizeof call);
+    int flags = MSG_DONTWAIT;
+#ifdef __linux__
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t n;
+    do { n = sendmsg(fd, &message, flags); } while (n < 0 && errno == EINTR);
+    return n == sizeof deadline;
+}
+
+int web_receive_call(int fd, int64_t *deadline) {
+    envelope control = {0};
+    struct iovec data = { deadline, sizeof *deadline };
+    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1,
+                             .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
+    ssize_t n;
+    do { n = recvmsg(fd, &message, 0); } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
+    int call;
+    memcpy(&call, CMSG_DATA(header), sizeof call);
+    if (n != sizeof *deadline || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        fcntl(call, F_SETFD, FD_CLOEXEC) || !web_no_sigpipe(call)) {
+        close(call);
+        return -1;
+    }
+    return call;
+}
+
+bool web_notify(int fd) {
+    int flags = MSG_DONTWAIT;
+#ifdef __linux__
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t n;
+    do { n = send(fd, "+", 1, flags); } while (n < 0 && errno == EINTR);
+    return n == 1;
+}
+
+bool web_ack(int fd) {
+    char c;
+    ssize_t n;
+    do { n = recv(fd, &c, 1, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+    return n == 1 && c == '+';
+}
+
+static int current = -1;
+static int64_t expires;
+
 vx_result vx_ext_acceptCalls(void) {
     struct sockaddr_storage peer;
     socklen_t len = sizeof peer;
     if (getpeername(CALL_FD, (struct sockaddr *)&peer, &len) || peer.ss_family != AF_UNIX ||
         fcntl(CALL_FD, F_SETFD, FD_CLOEXEC) || fcntl(WATCH_FD, F_SETFD, FD_CLOEXEC) ||
-        !web_no_sigpipe(CALL_FD) || !web_watch_supervisor(WATCH_FD) ||
-        !web_write_frame(CALL_FD, "", 0, 0))
+        !web_no_sigpipe(CALL_FD) || !web_watch_supervisor(WATCH_FD))
         return vx_error("Expected a Vela web supervisor");
     return vx_ok("", 0);
 }
 
 vx_result vx_ext_readCall(void) {
-    vx_result call = web_read_frame(CALL_FD, CALL_LIMIT, 0);
-    if (vx_len(call.error)) _exit(1);
+    // At startup and after request-local cleanup, announce readiness.
+    if (!web_notify(CALL_FD)) _exit(1);
+    current = web_receive_call(CALL_FD, &expires);
+    if (current < 0 || !web_notify(current)) _exit(1);
+    vx_result call = web_read_frame(current, CALL_LIMIT, expires);
+    if (vx_len(call.error) || !web_notify(CALL_FD)) _exit(1);
     return call;
 }
 
 vx_result vx_ext_sendReply(const char *reply) {
     size_t size = vx_len(reply);
-    if (size > REPLY_LIMIT || !web_write_frame(CALL_FD, reply, size, 0))
+    if (size > REPLY_LIMIT || !web_write_frame(current, reply, size, expires))
         return vx_error("Could not send handler reply");
+    close(current);
+    current = -1;
     return vx_ok("", 0);
 }

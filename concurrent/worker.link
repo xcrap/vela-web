@@ -2,6 +2,7 @@
 input bridge.c
 input channel.c
 input handlers.c
+input broker.c
 input ../native/server.c
 input ../native/listener.c
 input ../native/body.c
