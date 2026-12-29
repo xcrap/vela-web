@@ -41,16 +41,65 @@ static NSString *decodePart(NSString *input, BOOL form) {
 
 NSString *VWUnescape(NSString *raw) { return decodePart(raw, NO); }
 
+// Query fields stay separate from the submitted body, including in workers.
+const char *vx_ext_webQueryDocument(void) {
+    NSDictionary *query = VWCurrent().query ?: @{};
+    return VWText(VWDecode([NSJSONSerialization dataWithJSONObject:query options:0 error:NULL]));
+}
+
+vx_result vx_ext_rawBody(void) {
+    if (!VWCurrent()) return vx_error("No current request");
+    if ([VWHeader(@"content-type").lowercaseString hasPrefix:@"multipart/form-data"])
+        return vx_error("Use the upload API for multipart bodies");
+    NSData *body = VWState()[@"rawBody"];
+    return body.length ? vx_ok(body.bytes, body.length) : vx_ok("", 0);
+}
+
+void vx_ext_webVaryAccept(void) {
+    NSString *vary = VWCurrent().outgoing[@"vary"];
+    for (NSString *field in [vary componentsSeparatedByString:@","]) {
+        NSString *name = [field stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([name isEqual:@"*"] || [name.lowercaseString isEqual:@"accept"]) return;
+    }
+    VWSetHeader(@"Vary", vary.length ? [vary stringByAppendingString:@", Accept"] : @"Accept");
+}
+
+// Expand only terminal [] notation, before a dictionary can lose wire order.
+// The signed count keeps files and text in separate lists. Never mix explicit
+// and implicit indices at the same level, even when their keys would differ.
+NSString *VWFieldName(NSString *name, NSMutableDictionary *seen, BOOL file) {
+    if (!name.length) return nil;
+    BOOL append = [name hasSuffix:@"[]"];
+    NSInteger previous = [seen[name] integerValue];
+    if (previous && (!append || (previous < 0) != file)) return nil;
+    NSString *base = append ? [name substringToIndex:name.length - 2] : name;
+    if (!base.length) return nil;
+    if (!previous) {
+        for (NSString *other in seen) {
+            BOOL list = [other hasSuffix:@"[]"];
+            if (!list && !append) continue;
+            NSString *key = list ? [other substringToIndex:other.length - 2] : other;
+            if ([key isEqual:base] || (list && [base hasPrefix:[key stringByAppendingString:@"["]]) ||
+                (append && [key hasPrefix:[base stringByAppendingString:@"["]])) return nil;
+        }
+    }
+    seen[name] = @(previous + (file ? -1 : 1));
+    if (!append) return name;
+    return [NSString stringWithFormat:@"%@[%ld]", base, (long)(file ? -previous : previous)];
+}
+
 static NSDictionary *fields(NSString *source, BOOL query) {
     if (!source) return nil;
     if (!source.length) return @{};
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMutableDictionary *seen = [NSMutableDictionary dictionary];
     for (NSString *pair in [source componentsSeparatedByString:@"&"]) {
         NSRange eq = [pair rangeOfString:@"="];
         if (eq.location == NSNotFound && !query) return nil;
         NSString *name = decodePart(eq.location == NSNotFound ? pair : [pair substringToIndex:eq.location], YES);
         NSString *value = eq.location == NSNotFound ? @"" : decodePart([pair substringFromIndex:NSMaxRange(eq)], YES);
-        if (!name.length || !value || result[name] || result.count >= 100) return nil;
+        name = VWFieldName(name, seen, NO);
+        if (!name || !value || result[name] || result.count >= 100) return nil;
         result[name] = value;
     }
     return result;
@@ -182,9 +231,15 @@ static int readHead(VWRequest *r, NSMutableData *buffer, int port, uint64_t dead
         NSString *name = [line substringToIndex:colon.location].lowercaseString;
         NSString *value = [[line substringFromIndex:NSMaxRange(colon)]
                            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        if (!VWMatch(name, @"[a-z0-9._-]+") || headers[name] ||
+        if (!VWMatch(name, @"[a-z0-9._-]+") ||
             (value.length && !VWMatch(value, @"[\\t -~]+"))) return 400;
-        headers[name] = value;
+        // Accept is a list field. Keep wire order across repeated lines.
+        if (headers[name]) {
+            if (![name isEqual:@"accept"]) return 400;
+            [headers[name] appendFormat:@", %@", value];
+        } else {
+            headers[name] = [name isEqual:@"accept"] ? [value mutableCopy] : value;
+        }
     }
     headers[@"x-request-id"] = r.state[@"id"];
     r.headers = headers;
@@ -231,6 +286,7 @@ int VWReadRequest(VWRequest *r, int port) {
     if (!VWMatch(type.lowercaseString, @"application/(json|x-www-form-urlencoded)(; *charset=\"?utf-8\"?)?")) return 415;
     NSString *text = VWDecode(data);
     if (!text) return 400;
+    r.state[@"rawBody"] = data;
     if ([type.lowercaseString hasPrefix:@"application/json"]) {
         if (!VWValidJSONObject(data)) return 400;
         r.body = text;

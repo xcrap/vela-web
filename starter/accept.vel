@@ -1,0 +1,144 @@
+import http
+import strings
+
+// Public: prefers, wantsJson
+// Compare weights as thousandths. Never round a malformed q value into a match.
+fn quality(s: string) -> Result<u64> {
+    if s.len == 0 || s.len > 5 || (s[0] != '0' && s[0] != '1') ||
+       (s.len > 1 && s[1] != '.') { return failure("Invalid quality") }
+    q = (s[0] - '0') * 1000
+    scale = 100
+    i = 2
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return failure("Invalid quality") }
+        q = q + (s[i] - '0') * scale
+        scale = scale / 10
+        i = i + 1
+    }
+    if q > 1000 { return failure("Quality exceeds one") }
+    return success(q)
+}
+
+struct Range {
+    media: string
+    major: string
+    weight: u64
+    rank: u64
+    position: u64
+}
+
+// A comma inside a quoted parameter cannot start another media range.
+fn boundary(list: string, start: u64) -> u64 {
+    i = start
+    quoted = false
+    while i < list.len {
+        if quoted && list[i] == '\\' && i + 1 < list.len { i = i + 1 }
+        else {
+            if list[i] == '"' { quoted = !quoted }
+            if !quoted && list[i] == ',' { return i }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn parse(list: string, start: u64, end: u64) -> Result<Range> {
+    i = start
+    while i < end && list[i] != ';' { i = i + 1 }
+    media = http.trimField(list, start, i)?
+    slash = 0
+    while slash < media.len && media[slash] != '/' { slash = slash + 1 }
+    if slash >= media.len { return failure("Expected type/subtype") }
+    major = slice(media, 0, slash)?
+    minor = slice(media, slash + 1, media.len)?
+    if !http.validName(major) || !http.validName(minor) { return failure("Invalid media type") }
+    // Wildcard, type wildcard and exact. A matching charset makes an
+    // otherwise identical range more specific than the unqualified one.
+    rank = 5
+    if minor == "*" { rank = 3 }
+    if media == "*/*" { rank = 1 }
+    if rank == 5 && contains(minor, "*") || major != "*" && contains(major, "*") ||
+       major == "*" && minor != "*" { return failure("Invalid wildcard") }
+    q = 1000
+    weighted = false
+    while i < end {
+        first = i + 1
+        i = first
+        while i < end && list[i] != '=' && list[i] != ';' { i = i + 1 }
+        if i >= end || list[i] != '=' { return failure("Expected media parameter") }
+        key = http.trimField(list, first, i)?
+        first = i + 1
+        i = first
+        while i < end && list[i] != ';' { i = i + 1 }
+        value = http.trimField(list, first, i)?
+        if key == "q" && !weighted {
+            q = quality(value)?
+            weighted = true
+        } else if key == "charset" && (value == "utf-8" || value == "\"utf-8\"") && rank % 2 == 1 {
+            rank = rank + 1
+        } else {
+            return failure("Unsupported media parameter")
+        }
+    }
+    return success(Range(media, major, q, rank, start))
+}
+
+// For each offered representation the most specific range controls its
+// weight, even if an earlier wildcard would otherwise admit a refused type.
+fn match(list: string, offer: string) -> Range {
+    best = Range("", "", 0, 0, list.len)
+    i = 0
+    while i < list.len {
+        end = boundary(list, i)
+        parsed = parse(list, i, end)
+        if parsed.ok {
+            item = parsed.value
+            if offer == "" {
+                if item.weight > best.weight { best = item }
+            } else if item.rank > best.rank && (item.media == "*/*" || item.media == offer ||
+                (item.rank <= 4 && strings.startsWith(offer, item.major + "/"))) {
+                best = item
+            }
+        }
+        i = end + 1
+    }
+    return best
+}
+
+fn prefers(header: string, offers: string) -> string {
+    if offers.len > 1024 || contains(offers, ";") { return "" }
+    list = strings.lower(header)
+    names = strings.lower(offers)
+    if !list.ok || !names.ok { return "" }
+    types = names.value
+    ranges = list.value
+    if ranges == "" { ranges = "*/*" }
+    selected = ""
+    weight = 0
+    position = ranges.len
+    i = 0
+    count = 0
+    while i < types.len {
+        end = boundary(types, i)
+        parsed = parse(types, i, end)
+        count = count + 1
+        if !parsed.ok || count > 16 { return "" }
+        offer = parsed.value
+        if offer.rank != 5 || end - i > 256 { return "" }
+        found = match(ranges, offer.media)
+        if found.weight > 0 && (found.weight > weight || found.weight == weight && found.position < position) {
+            selected = offer.media
+            weight = found.weight
+            position = found.position
+        }
+        i = end + 1
+    }
+    return selected
+}
+
+fn wantsJson(header: string) -> bool {
+    list = strings.lower(header)
+    if !list.ok { return false }
+    top = match(list.value, "")
+    return strings.endsWith(top.media, "/json") || strings.endsWith(top.media, "+json")
+}

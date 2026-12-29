@@ -261,7 +261,7 @@ class Cloud(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
         cls.exe = cls.base / "fixture"
-        for name in ("web.vel", "cloud.vel", "validate.vel"):
+        for name in ("web.vel", "accept.vel", "input.vel", "strings.vel", "support.vel", "cloud.vel", "validate.vel"):
             shutil.copyfile(HERE / "starter" / name, cls.base / name)
         (cls.base / "main.vel").write_text(SOURCE)
         compile_app(cls.base, cls.exe)

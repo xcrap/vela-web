@@ -1,0 +1,110 @@
+import json
+import strings
+
+// Public: fields, normalize
+// Expand the listener's flat form or query dictionary. Keep keys as data,
+// including periods. Only bracket segments introduce a nested value.
+fn segment(key: string, start: u64) -> Result {
+    a = start
+    if start > 0 { a = a + 1 }
+    i = a
+    while i < key.len && key[i] != '[' && key[i] != ']' { i = i + 1 }
+    if i == a { return failure("Expected a field name or explicit array index") }
+    if start == 0 {
+        if i < key.len && key[i] != '[' { return failure("Invalid form field") }
+    } else if i >= key.len || key[i] != ']' || (i + 1 < key.len && key[i + 1] != '[') {
+        return failure("Invalid form bracket")
+    }
+    return slice(key, a, i)
+}
+
+fn digits(name: string) -> bool {
+    for c in name {
+        if c < '0' || c > '9' { return false }
+    }
+    return true
+}
+
+fn group(doc: string, offsets: dict, parent: string, depth: u64) -> Result {
+    if depth > 17 { return failure("Form fields exceed 16 nested levels") }
+    prefix = ""
+    if depth > 0 { prefix = parent + "[" }
+    children = dict()
+    numbered = 0
+    for i in 0..offsets.len {
+        key = keyAt(offsets, i)
+        if strings.startsWith(key, prefix) {
+            name = segment(key, parent.len)?
+            if !hasKey(children, name) {
+                children[name] = 1
+                if depth > 0 && digits(name) { numbered = numbered + 1 }
+            }
+        }
+    }
+    if depth > 0 && hasKey(offsets, parent) {
+        if children.len > 0 { return failure("A form field cannot also contain children") }
+        return success(json.quote(json.stringAt(doc, offsets[parent])?))
+    }
+    if numbered > 0 && numbered != children.len { return failure("Mixed array and object keys") }
+    items = stringVector()
+    for i in 0..children.len {
+        name = keyAt(children, i)
+        if numbered > 0 {
+            name = text(i)
+            if !hasKey(children, name) { return failure("Expected consecutive array indices from zero") }
+        }
+        next = name
+        if depth > 0 { next = prefix + name + "]" }
+        value = group(doc, offsets, next, depth + 1)?
+        if numbered == 0 { value = json.quote(name) + ":" + value }
+        push(mut items, value)
+    }
+    if numbered > 0 { return success("[" + joinText(items, ",") + "]") }
+    return success("{" + joinText(items, ",") + "}")
+}
+
+fn fields(doc: string) -> Result {
+    if doc.len > 131072 { return failure("Encoded fields exceed limit") }
+    offsets = dict()
+    json.index(doc, mut offsets)?
+    if offsets.len > 100 { return failure("Too many form fields") }
+    return group(doc, offsets, "", 0)
+}
+
+// Replace only string values that need changing. Copy all other bytes
+// from the original document, including keys and exact decimal spellings.
+fn normalize(doc: string) -> Result {
+    if doc.len > 131072 { return failure("Encoded fields exceed limit") }
+    start = json.skip(doc, 0)
+    if start >= doc.len || doc[start] != '{' { return failure("Expected input object") }
+    events = array(doc.len + 1)
+    count = json.events(doc, mut events)
+    if count == 0 { return failure("Invalid input document") }
+    pieces = stringVector()
+    copied = 0
+    password = false
+    for i in 0..count {
+        tag = events[2 * i] & 255
+        at = events[2 * i + 1]
+        if tag == 'k' {
+            key = json.stringAt(doc, at)?
+            password = key == "password" || key == "current_password" || key == "password_confirmation"
+        } else {
+            if tag == '"' {
+                raw = json.stringAt(doc, at)?
+                value = raw
+                if !password { value = strings.trim(raw)? }
+                if value != raw || value == "" {
+                    push(mut pieces, slice(doc, copied, at)?)
+                    if value == "" { push(mut pieces, "null") }
+                    else { push(mut pieces, json.quote(value)) }
+                    copied = json.next(doc, at)
+                }
+            }
+            password = false
+        }
+    }
+    if copied == 0 { return success(doc) }
+    push(mut pieces, slice(doc, copied, doc.len)?)
+    return success(joinText(pieces, ""))
+}

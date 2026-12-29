@@ -1,6 +1,15 @@
 import validate
 import json
 import http
+import accept
+import input
+
+// Public request: Request, request, header, query, input, queryFields, prefetch,
+//   formRequest, requestId, traceId, cookie, required, isForm, rawBody
+// Public negotiation: accepts, prefers, wantsJson, negotiate
+// Public response: Response, send, html, data, error, redirect, noContent, setHeader, setCookie
+// Public channels: socket, publish, broadcast, presence
+// Public environment: production, registration
 
 struct Request {
     method: string
@@ -21,7 +30,10 @@ extern fn webArg(index: u64) -> string
 extern fn webRespond(status: u64, format: string, allow: string, body: string)
 extern fn header(name: string) -> string
 extern fn query(name: string) -> string
+extern fn rawBody() -> Result
 extern fn setHeader(name: string, value: string)
+extern fn webQueryDocument() -> string
+extern fn webVaryAccept()
 
 fn request() -> Request {
     return Request(webArg(1), webArg(2), webArg(3), webArg(4))
@@ -41,6 +53,47 @@ fn data(status: u64, document: string) -> Response {
 
 fn error(status: u64, message: string) -> Response {
     return data(status, "{\"error\":" + json.quote(message) + "}")
+}
+
+fn prefers(offers: string) -> string {
+    return accept.prefers(header("Accept"), offers)
+}
+
+fn accepts(media: string) -> bool {
+    return !contains(media, ",") && prefers(media) != ""
+}
+
+fn wantsJson() -> bool {
+    return accept.wantsJson(header("Accept"))
+}
+
+fn negotiate(status: u64, markup: string, document: string) -> Response {
+    webVaryAccept()
+    media = prefers("text/html, application/json")
+    if media == "text/html" { return html(status, markup) }
+    if media == "application/json" { return data(status, document) }
+    return error(406, "Not acceptable")
+}
+
+fn purpose(value: string) -> bool {
+    end = 0
+    while end < value.len && value[end] != ';' { end = end + 1 }
+    name = http.trimField(value, 0, end)
+    return name.ok && http.fieldEquals(name.value, "prefetch")
+}
+
+fn prefetch() -> bool {
+    return purpose(header("Sec-Purpose")) || purpose(header("Purpose"))
+}
+
+// Never merge query parameters into a submitted form or JSON document.
+fn queryFields() -> Result {
+    return input.fields(webQueryDocument())
+}
+
+fn input(request: Request) -> Result {
+    if isForm() { return input.fields(request.body) }
+    return success(request.body)
 }
 
 fn redirect(path: string) -> Response {
@@ -93,17 +146,19 @@ fn traceId() -> string {
     return value.value
 }
 
-// Call before middleware and dispatch when the app accepts HTML method overrides.
-// Only a form POST can become a write. JSON and read methods stay unchanged.
-fn formRequest(input: Request) -> Result<Request> {
-    if input.method != "POST" { return success(input) }
+fn isForm() -> bool {
     media = header("Content-Type")
     i = 0
     while i < media.len && media[i] != ';' { i = i + 1 }
-    kind = slice(media, 0, i)?
-    if !http.fieldEquals(kind, "application/x-www-form-urlencoded") && !http.fieldEquals(kind, "multipart/form-data") {
-        return success(input)
-    }
+    kind = http.trimField(media, 0, i)
+    return kind.ok && (http.fieldEquals(kind.value, "application/x-www-form-urlencoded") ||
+        http.fieldEquals(kind.value, "multipart/form-data"))
+}
+
+// Call before middleware and dispatch when the app accepts HTML method overrides.
+// Only a form POST can become a write. JSON and read methods stay unchanged.
+fn formRequest(input: Request) -> Result<Request> {
+    if input.method != "POST" || !isForm() { return success(input) }
     method = json.getString(input.body, "_method")
     if !method.ok { return success(input) }
     if method.value != "PUT" && method.value != "PATCH" && method.value != "DELETE" {

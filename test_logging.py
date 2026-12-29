@@ -58,7 +58,7 @@ class Logging(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.app = Path(tmp.name)
         cls.program = cls.app / "server"
-        for name in ("web.vel", "logger.vel", "validate.vel"):
+        for name in ("web.vel", "accept.vel", "input.vel", "strings.vel", "support.vel", "logger.vel", "validate.vel"):
             shutil.copyfile(HERE / "starter" / name, cls.app / name)
         (cls.app / "main.vel").write_text(SOURCE)
         compile_app(cls.app, cls.program)

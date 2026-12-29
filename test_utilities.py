@@ -137,7 +137,7 @@ class Utilities(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
         cls.program = cls.root / "compiled"
-        for name in ("dates", "strings", "support", "web", "validate", "lottery"):
+        for name in ("dates", "strings", "support", "web", "validate", "accept", "input", "lottery"):
             shutil.copyfile(HERE / f"starter/{name}.vel", cls.root / f"{name}.vel")
         (cls.root / "main.vel").write_text(PROGRAM)
         compile_app(cls.root, cls.program)

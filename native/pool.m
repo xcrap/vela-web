@@ -97,6 +97,7 @@ int VWWorkerMain(void) {
         r.target = data[@"target"];
         r.path = data[@"path"];
         r.body = data[@"body"];
+        r.state[@"rawBody"] = data[@"rawBody"];
         r.database = data[@"database"];
         r.headers = data[@"headers"];
         r.query = data[@"query"];
@@ -202,6 +203,7 @@ static int exchange(Worker *w, VWRequest *r, uint64_t deadline) {
     if (!w->pid && !launch(w)) return 503;
     if (!put(w->fd, @{@"method":r.method, @"head":@(r.head), @"target":r.target, @"path":r.path, @"body":r.body, @"database":r.database,
                       @"headers":r.headers, @"query":r.query, @"uploads":r.uploads,
+                      @"rawBody":r.state[@"rawBody"] ?: [NSData data],
                       @"alarm":@(timeout / 1000 + 2)}, deadline)) return 500;
     for (;;) @autoreleasepool {
         NSDictionary *reply = get(w->fd, deadline);

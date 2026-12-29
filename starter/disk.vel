@@ -1,0 +1,60 @@
+// Public: named private local disks. Set VELA_DISK_<NAME> to a canonical
+// absolute directory owned by this user with mode 0700. Paths are relative
+// slash-separated names without dot-prefixed segments. Symlinks are refused.
+// File contents travel as canonical Base64, up to 8 MiB decoded.
+extern fn diskRequest(action: string, name: string, path: string, value: string) -> Result
+
+// Public: creates a directory and missing parents. Returns the path.
+fn makeDirectory(name: string, path: string) -> Result {
+    return diskRequest("mkdir", name, path, "")
+}
+
+// Public: sorted entries, one per line. Directories end with a slash. Pass "" for the root.
+fn list(name: string, path: string) -> Result {
+    return diskRequest("list", name, path, "")
+}
+
+// Public: removes an empty directory.
+fn removeDirectory(name: string, path: string) -> Result {
+    return diskRequest("rmdir", name, path, "")
+}
+
+// Public: writes a new file and missing parents. Fails if the path exists.
+fn put(name: string, path: string, base64: string) -> Result {
+    return diskRequest("put", name, path, base64)
+}
+
+// Public: atomically writes or replaces a file.
+fn replace(name: string, path: string, base64: string) -> Result {
+    return diskRequest("replace", name, path, base64)
+}
+
+// Public: the file contents as Base64.
+fn get(name: string, path: string) -> Result {
+    return diskRequest("get", name, path, "")
+}
+
+// Public: copies a file to a new path. Returns the destination.
+fn copyFile(name: string, from: string, to: string) -> Result {
+    return diskRequest("copy", name, from, to)
+}
+
+// Public: renames a file to a new path without replacing one. Returns the destination.
+fn moveFile(name: string, from: string, to: string) -> Result {
+    return diskRequest("move", name, from, to)
+}
+
+// Public: deletes a file.
+fn delete(name: string, path: string) -> Result {
+    return diskRequest("delete", name, path, "")
+}
+
+// Public: text true for a file or directory, false when missing.
+fn exists(name: string, path: string) -> Result {
+    return diskRequest("exists", name, path, "")
+}
+
+// Public: JSON with type, size in bytes and modified Unix seconds.
+fn metadata(name: string, path: string) -> Result {
+    return diskRequest("metadata", name, path, "")
+}

@@ -2,6 +2,15 @@ import context
 import auth
 import router
 import web
+import input
+
+// Opt in before validation. Keep the original request available to code
+// that verifies a signature or needs the exact JSON submitted by the client.
+fn normalize(request: web.Request) -> Result<web.Request> {
+    result = request
+    result.body = input.normalize(web.input(request)?)?
+    return success(result)
+}
 
 // Return the first rejection, or a zero status to continue to the route.
 fn before(request: web.Request) -> web.Response {

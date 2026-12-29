@@ -6,15 +6,15 @@
 #include <unistd.h>
 
 // Multipart bodies stay as bytes. The browser's filename is never a path.
-static BOOL part(VWRequest *r, NSMutableDictionary *fields, NSData *bytes) {
+static BOOL part(VWRequest *r, NSMutableDictionary *fields, NSMutableDictionary *seen, NSData *bytes) {
     NSRange split = [bytes rangeOfData:VWUTF8(@"\r\n\r\n") options:0 range:NSMakeRange(0, bytes.length)];
     if (split.location == NSNotFound || split.location > 2048) return NO;
     NSString *head = VWDecode([bytes subdataWithRange:NSMakeRange(0, split.location)]);
     NSString *line = [head componentsSeparatedByString:@"\r\n"].firstObject;
-    if (!VWMatch(line, @"(?i)Content-Disposition: *form-data; *name=\"[a-z0-9_.-]+\"(; *filename=\"[^\"\\r\\n]*\")?")) return NO;
+    if (!VWMatch(line, @"(?i)Content-Disposition: *form-data; *name=\"[a-z0-9_.-]+(?:\\[[a-z0-9_.-]+\\]){0,16}(?:\\[\\])?\"(; *filename=\"[^\"\\r\\n]*\")?")) return NO;
     NSArray *parts = [line componentsSeparatedByString:@"\""];
-    NSString *name = parts[1];
-    if (fields[name] || r.uploads[name]) return NO;
+    NSString *name = VWFieldName(parts[1], seen, parts.count > 3);
+    if (!name || fields[name] || r.uploads[name]) return NO;
     NSUInteger start = NSMaxRange(split);
     NSData *value = [bytes subdataWithRange:NSMakeRange(start, bytes.length - start)];
     if (parts.count > 3) {
@@ -40,6 +40,7 @@ BOOL VWMultipart(VWRequest *r, NSData *data, NSString *type) {
     const uint8_t *b = data.bytes;
     if (data.length < opening.length || memcmp(b, opening.bytes, opening.length)) return NO;
     NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    NSMutableDictionary *seen = [NSMutableDictionary dictionary];
     NSUInteger start = opening.length;
     for (int i = 0; i < 32; ++i) {
         NSUInteger search = start;
@@ -51,7 +52,7 @@ BOOL VWMultipart(VWRequest *r, NSData *data, NSString *type) {
             if (!memcmp(suffix, "\r\n", 2) || !memcmp(suffix, "--", 2)) break;
             search = NSMaxRange(next);
         }
-        if (!part(r, fields, [data subdataWithRange:NSMakeRange(start, next.location - start)])) return NO;
+        if (!part(r, fields, seen, [data subdataWithRange:NSMakeRange(start, next.location - start)])) return NO;
         start = NSMaxRange(next) + 2;
         if (!memcmp(b + start - 2, "--", 2)) {
             if (start != data.length && (start + 2 != data.length || memcmp(b + start, "\r\n", 2))) return NO;
@@ -111,22 +112,20 @@ vx_result vx_ext_storeFile(const char *owner, const char *field) {
     return ok ? vx_ok(name, strlen(name)) : vx_error("Could not save file");
 }
 
-uint64_t vx_ext_loadFile(const char *owner, const char *key, uint64_t remove) {
-    if (!VWMatch(@(key), @"[a-f0-9-]{36}")) return 0;
-    int dir = directory(@(owner), NO);
-    if (dir < 0) return 0;
-    if (remove) {
-        BOOL ok = !unlinkat(dir, key, 0);
-        close(dir);
-        return ok;
-    }
-    int fd = openat(dir, key, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+// Share the same owner directory and bounded descriptor read for browser
+// downloads and outbound attachments. Only downloads set the response body.
+NSData *VWReadStoredFile(NSString *owner, NSString *key, NSUInteger limit) {
+    if (!VWDatabase() || !VWMatch(key, @"[a-f0-9-]{36}")) return nil;
+    int dir = directory(owner, NO);
+    if (dir < 0) return nil;
+    int fd = openat(dir, key.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     close(dir);
-    if (fd < 0) return 0;
+    if (fd < 0) return nil;
     struct stat st;
-    BOOL ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size <= 2 * 1024 * 1024;
+    BOOL ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && (NSUInteger)st.st_size <= limit;
+    NSMutableData *data = nil;
     if (ok) {
-        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
+        data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
         NSUInteger offset = 0;
         while (offset < data.length) {
             ssize_t n = read(fd, (uint8_t *)data.mutableBytes + offset, data.length - offset);
@@ -134,9 +133,22 @@ uint64_t vx_ext_loadFile(const char *owner, const char *key, uint64_t remove) {
             if (n <= 0) { ok = NO; break; }
             offset += n;
         }
-        if (ok) VWCurrent().binary = data;
     }
     close(fd);
+    return ok ? data : nil;
+}
+
+uint64_t vx_ext_loadFile(const char *owner, const char *key, uint64_t remove) {
+    if (!remove) {
+        NSData *bytes = VWReadStoredFile(@(owner), @(key), 2 * 1024 * 1024);
+        if (bytes) VWCurrent().binary = bytes;
+        return bytes != nil;
+    }
+    if (!VWMatch(@(key), @"[a-f0-9-]{36}")) return 0;
+    int dir = directory(@(owner), NO);
+    if (dir < 0) return 0;
+    BOOL ok = !unlinkat(dir, key, 0);
+    close(dir);
     return ok;
 }
 

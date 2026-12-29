@@ -119,7 +119,7 @@ class Native(unittest.TestCase):
     def test_query_headers_and_concurrent_request_isolation(self):
         custom = self.work / "custom"
         custom.mkdir()
-        for name in ("web.vel", "validate.vel"):
+        for name in ("web.vel", "accept.vel", "input.vel", "strings.vel", "support.vel", "validate.vel"):
             shutil.copyfile(self.app / name, custom / name)
         (custom / "main.vel").write_text('''import web
 import json

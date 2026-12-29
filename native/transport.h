@@ -18,8 +18,11 @@ NSString *VWDecode(NSData *data);
 NSData *VWUTF8(NSString *text);
 BOOL VWWrite(int fd, NSData *data);
 BOOL VWLocalLocation(NSString *path);
+NSString *VWFieldName(NSString *name, NSMutableDictionary *seen, BOOL file);
 int VWReadRequest(VWRequest *request, int port);
 BOOL VWMultipart(VWRequest *request, NSData *data, NSString *contentType);
+NSData *VWReadStoredFile(NSString *owner, NSString *key, NSUInteger limit);
+vx_result VWAttachmentHTTP(const char *path, NSString *type, NSData *body, NSString *record);
 BOOL VWUpgrade(VWRequest *request);
 
 // The listener owns client sockets. A worker runs one Vela request at a time.

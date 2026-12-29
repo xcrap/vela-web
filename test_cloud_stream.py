@@ -82,7 +82,7 @@ class StreamedStorage(unittest.TestCase):
         cls.addClassCleanup(work.cleanup)
         cls.app = Path(work.name)
         cls.exe = cls.app / "server"
-        for name in ("web.vel", "cloud.vel", "validate.vel"):
+        for name in ("web.vel", "accept.vel", "input.vel", "strings.vel", "support.vel", "cloud.vel", "validate.vel"):
             shutil.copyfile(HERE / "starter" / name, cls.app / name)
         (cls.app / "main.vel").write_text(PROGRAM)
         compile_app(cls.app, cls.exe)

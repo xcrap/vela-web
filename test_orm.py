@@ -250,7 +250,8 @@ class Models(unittest.TestCase):
         cls.base = Path(tmp.name)
         cls.env = {"PATH": os.environ["PATH"], "TMPDIR": tmp.name, "HOME": tmp.name,
                    "LC_ALL": "C.UTF-8" if LINUX else "C"}
-        for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel"):
+        for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel",
+                       "accept.vel", "input.vel", "strings.vel", "support.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(FIXTURE)
         cls.exe = cls.base / "models"

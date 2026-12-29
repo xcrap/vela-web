@@ -5,12 +5,13 @@ import web
 struct Form {
     body: string
     rules: string
+    messages: string
 }
 
-extern fn formCheck(body: string, rules: string, only: string) -> Result
+extern fn formCheck(body: string, rules: string, only: string, messages: string) -> Result
 
 fn start(body: string) -> Form {
-    return Form(body, "")
+    return Form(body, "", "")
 }
 
 fn field(form: Form, key: string, rules: string) -> Form {
@@ -20,10 +21,20 @@ fn field(form: Form, key: string, rules: string) -> Form {
     return next
 }
 
+// Replace a failure message. The key is a rule such as "required", or a field
+// and rule such as "contacts.*.email.email". Placeholders include :attribute,
+// :other, :min, :max and :values. Never echo the submitted value.
+fn message(form: Form, key: string, text: string) -> Form {
+    next = form
+    if next.messages != "" { next.messages = next.messages + "," }
+    next.messages = next.messages + json.quote(key) + ":" + json.quote(text)
+    return next
+}
+
 fn report(form: Form) -> Result {
     only = ""
     if web.header("Precognition") == "true" { only = web.header("Precognition-Validate-Only") }
-    return formCheck(form.body, "[" + form.rules + "]", only)
+    return formCheck(form.body, "[" + form.rules + "]", only, "{" + form.messages + "}")
 }
 
 fn response(errors: string) -> web.Response {
