@@ -486,6 +486,65 @@ ambiguous responses with Slack before using `mail:retry --confirmed`.
 The operation key deduplicates local writes. Slack may receive a duplicate if
 you retry a message it already accepted.
 
+### Slack layouts and threads
+
+Use an [actions block](https://docs.slack.dev/reference/block-kit/blocks/actions-block/)
+to put up to 25 buttons and menus side by side. Slack wraps a row when space
+runs out. Give each control in the row a distinct action ID. The existing
+`slack.button` and menu shortcuts still create one block per control.
+
+This example prints the outbox envelope locally.
+
+```vela
+import slack
+
+fn review() -> slack.Message {
+    m = slack.message("Invoice 42 needs review")
+    icon = slack.imageElement("https://example.test/receipt.png", "Receipt")
+    m = slack.accessory(m, "Invoice 42 totals €30", icon)
+    m = slack.image(m, "https://example.test/chart.png", "Monthly total €30")
+    view = slack.linkButton("view", "View invoice", "https://example.test/invoices/42")
+    refund = slack.actionButton("refund", "Refund", "42")
+    controls = slack.row()
+    controls = slack.append(controls, slack.primary(view))
+    controls = slack.append(controls, slack.confirm(slack.danger(refund), "Refund €30?"))
+    controls = slack.append(controls, slack.usersMenu("assign", "Assign"))
+    return slack.actions(m, controls)
+}
+
+fn main() {
+    print(slack.envelope(review())?)
+}
+```
+
+`slack.accessory(m, text, element)` pairs a section with one button, menu
+or image. Build menus with `selectMenu`, `overflowMenu`, `usersMenu` or
+`conversationsMenu` using the same arguments as the corresponding shortcut
+after the message. Give images 1–2,000 bytes of alternative text. Buttons
+accept `primary`, `danger` and a `confirm` prompt of 1–300 bytes. Confirmation
+is a user interface safeguard. Always authorize the action in your handler.
+
+Use trusted public HTTPS URLs of 12–3,000 bytes for images and links. Supply
+a lowercase DNS host with at least two labels, no user information or port,
+and a slash before any path, query or fragment. Percent-encode spaces and
+non-ASCII bytes. Vela sends these URLs to Slack without fetching them.
+Keep tokens and private links out of the message. The builders reject Slack
+webhook hosts. The worker validates the stored envelope again before delivery.
+
+A [link button](https://docs.slack.dev/reference/block-kit/block-elements/button-element/)
+can also trigger a signed callback. After checking the app, team and channel,
+acknowledge `a.kind == "link"` with an empty HTTP 200. Its `value` is empty.
+Links cannot dispatch an action job or use the response helpers.
+
+For a [thread reply](https://docs.slack.dev/reference/methods/chat.postMessage/),
+call `slack.queueThread(database, review(), parentTimestamp, false)?`.
+Use the parent message’s `ts` as a string such as `"1234567890.000123"`.
+To deduplicate local writes, append an operation ID as the last argument to
+`slack.queueThreadOnce`. Both bots and incoming webhooks support threads.
+Set the broadcast flag to `true` only with a bot to also show the reply in
+the channel. A webhook worker rejects a broadcast before making a request.
+The [loopback tests](../test_slack_bot.py) exercise both delivery paths.
+
 ### Slack interactions
 
 Add a [button or menu](https://laravel.com/rust/docs/slack#buttons-and-menus)
@@ -534,7 +593,7 @@ form field containing a `block_actions` object with one action. The 16 KiB
 form limit includes percent encoding and Slack's copy of the message. Keep
 interactive messages small. Malformed, unsigned and stale requests fail.
 
-Each builder adds one actions block. Action IDs accept 1–255 ASCII letters,
+Each shortcut below adds one actions block. Action IDs accept 1–255 ASCII letters,
 digits, periods, underscores or hyphens. Limits below count UTF-8 bytes.
 
 | Builder | Control and returned `value` |
@@ -625,8 +684,8 @@ can repeat that attempt. The `queueAction` receipts cover queued jobs only.
 Keep business effects idempotent and avoid long work in this callback.
 The [Slack response URL](https://docs.slack.dev/interactivity/handling-user-interaction/)
 is a credential. Never log the incoming form or raw body. The helper keeps
-the destination out of `Interaction`, fakes, errors and queued jobs. Jobs
-cannot use these helpers for delayed replies.
+the destination out of `Interaction`, fakes, errors and job payloads. For
+delayed replies, use a [queued Slack job](#reply-from-a-queued-slack-job).
 
 With `testing.fake("notification")?`, inspect `slack.reply`, `slack.update`
 or `slack.delete` using `testing.recorded`. The fake records the outgoing JSON
@@ -634,6 +693,54 @@ and an empty target. In `VELA_ENV=testing`, actual requests require explicit
 opt-in, `VELA_SLACK_RESPONSE_TEST_PORT` and an absolute
 `VELA_SLACK_RESPONSE_TEST_CA` path. The destination is always TLS loopback
 on `127.0.0.1` in that mode. See the [response tests](../test_slack_responses.py).
+
+### Reply from a queued Slack job
+
+For slower work on SQLite, import `slackJobs`. In the [signed action
+handler](#slack-interactions), after checking the installation, action and
+user, replace the `slack.queueAction` call with
+`slackJobs.queue(request.database, a, "reviewInvoice")`. Return an empty
+HTTP 200 within three seconds after a successful handoff. Use one response
+path per action. The existing `slack.queueAction` API never grants a reply.
+
+Enable `VELA_SLACK_RESPONSES=1` and `VELA_SLACK_JOB_RESPONSES=1` in both the
+HTTP and queue workers. They need the same SQLite database, an application
+key (`VELA_APP_KEY`) and libsodium. Keep the signing secret in the HTTP
+worker. Run `./vela web queue:work APP --watch` and register the fixed job
+name in `jobs.run`. It receives the same eight action fields as
+`queueAction`. In the job, check current permissions again and complete
+the business operation idempotently before responding.
+
+```vela
+import slack
+import slackJobs
+
+fn reviewComplete(database: string) -> Result {
+    return slackJobs.reply(database, slack.message("Your review was recorded."))
+}
+```
+
+`slackJobs.reply` is private to the user who clicked. To change the original
+message, choose `slackJobs.update(database, m)` or `slackJobs.delete(database)`.
+The receipt, job and a separately encrypted response path commit together.
+The path uses XChaCha20-Poly1305 with a dedicated key domain and is bound
+to the job ID, name, action data, database, destination and expiry. The job
+payload and command line never carry the response URL. Protect the worker
+environment, storage and backups.
+
+The grant expires 30 minutes after the earlier of the signed request time
+and acceptance. A repeat within that window adds no job. Only the current
+local reservation can claim the response before its own deadline.
+Cancellation, completion and exhausted attempts discard unused grants.
+New submissions clear expired grants. A retry before the claim can still
+reply. The worker commits the claim **before** the HTTPS POST. A crash or
+an unconfirmed result can cost the reply. Job retries cannot send it again,
+and cancellation after the claim cannot recall it.
+
+Redis, SQS and queue, HTTP or notification fakes cannot issue or exercise
+these grants. In testing, use the same explicit [TLS loopback
+settings](#reply-to-a-slack-action) in both processes. See the [queued
+response tests](../test_slack_jobs.py).
 
 ### Telnyx SMS
 

@@ -486,6 +486,61 @@ fn revise(db: string, code: string) -> Result {
 
 `firstOrCreate` leaves an existing match unchanged. `updateOrCreate` updates it and reloads the record. Both lock existing matches in a transaction and reject ambiguous matches. A failed insert, changed identity or missing lookup after an update rolls back that scope. A concurrent insert can still win the race for a missing key. The losing call returns a failure without retrying. Handle conflicts explicitly, especially when writing inside a larger transaction.
 
+### Model hooks and deleting by ID
+
+Use [ormHooks.vel](../starter/ormHooks.vel) when a write should first pass through application code. A creating hook receives the proposed insert. An updating hook receives the locked row and the proposed changes. Each returns a JSON object containing the fields to write, or a failure to veto the write. A deleting hook receives the locked row. Return success to allow deletion.
+
+This example assumes an `articles` table with a unique primary key `id`, a `tenant` column, text columns `title` and `slug`, and an integer `locked` flag defaulting to zero.
+
+```vela
+import json
+import orm
+import ormHooks
+import strings
+
+fn publish(database: string, tenant: string, title: string) -> Result {
+    draft = "{\"title\":" + json.quote(title) + "}"
+    return ormHooks.create(database, "articles", draft, fn[tenant](fields) {
+        name = json.getString(fields, "title")?
+        return success("{\"tenant\":" + json.quote(tenant) + ",\"title\":" + json.quote(name) +
+            ",\"slug\":" + json.quote(strings.slug(name)?) + "}")
+    })
+}
+
+fn editable(row: string) -> Result {
+    if json.get(row, "locked")? != "0" { return failure("Article is locked") }
+    return success("")
+}
+
+fn rename(database: string, tenant: string, id: string, title: string) -> Result {
+    articles = orm.where(orm.table(database, "articles"), "tenant", tenant)
+    changes = "{\"title\":" + json.quote(title) + "}"
+    return ormHooks.update(articles, id, changes, fn[](row, fields) {
+        editable(row)?
+        name = json.getString(fields, "title")?
+        return success("{\"title\":" + json.quote(name) + ",\"slug\":" + json.quote(strings.slug(name)?) + "}")
+    })
+}
+
+fn remove(database: string, tenant: string, ids: string) -> Result {
+    articles = orm.where(orm.table(database, "articles"), "tenant", tenant)
+    return ormHooks.destroyWith(articles, ids, editable)
+}
+
+fn prune(database: string, tenant: string) -> Result {
+    articles = orm.where(orm.table(database, "articles"), "tenant", tenant)
+    return ormHooks.deleteFirst(orm.orderBy(articles, "id", false), 10, editable)
+}
+```
+
+Derive `tenant` from the authorized caller. For writes by explicit ID pass an unordered, unpaged query. For a single key use `ormHooks.delete(articles, "42", editable)`. For several pass a JSON array such as `"[42,57]"` to `destroyWith`. Use `ormHooks.destroy(articles, ids)` to delete individually without a veto callback. A list accepts 1–100 distinct, nonempty text or signed integer keys and up to 64 KiB. The values `1` and `"1"` identify the same key. The query's filters and keys share the 128-binding limit.
+
+For a bounded selection, use `ormHooks.deleteFirst(ordered, limit, deleting)` or `ormHooks.updateFirst(ordered, limit, changes, updating)`. These calls require a filtered, explicitly ordered query with no pagination and a limit of 1–100. A locking read selects the batch before updates can change its order. Ties on a non-ID column use ascending ID. The example's `prune` attempts to delete at most ten articles and vetoes the whole batch if one is locked.
+
+The helpers return the affected count as text. Missing and out-of-scope records skip the hook and contribute zero. Updates cannot change the primary key. Deletion by ID list loads scoped matches in ID order with one locking read. Each update or delete reapplies the scope. A veto or failed write rolls back the whole call, including hook writes on the same connection. Inside an ORM transaction the helper uses a savepoint. Leave transaction control to the helper and defer external effects until commit.
+
+Hooks apply only to calls through this module. Direct ORM calls and asynchronous batches keep their existing behavior. Each successful model write participates in [observation](#model-events) and [active search transactions](#synchronize-models-after-commit). To stage removals atomically, call `remove` inside [`ormsearch.durable`](#durable-search-outbox) on the same database and model. Keep the search transaction's ID and write limits in mind. The [hook tests](../test_orm_destroy.py) cover vetoes, scoped deletion, rollback and outbox capture.
+
 ### Atomic upserts
 
 Use `orm.upsert(db, table, rows, identity, changes)` for a single bound statement that inserts missing rows and updates only the listed columns on a matching identity. The example requires a composite unique index on `(area, code)`.
@@ -576,6 +631,32 @@ Derive the scope from the authorized request. Keep it unordered and unpaged. Cal
 
 Use `ormsearch.keys(visible, "public_essays", words, 0, 20)?` for current IDs alone, or `ormsearch.first(visible, "public_essays", "id, title", words, 20)?` for the first visible model among the first 20 hits. A window with no visible match returns JSON `null` from `first`. Duplicate or malformed hit IDs and failed reads return errors. The lower-level `search` and `page` calls still return provider data directly. Keep separate indexes where even ranking or gaps between results could reveal sensitive information.
 
+### Filter, sort and load related search results
+
+Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for Meilisearch filters and sorting before pagination. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
+
+```vela
+import orm
+import ormSearchQuery
+
+fn findEssays(database: string, author: string, words: string, offset: u64) -> Result {
+    essays = orm.where(orm.table(database, "essays"), "state", "ready")
+    visible = orm.where(essays, "author_id", author)
+    options = ormSearchQuery.options("topic, year", "year, id")
+    options = ormSearchQuery.whereIn(options, "topic", "[\"design\",\"science\"]")
+    options = ormSearchQuery.whereInteger(options, "year", ">=", i64(2020))
+    options = ormSearchQuery.orderBy(options, "year", true)
+    options = ormSearchQuery.orderBy(options, "id", false)
+    notes = orm.matching(orm.children("notes", "essay_id"), "approved", "1")
+    return ormSearchQuery.eager(visible, "public_essays", "id, title", words, options,
+        offset, 20, orm.columns(notes, "body"))
+}
+```
+
+For just the parent records call `ormSearchQuery.models(visible, "public_essays", "id, title", words, options, offset, 20)`. Both calls request only IDs from Meilisearch, then load current SQL values in rank order using the caller's visibility scope. Keep every authorization condition in that scope. The helper applies relation conditions separately. Here the approved notes for all visible essays take one additional query. Include any local foreign key required by an owner relation in the parent projection.
+
+Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
+
 ### Synchronize models after commit
 
 Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
@@ -651,7 +732,7 @@ The [outbox tests](../test_orm_search_outbox.py) use separate writer and worker 
 
 ### Repair and backfill the search index
 
-After [installing the outbox](#durable-search-outbox), call `ormsearch.enqueueAll(visible(db), "public_essays", "id, title", 50)?` outside a transaction to import existing visible rows. It returns the number of pages staged as text. Each page of 1–100 rows commits independently. The scan stops at the initial maximum ID. Use nonnegative integer IDs of at most 16 digits. Rerun after interruption to refresh earlier entries and pick up later rows. A backfill cannot discover rows already deleted or hidden.
+After [installing the outbox](#durable-search-outbox), call `ormsearch.enqueueAll(visible(db), "public_essays", "id, title", 50)?` outside a transaction to import existing visible rows. It returns the number of pages staged as text. The backfill reads only IDs. Each page of 1–100 rows commits independently. The scan stops at the initial maximum ID. Use nonnegative integer IDs of at most 16 digits. Rerun after interruption to refresh earlier entries and pick up later rows. A backfill cannot discover rows already deleted or hidden.
 
 For a bulk write, save the affected IDs before the change. Inside the same ORM transaction, use `ormsearch.enqueueMany(visible(db), "public_essays", "id, title", ids)?`. The whole list stages in one savepoint and returns the number of keys as text. Pass a JSON array of 1–100 distinct document IDs. Strings follow the index naming rules. Unsigned decimal numbers can have up to 16 digits. The values `1` and `"1"` identify the same document. Include keys that should be removed.
 
@@ -839,6 +920,41 @@ fn essay(db: string, writerId: string, id: string) -> web.Response {
 ```
 
 Pass the route value from `router.param` and choose the lookup column in application code. The `id` binding accepts positive signed 64-bit decimal IDs without leading zeros. Other columns accept nonempty strings such as a unique slug. The helper keeps the query's scopes. Missing or invalid values yield status 404 and query failures yield 500. The controller returns the response through middleware.
+
+### Bind a parent and child before a route handler
+
+[routeModels.vel](../starter/routeModels.vel) resolves a route parameter inside an application-supplied ORM query. A checked callback receives the matching row only after the lookup succeeds. Use `routeModels.bind(action, query, routeModels.Key("writer", "id"), handler)` for a single model. The handler takes a `routes.Action` and the row as JSON, and returns a `web.Response`.
+
+For a nested route, pass both authorized scopes and the foreign key on the child. In this example the route is `/writers/{writer}/essays/{essay}`. The parameter `writer` contains a public handle. The helper uses the matched writer's stored `id` to constrain `essays.writer_id`. Different writers may have the same essay slug.
+
+```vela
+import json
+import orm
+import routeModels
+import routes
+import web
+
+fn show(action: routes.Action, writer: string, essay: string) -> web.Response {
+    title = json.raw(essay, "title")
+    if !title.ok { return web.error(500, "Missing title") }
+    return web.data(200, "{\"title\":" + title.value + "}")
+}
+
+fn article(action: routes.Action) -> web.Response {
+    writers = orm.where(orm.table(action.database, "writers"), "public", "1")
+    essays = orm.where(orm.table(action.database, "essays"), "published", "1")
+    return routeModels.nested(action, writers, routeModels.Key("writer", "handle"),
+        essays, routeModels.Key("essay", "slug"), "writer_id", show)
+}
+
+fn register(group: routes.Group) -> routes.Group {
+    return routes.get(group, "/writers/{writer}/essays/{essay}", article)
+}
+```
+
+Choose the parameter and column names in application code. Use unordered, unpaged queries on the action's database. Require each lookup key to be unique within its scope. The helper loads complete rows for the callback. Return only permitted fields. Authorize the request before binding and repeat ownership checks on any subsequent write.
+
+A missing or malformed parameter on a matched action returns 400. A noncanonical numeric `id`, a missing model or a record outside the scope returns 404. Ambiguous custom keys, query failures and incompatible scopes return 500. No handler runs on a binding failure. A rejected parent stops before the child query. The [loopback tests](../test_route_models.py) check these cases and continued service after an error.
 
 ## Transactions and workers
 
@@ -1199,3 +1315,68 @@ fn similar(db: string, tenant: string, model: string, terms: string) -> Result {
 ```
 
 `Options` sets the result limit (1–100), candidate budget (limit through 999), and inclusive minimum cosine similarity (−1 to 1). One SQL query skips null embeddings and requests one extra row to detect overflow. Vela ranks the full filtered set by exact cosine similarity, breaking ties by ascending `id`. Each hit contains `score` and a `row` with only the requested fields. Exceeding the budget, preordering or paging the query, or encountering malformed, zero or mismatched vectors returns an error. Use nonzero finite vectors of 1–4096 numbers. See the [four-driver tests](../test_orm_vector.py).
+
+### Refresh embeddings after commit
+
+Use [ormSemantic](../starter/ormSemantic.vel) to maintain a nullable text column containing a JSON vector. Install the [search outbox](#durable-search-outbox) once on the same persistent database. A profile identifies the model version, the approved text fields in order, the vector column and the required dimensions.
+
+```vela
+import orm
+import ormSemantic
+import ormVector
+
+fn published(database: string) -> orm.Query {
+    return orm.where(orm.table(database, "passages"), "state", "ready")
+}
+
+fn profile() -> ormSemantic.Index {
+    return ormSemantic.Index("passages_v1", "title, body", "embedding", 384)
+}
+
+fn rename(database: string, id: string, fields: string) -> Result {
+    return ormSemantic.durable(published(database), profile(), fn[id, fields](db) {
+        return orm.update(orm.where(published(db), "id", id), fields)
+    })
+}
+
+fn refresh(database: string, embed: scoped fn(string) -> Result) -> Result {
+    result = ormSemantic.drain(published(database), profile(), 10, embed)?
+    if result.failed != 0 { return failure("Embedding delivery failed") }
+    return success(text(result.succeeded))
+}
+
+fn find(database: string, words: string, embed: scoped fn(string) -> Result) -> Result {
+    return ormSemantic.nearest(published(database), profile(), words, "id, title",
+        ormVector.Options(10, 200, 0.4), embed)
+}
+```
+
+Authorize edits and construct the allowed fields in application code. The writer commits the change and key together, with the same single-model limits as `ormsearch.durable`. Rollback discards both. Embeddings stay in SQL. The queue contains no document text or vectors.
+
+Run `refresh` from a recurring worker after settling pending database futures. The callback must leave no open transactions or pending futures. Supply an application callback that returns a JSON array from a local model or a configured embedding service. Use compatible document and query encoders. The worker trims each listed text field, skips nulls and blanks, then joins the rest with blank lines. Empty input clears the vector without calling the encoder. Hidden or deleted rows are skipped. A failed or invalid response keeps the previous vector. The worker checks the input, visibility, revision and lease again under a lock before saving. Keep each callback within the 30-second lease. The caller bears any provider costs, including retries.
+
+Backfill existing visible rows with `ormSemantic.enqueueAll(scope, profile(), 50)?`. For bulk changes use `ormSemantic.enqueueMany(scope, profile(), ids)?` with the same key and page limits as [keyword repairs](#repair-and-backfill-the-search-index). The keyword and vector queues are independent. Inspect IDs after ten failed attempts with `ormSemantic.parked(scope, profile(), 100)?` and requeue them after fixing the cause.
+
+Keep one embedding model per column. A new profile name separates queued work. For a live migration, use a fresh name **and** column, backfill, switch readers and retire the old worker. Never mix models in one column, even when their dimensions agree. The [worker tests](../test_orm_semantic.py) exercise rollback, concurrent edits, retries, missing storage and blank text with synthetic encoders.
+
+### Combine keyword and vector rankings
+
+[Hybrid search](https://laravel.com/rust/docs/search/sections/5-semantic-search.md#hybrid-search) combines exact matches with matches by meaning. Pass a nonblank phrase and its vector from the same model used for the stored embeddings. The following example makes no network requests.
+
+```vela
+import orm
+import ormHybrid
+
+fn related(database: string, tenant: string, words: string, vector: string, offset: u64) -> Result {
+    scope = orm.where(orm.table(database, "passages"), "tenant", tenant)
+    settings = ormHybrid.options(50, 200)
+    settings.semanticWeight = 2.0
+    return ormHybrid.local(scope, "title", words, "embedding", vector, "id, title", settings, offset, 10)
+}
+```
+
+Use a trusted tenant and an unordered, unpaged visibility scope. `local` uses literal substring matches in ascending ID order. For an external text index use `ormHybrid.page(scope, "public_passages", words, "embedding", vector, "id, title", settings, offset, 10)?`. It rechecks the provider's hits in SQL. Both paths apply the scope again when loading the final projection. Include `id` and omit the embedding column.
+
+`options(50, 200)` takes the top 50 from each ranking and scans at most 200 stored vectors. Use a fixed window of 1–100 per source and a candidate budget from the window size through 999. The default `minimum` of 0.4 filters the vector side only. Both weights default to 1.0 and accept positive values up to 1,000,000.
+
+Each ranking adds its weight divided by 60 plus the one-based rank, using `weight / (60 + rank)`. A matching ID appears once. Ties keep keyword order followed by vector order. Pagination happens after the merge. Use a zero-based offset below 200 and a limit of 1–100. The result is a JSON array of current SQL rows. A failed query, invalid vector or over-budget scan fails the search. The [hybrid tests](../test_orm_hybrid.py) use a loopback index and synthetic vectors.

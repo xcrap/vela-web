@@ -36,9 +36,10 @@ class GuideExamples(unittest.TestCase):
             if reactor:
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
-                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch", "ormSearchBatch"},
+                "database": {"db", "ormVector", "ormAsync", "ormBatch", "ormsearch", "ormSearchBatch",
+                             "ormHooks", "ormHybrid", "ormSearchQuery", "ormSemantic", "routeModels"},
                 "http": {"domains", "jsonStream"},
-                "services": {"redis", "agentSteps", "slack", "mail", "aiImages"},
+                "services": {"redis", "agentSteps", "slack", "slackJobs", "mail", "aiImages"},
                 "cloud": {"cloud", "disk"},
             }.items():
                 seen = set()
