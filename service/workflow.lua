@@ -105,6 +105,37 @@ local function validPlan(raw)
     return true
 end
 
+-- Read the bounded plan rather than scanning a shared queue. A wait name
+-- occurs at most once and consuming its payload removes the signal field.
+local function awaits(state, run, name)
+    if not run or run.state == "cancelled" or run.state == "failed" or run.state == "done" then
+        return false
+    end
+    local plan = get(state, "plan:" .. run.run_key)
+    for i = run.position + 1, #plan do
+        if plan[i].wait == name then return true end
+    end
+    return false
+end
+
+local function inbox(state, key)
+    local names, entries, bytes = {}, {}, 2
+    for _, step in ipairs(get(state, "plan:" .. key)) do
+        if step.wait then table.insert(names, step.wait) end
+    end
+    table.sort(names)
+    for _, name in ipairs(names) do
+        local payload = redis.call("HGET", state, "signal:" .. field(key, name))
+        if payload then
+            local row = cjson.encode({name=name, payload=payload})
+            bytes = bytes + #row + (#entries > 0 and 1 or 0)
+            if bytes > 1048576 then return problem("Workflow inbox exceeds 1 MiB") end
+            table.insert(entries, row)
+        end
+    end
+    return "[" .. table.concat(entries, ",") .. "]"
+end
+
 local function flows(k, a, now)
     local op, key, state = a[1], a[2], k[1]
     if op == "workflow:claim" then return claimRun(k, now) end
@@ -160,6 +191,28 @@ local function flows(k, a, now)
         end
         return "1"
     end
+    if op == "workflow:awaits" then
+        return awaits(state, run, a[3]) and "1" or "0"
+    elseif op == "workflow:inbox" then
+        return run and inbox(state, key) or ""
+    elseif op == "workflow:entry" then
+        if not run or not a[3] then return "" end
+        local payload = redis.call("HGET", state, "signal:" .. field(key, a[3]))
+        -- Distinguish an empty payload from an absent entry.
+        return payload and ("+" .. payload) or ""
+    elseif op == "workflow:withdraw" then
+        if not run or not a[3] or run.waiting_for == a[3] then return "0" end
+        return tostring(redis.call("HDEL", state, "signal:" .. field(key, a[3])))
+    elseif op == "workflow:suspension" then
+        if not run then return "" end
+        local name = run.waiting_for
+        if not name or (run.state ~= "waiting" and run.state ~= "ready" and run.state ~= "paused") then
+            return "[]"
+        end
+        local delivered = redis.call("HEXISTS", state, "signal:" .. field(key, name))
+        return cjson.encode({{signal=name, deadline=run.deadline or 0,
+                              paused=run.state == "paused" and 1 or 0, delivered=delivered}})
+    end
     if not run then return problem("Unknown workflow") end
     if op == "workflow:status" then
         run.lease = nil
@@ -192,12 +245,7 @@ local function flows(k, a, now)
         redis.call("ZREM", k[7], key)
         return ""
     elseif op == "workflow:resume" then
-        local plan = get(state, "plan:" .. key)
-        local pending = false
-        for i = run.position + 1, #plan do
-            if plan[i].wait == a[3] then pending = true end
-        end
-        if not pending or run.state == "cancelled" or run.state == "failed" or #a[4] > 16384 then
+        if not a[4] or #a[4] > 16384 or not awaits(state, run, a[3]) then
             return problem("Unknown or completed wait")
         end
         if redis.call("HSETNX", state, "signal:" .. field(key, a[3]), a[4]) == 0 then

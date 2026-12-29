@@ -1,6 +1,5 @@
 import crypto
 import json
-import services
 import url
 import web
 import workflow
@@ -15,10 +14,8 @@ struct Delivery {
 // Path is the local route that calls respond. The payload is visible to the link holder.
 fn link(database: string, path: string, key: string, signal: string, payload: string, seconds: u64) -> Result {
     if key == "" || signal == "" || seconds == 0 { return failure("invalid workflow link") }
-    if !services.distributed() {
-        live = workflow.awaits(database, key, signal)?
-        if !live { return failure("Unknown or completed wait") }
-    }
+    live = workflow.awaits(database, key, signal)?
+    if !live { return failure("Unknown or completed wait") }
     target = url.query(path, "run", key)?
     target = url.query(target, "signal", signal)?
     target = url.query(target, "payload", payload)?

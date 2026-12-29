@@ -80,17 +80,17 @@ fn cancel(database: string, key: string) -> Result {
         "WHERE run_key=? AND state NOT IN ('cancelled','done'); SELECT changes() AS changed", key)?)
 }
 
-fn localOnly() -> string {
-    return "workflow inbox requires the local queue"
-}
-
 fn flag(row: string, field: string) -> Result<bool> {
     return success(json.get(row, field)? == "1")
 }
 
 // Whether a live run still has a wait step with this name at or after its position.
 fn awaits(database: string, key: string, signal: string) -> Result<bool> {
-    if services.distributed() { return failure(localOnly()) }
+    if services.distributed() {
+        found = services.queueCall("workflow:awaits", key, signal, "", "")?
+        if found != "0" && found != "1" { return failure("invalid workflow wait status") }
+        return success(found == "1")
+    }
     rows = sqlite.query(database, "SELECT EXISTS(SELECT 1 FROM _vx_runs AS r, json_each(r.plan) AS step " +
         "WHERE r.run_key=? AND r.state IN ('ready','running','waiting','sleeping','paused') " +
         "AND step.key>=r.position AND json_extract(step.value,'$.wait')=?) AS found", key, signal)?
@@ -99,14 +99,22 @@ fn awaits(database: string, key: string, signal: string) -> Result<bool> {
 
 // Delivered signals not yet consumed by their wait, as [{"name","payload"}] in name order.
 fn inbox(database: string, key: string) -> Result {
-    if services.distributed() { return failure(localOnly()) }
+    if services.distributed() {
+        entries = services.queueCall("workflow:inbox", key, "", "", "")?
+        if entries == "" { return failure("unknown workflow") }
+        return success(entries)
+    }
     status(database, key)?
     return sqlite.query(database, "SELECT name,payload FROM _vx_signals WHERE run_key=? ORDER BY name", key)
 }
 
 // The payload of one named inbox entry.
 fn entry(database: string, key: string, signal: string) -> Result {
-    if services.distributed() { return failure(localOnly()) }
+    if services.distributed() {
+        value = services.queueCall("workflow:entry", key, signal, "", "")?
+        if value == "" || value[0] != '+' { return failure("no workflow inbox entry") }
+        return slice(value, 1, value.len)
+    }
     rows = sqlite.query(database, "SELECT payload FROM _vx_signals WHERE run_key=? AND name=?", key, signal)?
     if rows == "[]" { return failure("no workflow inbox entry") }
     return json.getString(json.at(rows, 0)?, "payload")
@@ -114,7 +122,11 @@ fn entry(database: string, key: string, signal: string) -> Result {
 
 // Remove an entry before its wait is reached. An entry that already woke the run stays.
 fn withdraw(database: string, key: string, signal: string) -> Result {
-    if services.distributed() { return failure(localOnly()) }
+    if services.distributed() {
+        removed = services.queueCall("workflow:withdraw", key, signal, "", "")?
+        if removed != "1" { return failure("invalid workflow state for this operation") }
+        return success("")
+    }
     return changed(sqlite.batch(database, "DELETE FROM _vx_signals WHERE run_key=? AND name=? " +
         "AND NOT EXISTS (SELECT 1 FROM _vx_runs WHERE run_key=? AND waiting_for=?); " +
         "SELECT changes() AS changed", key, signal, key, signal)?)
@@ -122,12 +134,20 @@ fn withdraw(database: string, key: string, signal: string) -> Result {
 
 // A run is suspended from reaching a wait until that wait consumes its entry.
 fn suspension(database: string, key: string) -> Result<Suspension> {
-    if services.distributed() { return failure(localOnly()) }
+    if services.distributed() {
+        pending = services.queueCall("workflow:suspension", key, "", "", "")?
+        if pending == "" { return failure("unknown workflow") }
+        return readSuspension(pending)
+    }
     status(database, key)?
     rows = sqlite.query(database, "SELECT r.waiting_for AS signal,COALESCE(r.deadline,0) AS deadline," +
         "r.state='paused' AS paused,EXISTS(SELECT 1 FROM _vx_signals AS s " +
         "WHERE s.run_key=r.run_key AND s.name=r.waiting_for) AS delivered FROM _vx_runs AS r " +
         "WHERE r.run_key=? AND r.waiting_for IS NOT NULL AND r.state IN ('waiting','ready','paused')", key)?
+    return readSuspension(rows)
+}
+
+fn readSuspension(rows: string) -> Result<Suspension> {
     if rows == "[]" { return failure("workflow not suspended") }
     row = json.at(rows, 0)?
     raw = json.get(row, "deadline")?
