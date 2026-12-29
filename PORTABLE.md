@@ -79,7 +79,7 @@ Use trusted apps and synthetic data. Other local processes can reach the server 
 
 ## Concurrent starter
 
-Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [Linux ARM64](../../docs/linux.md). Use Python 3 for the CLI and install llhttp, SQLite and the [concurrent HTTP transport dependencies](../vela-http/CONCURRENT.md#building-the-native-transport). The first build compiles the locked Cargo transport. Use a fresh project directory.
+Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [Linux ARM64](../../docs/linux.md). Install Python 3 for the CLI and the [SQLite and llhttp development libraries](native/README.md) for the Web adapter. The [HTTP transport](../vela-http/CONCURRENT.md#build-and-test) builds from Vela source with the application. Start in a fresh project directory.
 
 ```sh
 ./vela web new .build/parallel-notes --concurrent
@@ -96,7 +96,9 @@ The scaffold keeps `.vela-portable` and `.vela-concurrent` markers. An existing 
 (cd .build/parallel-notes && ../parallel-server 0 "$PWD/storage/app.sqlite3" 4 5000)
 ```
 
-The HTTP process owns the listener, all connections and asynchronous HTTP/1 and HTTP/2 transport. The [Vela wrapper](concurrent/server.vel) validates requests and sends each to one of 1–32 reusable application processes, four by default. Each calls `main.dispatch` once. The [supervisor](concurrent/handlers.c) uses private, length-bounded channels. Request bodies are limited to 16 KiB, with a 64 KiB transport buffering ceiling. The [bridge](concurrent/bridge.c) applies the native Host, Origin, method, content, form and JSON checks. Responses are buffered up to 16 MiB.
+The HTTP process owns the listener and manages HTTP/1 and HTTP/2 connections. `http.run` forks a callback for each request. The [broker](concurrent/broker.c) starts 1–32 application workers, four by default, before the server announces its address. Once the [Vela wrapper](concurrent/server.vel) validates a request, the broker assigns it to an available worker. The [callback](concurrent/handlers.c) and [worker](concurrent/channel.c) exchange the request and response over a private socket. Each worker calls `main.dispatch` once per request and returns to the pool after cleanup.
+
+The [bridge](concurrent/bridge.c) checks Host, Origin, method, content, form and JSON input. Request bodies are limited to 16 KiB, with a 64 KiB transport buffering ceiling. Responses are buffered up to 16 MiB.
 
 | Event | Result |
 | --- | --- |
@@ -104,9 +106,10 @@ The HTTP process owns the listener, all connections and asynchronous HTTP/1 and 
 | Handler exceeds its deadline | Process terminated and a 504 returned |
 | Replacement unavailable | 503 for that request |
 | SIGINT or SIGTERM to the HTTP process | Stop admitting requests and drain active requests |
-| Abrupt HTTP process loss | A separate control pipe causes application processes to exit |
+| Callback exits during dispatch | The broker stops its application worker and frees the slot |
+| Abrupt HTTP process loss | The broker stops the pool. A guard pipe also interrupts workers if the broker dies. |
 
-Use `serve --handler-timeout-ms 8000` to change the deadline from the 5000 ms default, within 1–300000 ms. It starts at the application call and covers channel I/O and any necessary replacement. Network reads, admission and response writes have separate [transport limits](../vela-http/CONCURRENT.md#limits-and-shutdown). One failed worker is discarded. Its next request starts a replacement. Other workers and other HTTP/2 streams continue. The supervisor never replays requests. A write may have committed before a crash, timeout or disconnect. Use application-level idempotency before retrying.
+Use `serve --handler-timeout-ms 8000` to change the deadline from the 5000 ms default, within 1–300000 ms. It starts at the application call and covers channel I/O and any necessary replacement. Network reads, admission and response writes have separate [transport limits](../vela-http/CONCURRENT.md#limits-and-shutdown). The broker discards a failed worker and starts a replacement when the slot is needed again. Other workers and other HTTP/2 streams continue. The broker never replays requests. A write may have committed before a crash, timeout or disconnect. Use application-level idempotency before retrying.
 
 HTTP sessions, pending transfers and direct listeners are released at the end of each invocation. A process can retain other native state. Process separation protects against application exits and traps. It provides no sandbox against malicious code and cannot recover a fatal error in the HTTP process itself. Use trusted applications, protect diagnostic logs and keep the listener on loopback.
 
@@ -131,7 +134,7 @@ Each call occupies a worker until it returns. Use the async HTTP client inside t
 
 ### GNU/Linux ARM64 deployment plan
 
-Generate a directory for review. On Apple Silicon supply the [ARM64 sysroot and Rust target](../../docs/linux.md). On a native GNU/Linux ARM64 host omit `--sysroot`.
+Generate a directory for review. On Apple Silicon use Zig and supply an [ARM64 sysroot with SQLite and llhttp](../../docs/linux.md#from-macos). On a native GNU/Linux ARM64 host omit `--sysroot`.
 
 ```sh
 ./vela web deploy:plan .build/parallel-notes -o .build/notes-linux \

@@ -52,6 +52,12 @@ static void handler_timer(unsigned ms) {
 }
 
 void vx_ext_startServer(const char *number) {
+    // Background launchers may ignore or block shutdown signals across exec.
+    // Restore both before acknowledging readiness or starting a watcher.
+    sigset_t stop;
+    if (signal(SIGINT, SIG_DFL) == SIG_ERR || signal(SIGTERM, SIG_DFL) == SIG_ERR ||
+        sigemptyset(&stop) || sigaddset(&stop, SIGINT) || sigaddset(&stop, SIGTERM) ||
+        sigprocmask(SIG_UNBLOCK, &stop, NULL)) fatal("shutdown signals");
     if (listener == -1 && !strncmp(number, "fd:", 3)) {
         listener = web_inherit(number + 3, &port, &handler_timeout);
         if (listener < 0) {

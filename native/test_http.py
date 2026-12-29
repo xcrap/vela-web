@@ -118,6 +118,27 @@ class NativeHttp(unittest.TestCase):
                         proc.kill()
                         proc.wait()
 
+    def test_background_worker_restores_shutdown_signals(self):
+        # A shell can run a background job with SIGINT ignored. A service
+        # launcher can also leave a signal blocked across exec.
+        launch = """
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            args = [sys.executable, "-c", launch, self.program, "0", self.database]
+            with self.subTest(signal=sig), subprocess.Popen(
+                    args, cwd=self.app, stdout=subprocess.PIPE, start_new_session=True) as proc:
+                try:
+                    self.assertIn(b"Serving http://127.0.0.1:", proc.stdout.readline())
+                    proc.send_signal(sig)
+                    self.assertEqual(proc.wait(timeout=2), -sig)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
     def test_split_body_and_client_disconnect(self):
         with socket.create_connection(self.server.server_address, timeout=5) as client:
             body = b'{"title":"Vela"}'
