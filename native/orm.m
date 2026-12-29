@@ -25,70 +25,6 @@ NSString *vwBind(NSMutableArray *values, id value, BOOL postgres) {
     return postgres ? [NSString stringWithFormat:@"$%lu", (unsigned long)values.count] : @"?";
 }
 
-static NSString *fullText(NSString *model, NSString *field, NSString *words,
-                          VWConnection *db, NSMutableArray *values) {
-    if (![words isKindOfClass:NSString.class] || words.length > 512) return nil;
-    NSString *column = vwIdentifier(field, db.mysql);
-    if (!column) return nil;
-    words = [words stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!words.length) return @"1 = 0";
-    if (db.postgres || db.mysql) {
-        NSString *mark = vwBind(values, words, db.postgres);
-        if (!mark) return nil;
-        if (db.postgres) return [NSString stringWithFormat:
-            @"to_tsvector('simple', coalesce(%@, '')) @@ plainto_tsquery('simple', %@)", column, mark];
-        return [NSString stringWithFormat:@"MATCH(%@) AGAINST (%@ IN NATURAL LANGUAGE MODE)", column, mark];
-    }
-    // Bind quoted terms to FTS5 so request punctuation cannot become operators.
-    NSString *index = vwIdentifier([NSString stringWithFormat:@"%@_%@_search", model, field], NO);
-    if (!index) return nil;
-    NSMutableArray *terms = [NSMutableArray array];
-    for (NSString *term in [words componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
-        if (!term.length) continue;
-        NSString *escaped = [term stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""];
-        [terms addObject:[NSString stringWithFormat:@"\"%@\"", escaped]];
-    }
-    NSString *mark = vwBind(values, [terms componentsJoinedByString:@" AND "], NO);
-    return mark ? [NSString stringWithFormat:@"id IN (SELECT rowid FROM %@ WHERE %@ MATCH %@)", index, index, mark] : nil;
-}
-
-static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connection, NSMutableArray *values) {
-    if (![pair isKindOfClass:NSArray.class] || pair.count != 3) return nil;
-    if (pair[0] == NSNull.null && [pair[1] isEqual:@"has"])
-        return vwRelatedCondition(connection, model, pair[2], values);
-    NSString *column = vwIdentifier(pair[0], connection.mysql);
-    if (!column) return nil;
-    if (pair[2] == NSNull.null) {
-        if (pair[1] == NSNull.null) return [column stringByAppendingString:@" IS NULL"];
-        if ([pair[1] isEqual:@"IS NOT NULL"]) return [column stringByAppendingString:@" IS NOT NULL"];
-        return nil;
-    }
-    if ([pair[1] isEqual:@"fullText"]) return fullText(model, pair[0], pair[2], connection, values);
-    if ([pair[1] isEqual:@"IN"] && [pair[2] isKindOfClass:NSString.class]) {
-        NSArray *items = vwParse(pair[2]);
-        if (![items isKindOfClass:NSArray.class] || items.count > 128) return nil;
-        if (!items.count) return @"1 = 0";
-        NSMutableArray *marks = [NSMutableArray array];
-        for (id item in items) {
-            NSString *mark = vwBind(values, item, connection.postgres);
-            if (!mark || item == NSNull.null) return nil;
-            [marks addObject:mark];
-        }
-        return [NSString stringWithFormat:@"%@ IN (%@)", column, [marks componentsJoinedByString:@", "]];
-    }
-    if ([pair[1] isEqual:@"contains"] && [pair[2] isKindOfClass:NSString.class]) {
-        NSString *needle = [pair[2] stringByReplacingOccurrencesOfString:@"!" withString:@"!!"];
-        needle = [needle stringByReplacingOccurrencesOfString:@"%" withString:@"!%"];
-        needle = [needle stringByReplacingOccurrencesOfString:@"_" withString:@"!_"];
-        NSString *pattern = [NSString stringWithFormat:@"%%%@%%", needle];
-        NSString *mark = vwBind(values, pattern, connection.postgres);
-        return mark ? [NSString stringWithFormat:@"LOWER(%@) LIKE LOWER(%@) ESCAPE '!'", column, mark] : nil;
-    }
-    if (![@[@"=", @"<>", @"<", @">", @"<=", @">=", @"LIKE"] containsObject:pair[1]]) return nil;
-    NSString *mark = vwBind(values, pair[2], connection.postgres);
-    return mark ? [NSString stringWithFormat:@"%@ %@ %@", column, pair[1], mark] : nil;
-}
-
 static id execute(NSString *database, NSString *model, NSString *op, NSString *filters,
                   NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
     VWConnection *connection = vwConnect(database, error);
@@ -111,6 +47,8 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     NSArray *pairs = vwParse(filters);
     if (!table || ![pairs isKindOfClass:NSArray.class] || pairs.count > 64)
         return vwDatabaseError(error, @"Invalid model name or filters");
+    if ([@[@"grouped", @"join", @"leftJoin", @"union", @"unionAll"] containsObject:op])
+        return vwSetQuery(connection, model, pairs, op, vwParse(fields), order, page, size, error);
 
     BOOL upsert = [op isEqual:@"upsert"];
     BOOL insert = upsert || [op isEqual:@"insert"] || [op isEqual:@"insertMany"] || [op isEqual:@"insertRelated"];
@@ -210,12 +148,9 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
         [sql appendFormat:@"SELECT %@ FROM %@", projection, table];
     }
 
-    NSMutableArray *clauses = [NSMutableArray array];
-    for (NSArray *pair in pairs) {
-        NSString *condition = predicate(model, pair, connection, values);
-        if (!condition) return vwDatabaseError(error, @"Invalid filter column, comparison or value");
-        [clauses addObject:condition];
-    }
+    BOOL bulk = NO;
+    NSMutableArray *clauses = vwPredicates(connection, model, pairs, values, &bulk);
+    if (!clauses) return vwDatabaseError(error, @"Invalid filter column, comparison or value");
     if (cursor) return vwCursor(connection, model, order, clauses, values, fields, size, error);
     NSString *where = clauses.count ? [@" WHERE " stringByAppendingString:[clauses componentsJoinedByString:@" AND "]] : @"";
     [sql appendString:where];
@@ -234,10 +169,7 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     }
     // Per-row lookups have a bound filter. A bulk IN or a paginated scan
     // already retrieves a set, and should not produce a lazy-load warning.
-    BOOL lookup = read && !lock && values.count && page <= 1;
-    for (NSArray *pair in pairs) {
-        if ([pair[1] isEqual:@"IN"]) lookup = NO;
-    }
+    BOOL lookup = read && !lock && !bulk && values.count && page <= 1;
     id result = [connection query:sql values:values read:read lookup:lookup ? model : nil error:error];
     if (!result) return nil;
     if (paginate) {

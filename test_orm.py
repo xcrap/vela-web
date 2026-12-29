@@ -23,6 +23,7 @@ from test_orm_graph import verify_graph
 from test_orm_callbacks import verify_callbacks
 from test_orm_factory import verify_factories
 from test_orm_query import verify_queries
+from test_orm_scopes import verify_scopes
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -276,6 +277,7 @@ class Models(unittest.TestCase):
         verify_callbacks(self, env)
         verify_factories(self, env)
         verify_queries(self, env)
+        verify_scopes(self, env)
         verify_tools(self, database)
         if server:
             self.verify_notebook(database)

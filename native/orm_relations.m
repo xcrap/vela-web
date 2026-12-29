@@ -92,6 +92,20 @@ static BOOL load(VWConnection *db, VWRelation *plan, NSArray *parents, NSUIntege
             --*budget;
             NSMutableDictionary *record = [row mutableCopy];
             if (plan.intermediate || plan.columns) [record removeObjectForKey:@"__vw_owner"];
+            if (plan.take) [record removeObjectForKey:@"__vw_rank"];
+            if (plan.pivotColumns) {
+                if (record[@"pivot"]) {
+                    *error = @"Pivot would overwrite a related field";
+                    return NO;
+                }
+                NSMutableDictionary *pivot = [NSMutableDictionary dictionary];
+                for (NSUInteger i = 0; i < plan.pivotColumns.count; i++) {
+                    NSString *key = [NSString stringWithFormat:@"__vw_pivot%lu", (unsigned long)i];
+                    pivot[plan.pivotColumns[i]] = record[key];
+                    [record removeObjectForKey:key];
+                }
+                record[@"pivot"] = pivot;
+            }
             [records addObject:record];
             [level addObject:record];
         }

@@ -181,6 +181,12 @@ fn limits(db: string) -> Result {
     orm.eager(owner, children)?
     orm.insert(db, "comments", "{\"id\":1008,\"member_id\":1}")?
     reject(orm.eager(owner, children))
+    // Rank in SQL before applying the 1,000-row graph budget.
+    top = orm.takeRelated(orm.orderRelated(children, "id", true), 2)
+    sample = json.raw(orm.eagerOne(owner, top)?, "comments")?
+    if json.get(json.at(sample, 1)?, "id")? != "1007" { return failure("Wrong related page") }
+    latest = orm.eagerOne(owner, orm.latestChild("comments", "member_id"))?
+    if json.get(json.raw(latest, "comments")?, "id")? != "1008" { return failure("Lost latest child") }
     orm.rollback(db)?
     return success("")
 }

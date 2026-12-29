@@ -38,9 +38,50 @@ fn where(query: Query, key: string, value: string) -> Query {
     return filter(query, compare(key, "=", value))
 }
 
+fn whereCompare(query: Query, key: string, op: string, value: string) -> Query {
+    if op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=" &&
+        op != "LIKE" && op != "NOT LIKE" { return filter(query, "null") }
+    return filter(query, compare(key, op, value))
+}
+
+fn whereColumn(query: Query, key: string, op: string, other: string) -> Query {
+    return filter(query, "[" + json.quote(key) + ",\"column\",[" + json.quote(op) + "," + json.quote(other) + "]]")
+}
+
+// Keep both endpoints together even when this range is one arm of an OR.
+fn rangeFilter(query: Query, key: string, op: string, low: string, high: string) -> Query {
+    return filter(query, "[" + json.quote(key) + "," + json.quote(op) + ",[" +
+        json.quote(low) + "," + json.quote(high) + "]]")
+}
+
 fn whereBetween(query: Query, key: string, low: string, high: string) -> Query {
-    lower = filter(query, compare(key, ">=", low))
-    return filter(lower, compare(key, "<=", high))
+    return rangeFilter(query, key, "BETWEEN", low, high)
+}
+
+fn whereNotBetween(query: Query, key: string, low: string, high: string) -> Query {
+    return rangeFilter(query, key, "NOT BETWEEN", low, high)
+}
+
+// The callback starts with a fresh query. Its conditions can never remove
+// an authorization predicate, page or order already applied by the caller.
+fn group(query: Query, op: string, inner: Query) -> Query {
+    if inner.database != query.database || inner.model != query.model || inner.filters == "" ||
+        inner.ordering != "" || inner.number != 0 || inner.size != 0 {
+        return filter(query, "null")
+    }
+    return filter(query, "[null," + json.quote(op) + ",[" + inner.filters + "]]")
+}
+
+fn scope(query: Query, apply: scoped fn(Query) -> Query) -> Query {
+    return group(query, "all", apply(table(query.database, query.model)))
+}
+
+fn whereAny(query: Query, apply: scoped fn(Query) -> Query) -> Query {
+    return group(query, "any", apply(table(query.database, query.model)))
+}
+
+fn whereNot(query: Query, apply: scoped fn(Query) -> Query) -> Query {
+    return group(query, "not", apply(table(query.database, query.model)))
 }
 
 fn when(query: Query, enabled: bool, scope: scoped fn(Query) -> Query) -> Query {
@@ -68,6 +109,18 @@ fn whereNotNull(query: Query, key: string) -> Query {
 
 fn whereIn(query: Query, key: string, values: string) -> Query {
     return filter(query, compare(key, "IN", values))
+}
+
+fn whereNotIn(query: Query, key: string, values: string) -> Query {
+    return filter(query, compare(key, "NOT IN", values))
+}
+
+fn whereInQuery(query: Query, key: string, inner: Query, column: string) -> Query {
+    if query.database != inner.database || inner.ordering != "" || inner.number != 0 || inner.size != 0 {
+        return filter(query, "null")
+    }
+    return filter(query, "[" + json.quote(key) + ",\"subquery\",[" + json.quote(inner.model) + "," +
+        json.quote(column) + ",[" + inner.filters + "]]]")
 }
 
 fn orderBy(query: Query, key: string, descending: bool) -> Query {
@@ -140,6 +193,75 @@ fn min(query: Query, key: string) -> Result {
 
 fn max(query: Query, key: string) -> Result {
     return execute(query, "max", key)
+}
+
+// Group keys and predicates describe data. The driver owns the SQL syntax.
+struct Group {
+    keys: string
+    predicates: string
+}
+
+fn groupBy(keys: string) -> Group {
+    return Group(keys, "")
+}
+
+fn having(grouping: Group, op: string, threshold: string) -> Group {
+    next = grouping
+    if next.predicates != "" { next.predicates = next.predicates + "," }
+    next.predicates = next.predicates + "[" + json.quote(op) + "," + json.quote(threshold) + "]"
+    return next
+}
+
+fn grouped(query: Query, grouping: Group, operation: string, column: string) -> Result {
+    return execute(query, "grouped", "[" + json.quote(operation) + "," + json.quote(column) +
+        "," + json.quote(grouping.keys) + ",[" + grouping.predicates + "]]")
+}
+
+fn groupCount(query: Query, grouping: Group) -> Result {
+    return grouped(query, grouping, "count", "")
+}
+
+fn groupSum(query: Query, grouping: Group, column: string) -> Result {
+    return grouped(query, grouping, "sum", column)
+}
+
+fn groupAvg(query: Query, grouping: Group, column: string) -> Result {
+    return grouped(query, grouping, "avg", column)
+}
+
+fn groupMin(query: Query, grouping: Group, column: string) -> Result {
+    return grouped(query, grouping, "min", column)
+}
+
+fn groupMax(query: Query, grouping: Group, column: string) -> Result {
+    return grouped(query, grouping, "max", column)
+}
+
+// Each side keeps its own filters. The first query supplies the result page.
+fn combine(query: Query, other: Query, operation: string, key: string, otherKey: string,
+           columns: string, otherColumns: string) -> Result {
+    if query.database != other.database { return failure("Both queries must use the same database") }
+    if other.ordering != "" || other.number != 0 || other.size != 0 {
+        return failure("Apply ordering and pagination to the first query only")
+    }
+    return execute(query, operation, "[" + json.quote(other.model) + ",[" + other.filters + "]," +
+        json.quote(key) + "," + json.quote(otherKey) + "," + json.quote(columns) + "," + json.quote(otherColumns) + "]")
+}
+
+fn join(query: Query, other: Query, key: string, otherKey: string, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "join", key, otherKey, columns, otherColumns)
+}
+
+fn leftJoin(query: Query, other: Query, key: string, otherKey: string, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "leftJoin", key, otherKey, columns, otherColumns)
+}
+
+fn union(query: Query, other: Query, columns: string) -> Result {
+    return combine(query, other, "union", "", "", columns, "")
+}
+
+fn unionAll(query: Query, other: Query, columns: string) -> Result {
+    return combine(query, other, "unionAll", "", "", columns, "")
 }
 
 fn forUpdate(query: Query) -> Result {
@@ -428,6 +550,20 @@ fn manyToMany(model: string, pivot: string, ownerKey: string, relatedKey: string
         "," + json.quote(ownerKey) + "," + json.quote(relatedKey) + "]")
 }
 
+fn morphPivot(model: string, pivot: string, ownerKey: string, relatedKey: string, field: string, kind: string) -> Relation {
+    return Relation(model, "[\"morphPivot\"," + json.quote(model) + "," + json.quote(pivot) +
+        "," + json.quote(ownerKey) + "," + json.quote(relatedKey) + "," + json.quote(field + "_type") +
+        "," + json.quote(kind) + "]")
+}
+
+fn morphToMany(model: string, pivot: string, field: string, relatedKey: string, kind: string) -> Relation {
+    return morphPivot(model, pivot, field + "_id", relatedKey, field, kind)
+}
+
+fn morphedByMany(model: string, pivot: string, field: string, ownerKey: string, kind: string) -> Relation {
+    return morphPivot(model, pivot, ownerKey, field + "_id", field, kind)
+}
+
 // Traverse parent -> intermediate -> model without returning intermediate rows.
 fn through(model: string, intermediate: string, ownerKey: string, intermediateKey: string) -> Relation {
     return Relation(model, "[\"through\"," + json.quote(model) + "," + json.quote(intermediate) +
@@ -457,6 +593,44 @@ fn nested(relation: Relation, child: Relation) -> Relation {
 fn matching(relation: Relation, column: string, value: string) -> Relation {
     return Relation(relation.name, "[\"where\"," + relation.definition + "," +
         json.quote(column) + "," + json.quote(value) + "]")
+}
+
+fn matchingCompare(relation: Relation, column: string, op: string, value: string) -> Relation {
+    return Relation(relation.name, "[\"compare\"," + relation.definition + "," +
+        json.quote(column) + "," + json.quote(op) + "," + json.quote(value) + "]")
+}
+
+fn relationOrder(relation: Relation, kind: string, key: string, descending: bool) -> Relation {
+    direction = "ASC"
+    if descending { direction = "DESC" }
+    return Relation(relation.name, "[" + json.quote(kind) + "," + relation.definition + "," +
+        json.quote(key) + "," + json.quote(direction) + "]")
+}
+
+fn orderRelated(relation: Relation, key: string, descending: bool) -> Relation {
+    return relationOrder(relation, "order", key, descending)
+}
+
+// Each parent receives its own bounded collection, even on a shared page.
+fn takeRelated(relation: Relation, size: u64) -> Relation {
+    return Relation(relation.name, "[\"take\"," + relation.definition + "," + json.quote(text(size)) + "]")
+}
+
+fn ofMany(relation: Relation, key: string, descending: bool) -> Relation {
+    return relationOrder(relation, "ofMany", key, descending)
+}
+
+fn withPivot(relation: Relation, columns: string) -> Relation {
+    return Relation(relation.name, "[\"pivotColumns\"," + relation.definition + "," + json.quote(columns) + "]")
+}
+
+fn wherePivot(relation: Relation, key: string, value: string) -> Relation {
+    return Relation(relation.name, "[\"wherePivot\"," + relation.definition + "," +
+        json.quote(key) + "," + json.quote(value) + "]")
+}
+
+fn orderByPivot(relation: Relation, key: string, descending: bool) -> Relation {
+    return relationOrder(relation, "pivotOrder", key, descending)
 }
 
 fn counted(relation: Relation) -> Relation {
@@ -566,6 +740,21 @@ fn related(target: Link) -> Result {
 
 fn attach(target: Link, keys: string) -> Result {
     return ormLink(target.database, target.model, target.id, target.definition, "attach", keys)
+}
+
+fn attachWithPivot(target: Link, keys: string, fields: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "attachWithPivot",
+        "[" + json.quote(keys) + "," + json.quote(fields) + "]")
+}
+
+fn syncWithPivot(target: Link, keys: string, fields: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "syncWithPivot",
+        "[" + json.quote(keys) + "," + json.quote(fields) + "]")
+}
+
+fn updatePivot(target: Link, key: string, fields: string) -> Result {
+    return ormLink(target.database, target.model, target.id, target.definition, "updatePivot",
+        "[" + json.quote(key) + "," + json.quote(fields) + "]")
 }
 
 fn detach(target: Link, keys: string) -> Result {
