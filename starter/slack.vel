@@ -4,7 +4,7 @@ import sqlite
 
 // Public: Message, message, header, section, fields, context, divider, button,
 //   select, overflow, usersSelect, conversationsSelect, envelope, queue, queueOnce
-// Public: Interaction, interaction, queueAction
+// Public: Interaction, interaction, queueAction, reply, update, delete
 
 // Keep a plain-text fallback for notifications and assistive readers.
 // The worker owns the destination, credentials and delivery policy.
@@ -228,6 +228,47 @@ fn interaction() -> Result<Interaction> {
     stamp = json.getString(item, "action_ts")?
     if !validName(name, 255) || !actionTime(stamp) { return failure("invalid Slack action ID or time") }
     return success(Interaction(app, team, channel, user, kind, name, choice(item, kind)?, stamp))
+}
+
+// Response URLs stay inside the active worker. Bind the caller's authorized
+// action to that request again before using the private return channel.
+extern fn slackRespond(body: string) -> Result
+
+fn respond(a: Interaction, operation: string, m: Message) -> Result {
+    current = interaction()?
+    if current.app != a.app || current.team != a.team || current.channel != a.channel ||
+        current.user != a.user || current.kind != a.kind || current.action != a.action ||
+        current.value != a.value || current.timestamp != a.timestamp {
+        return failure("Slack action does not match this request")
+    }
+    data = "{\"delete_original\":true}"
+    if operation != "delete" {
+        doc = envelope(m)?
+        data = "{\"mrkdwn\":false,\"unfurl_links\":false,\"unfurl_media\":false,\"text\":" + json.quote(m.fallback)
+        if m.count > 0 { data = data + ",\"blocks\":" + json.raw(doc, "blocks")? }
+        if operation == "reply" {
+            data = data + ",\"response_type\":\"ephemeral\",\"replace_original\":false}"
+        } else if operation == "update" {
+            data = data + ",\"replace_original\":true}"
+        } else { return failure("Invalid Slack response operation") }
+    }
+    if data.len > 262144 { return failure("Slack response exceeds 256 KiB") }
+    if services.serviceFake("notification") == 1 {
+        return services.serviceRecord("notification", "slack." + operation, "", data)
+    }
+    return slackRespond(data)
+}
+
+fn reply(a: Interaction, m: Message) -> Result {
+    return respond(a, "reply", m)
+}
+
+fn update(a: Interaction, m: Message) -> Result {
+    return respond(a, "update", m)
+}
+
+fn delete(a: Interaction) -> Result {
+    return respond(a, "delete", message(""))
 }
 
 // Choose a fixed job after checking the app, team, channel and action.
