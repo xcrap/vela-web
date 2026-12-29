@@ -207,6 +207,14 @@ vx_result vx_ext_modelSubmit(const char *dsn, const char *table, const char *fil
         task.fd = -1;
         [task prepare];
         if (task.error) return vx_error(task.error.UTF8String);
+        // Watched writes need the outbox and the model on one connection.
+        // Validate the statement as usual, then use a dedicated worker.
+        // No driver has advanced yet, so the planned write cannot run twice.
+        if ([@[@"insert", @"insertRelated", @"update", @"increment", @"delete"] containsObject:op] &&
+            vwSearchProfile(owner, task.model)) {
+            NSArray *step = @[task.model, op, task.filters, task.ordering, @(page), @(size), task.fields];
+            return VWSubmitModelBatch(owner, @[step], YES, ms);
+        }
         return VWDBSubmit(task, ms);
     }
 }

@@ -1,5 +1,6 @@
 #import "orm_pool.h"
 #import "db_async.h"
+#import "transport.h"
 #include <stdio.h>
 #include <unistd.h>
 
@@ -27,12 +28,12 @@ static id matchRow(VWConnection *db, NSString *model, NSArray *args, BOOL change
     if (rows.count > 1) return vwDatabaseError(error, @"Ambiguous lookup");
     NSDictionary *found = rows.firstObject;
     if (!found) {
-        if (!vwRunModel(db, model, @"insertRelated", @"[]", @"", 0, 0, encode(args), error)) return nil;
+        if (!vwRegisteredModel(db, model, @"insertRelated", @"[]", @"", 0, 0, encode(args), error)) return nil;
     } else {
         if (!change) return found;
         if (!found[@"id"] || found[@"id"] == NSNull.null) return vwDatabaseError(error, @"Missing model ID");
         NSString *target = encode(@[match, @[@"id", @"=", [found[@"id"] description]]]);
-        if (!vwRunModel(db, model, @"update", target, @"", 0, 0, args[2], error)) return nil;
+        if (!vwRegisteredModel(db, model, @"update", target, @"", 0, 0, args[2], error)) return nil;
     }
     id saved = vwRunModel(db, model, @"first", filters, @"", 0, 0, @"", error);
     if (!saved || saved == NSNull.null || (found && ![found[@"id"] isEqual:saved[@"id"]]))
@@ -49,10 +50,10 @@ static id runStep(VWConnection *db, NSArray *step, NSString **error) {
         NSArray *args = triple(fields);
         return args ? vwRunLink(db, model, args[0], args[1], op, args[2], error) : nil;
     }
-    if (![@[@"all", @"first", @"firstOrFail", @"count", @"forUpdate", @"insert", @"insertMany",
+    if (![@[@"all", @"first", @"firstOrFail", @"count", @"forUpdate", @"insert", @"insertRelated", @"insertMany",
             @"upsert", @"increment", @"update", @"delete"] containsObject:op]) return nil;
     BOOL require = [op isEqual:@"firstOrFail"];
-    id row = vwRunModel(db, model, require ? @"first" : op, step[2], step[3],
+    id row = vwRegisteredModel(db, model, require ? @"first" : op, step[2], step[3],
                         [step[4] unsignedLongLongValue], [step[5] unsignedLongLongValue], fields, error);
     return require && row == NSNull.null ? nil : row;
 }
@@ -91,6 +92,51 @@ static NSData *perform(VWConnection *db, NSDictionary *job) {
     return data;
 }
 
+// Only model metadata and destination fingerprints cross the private worker
+// socket. Projection sets must be rebuilt before the transaction starts.
+static NSDictionary *snapshot(VWConnection *owner, NSArray *steps) {
+    NSMutableDictionary *profiles = [NSMutableDictionary dictionary];
+    for (NSArray *step in steps) {
+        NSString *model = step[0];
+        if (profiles[model]) continue;
+        NSDictionary *profile = vwSearchProfile(owner, model);
+        if (!profile) continue;
+        NSMutableDictionary *saved = [profile mutableCopy];
+        saved[@"fields"] = [profile[@"fields"] allObjects];
+        saved[@"inputs"] = [profile[@"inputs"] allObjects];
+        profiles[model] = saved;
+    }
+    return profiles;
+}
+
+static BOOL restoreProfiles(VWConnection *db, NSDictionary *profiles) {
+    if (![profiles isKindOfClass:NSDictionary.class] || profiles.count > 64) return NO;
+    for (NSString *model in profiles) {
+        NSDictionary *saved = profiles[model];
+        if (!vwIdentifier(model, db.mysql) || [model.lowercaseString isEqual:@"_vx_search_outbox"] ||
+            ![saved isKindOfClass:NSDictionary.class] || saved.count != 7 ||
+            ![saved[@"filtered"] isKindOfClass:NSNumber.class] || ![saved[@"bulk"] isKindOfClass:NSNumber.class] ||
+            ![saved[@"column"] isKindOfClass:NSString.class]) return NO;
+        NSMutableDictionary *profile = [saved mutableCopy];
+        for (NSString *field in @[@"fields", @"inputs"]) {
+            NSString *digest = saved[[field isEqual:@"fields"] ? @"keywords" : @"vectors"];
+            NSArray *names = saved[field];
+            if (![names isKindOfClass:NSArray.class] || names.count > 64 ||
+                ![digest isKindOfClass:NSString.class] ||
+                (names.count ? !VWMatch(digest, @"[0-9a-f]{64}") : digest.length != 0)) return NO;
+            for (id name in names) if (!vwIdentifier(name, db.mysql)) return NO;
+            profile[field] = [NSSet setWithArray:names];
+        }
+        NSSet *fields = profile[@"fields"], *inputs = profile[@"inputs"];
+        NSString *column = profile[@"column"];
+        if ((!fields.count && !inputs.count) || (fields.count && ![fields containsObject:@"id"]) ||
+            (inputs.count && (!vwIdentifier(column, db.mysql) || [inputs containsObject:column] ||
+                              [fields containsObject:column])) ||
+            !vwRestoreSearchProfile(db, model, profile)) return NO;
+    }
+    return YES;
+}
+
 int VWRunModelBatch(void) {
     NSMutableData *input = [NSMutableData data];
     char block[16384];
@@ -105,7 +151,7 @@ int VWRunModelBatch(void) {
         return 2;
     NSString *error = nil;
     VWConnection *db = vwConnect(job[@"database"], &error);
-    if (!db) return 2;
+    if (!db || !restoreProfiles(db, job[@"profiles"])) return 2;
     db.observed = [NSMutableSet setWithArray:job[@"observed"]];
     db.events = [NSMutableArray array];
     NSData *data = perform(db, job);
@@ -159,34 +205,38 @@ vx_result vx_ext_modelBatch(const char *dsn, const char *commands, uint64_t sing
         NSString *error = nil;
         VWConnection *owner = vwConnect(@(dsn), &error);
         if (!owner) return vx_error(error.UTF8String);
-        NSUInteger reserve = 0;
-        for (NSArray *step in steps) {
-            if ([@[@"attach", @"detach", @"toggle", @"sync", @"attachWithPivot", @"syncWithPivot",
-                   @"updatePivot"] containsObject:step[1]]) {
-                NSArray *args = triple(step[6]);
-                NSArray *pivot = args ? vwPivot(args[1]) : nil;
-                if (!pivot) return vx_error("Invalid pivot");
-                if ([owner.observed containsObject:pivot[2]]) {
-                    if ([step[1] isEqual:@"syncWithPivot"]) reserve += 3;
-                    else if ([@[@"sync", @"toggle"] containsObject:step[1]]) reserve += 2;
-                    else reserve++;
-                }
-            } else if ([owner.observed containsObject:step[0]] &&
-                       [@[@"insert", @"insertMany", @"upsert", @"increment", @"update", @"delete",
-                          @"firstOrCreate", @"updateOrCreate"] containsObject:step[1]]) reserve++;
-        }
-        if (owner.events.count + owner.reservedEvents + reserve > 1024)
-            return vx_error("Drain pending model events before writing");
-        VWBatchTask *task = [VWBatchTask new];
-        task.fd = -1;
-        task.owner = owner;
-        task.reserved = reserve;
-        owner.reservedEvents += reserve;
-        task.batch = @{@"database":owner.database, @"steps":steps, @"single":@(single),
-                       @"observed":owner.observed.allObjects ?: @[]};
-        vwEndpoint(owner.database, NO);
-        vx_result result = VWDBSubmit(task, ms);
-        if (vx_len(result.error)) [task stop];
-        return result;
+        return VWSubmitModelBatch(owner, steps, single != 0, ms);
     }
+}
+
+vx_result VWSubmitModelBatch(VWConnection *owner, NSArray *steps, BOOL single, uint64_t ms) {
+    NSUInteger reserve = 0;
+    for (NSArray *step in steps) {
+        if ([@[@"attach", @"detach", @"toggle", @"sync", @"attachWithPivot", @"syncWithPivot",
+               @"updatePivot"] containsObject:step[1]]) {
+            NSArray *args = triple(step[6]);
+            NSArray *pivot = args ? vwPivot(args[1]) : nil;
+            if (!pivot) return vx_error("Invalid pivot");
+            if ([owner.observed containsObject:pivot[2]]) {
+                if ([step[1] isEqual:@"syncWithPivot"]) reserve += 3;
+                else if ([@[@"sync", @"toggle"] containsObject:step[1]]) reserve += 2;
+                else reserve++;
+            }
+        } else if ([owner.observed containsObject:step[0]] &&
+                   [@[@"insert", @"insertRelated", @"insertMany", @"upsert", @"increment", @"update", @"delete",
+                      @"firstOrCreate", @"updateOrCreate"] containsObject:step[1]]) reserve++;
+    }
+    if (owner.events.count + owner.reservedEvents + reserve > 1024)
+        return vx_error("Drain pending model events before writing");
+    VWBatchTask *task = [VWBatchTask new];
+    task.fd = -1;
+    task.owner = owner;
+    task.reserved = reserve;
+    owner.reservedEvents += reserve;
+    task.batch = @{@"database":owner.database, @"steps":steps, @"single":@(single),
+                   @"observed":owner.observed.allObjects ?: @[], @"profiles":snapshot(owner, steps)};
+    vwEndpoint(owner.database, NO);
+    vx_result result = VWDBSubmit(task, ms);
+    if (vx_len(result.error)) [task stop];
+    return result;
 }

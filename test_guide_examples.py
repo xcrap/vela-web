@@ -49,6 +49,11 @@ class GuideExamples(unittest.TestCase):
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
                 "model-lifecycle": {"ormModel"},
+                "search-bulk": {"ormSearchProfile"},
+                "search-futures": {"ormSearchProfile", "ormAsync"},
+                "local-search": {"ormLocalSearch"},
+                "algolia-queries": {"ormSearchQuery"},
+                "slack-controls": {"slackControls"},
                 "search-profiles": {"ormSearchProfile", "ormSearchQuery"},
                 "workflow-inbox": {"workflow", "workflowInbox"},
                 "redis-data": {"redis"},

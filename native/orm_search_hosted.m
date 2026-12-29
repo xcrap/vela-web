@@ -90,13 +90,10 @@ static BOOL fieldName(id field) {
     return [field isKindOfClass:NSString.class] && VWMatch(field, @"[A-Za-z_][A-Za-z0-9_]{0,62}");
 }
 
-static id filterClause(NSArray *item, BOOL turbo) {
+static NSArray *filterTerms(NSArray *item) {
     if (![item isKindOfClass:NSArray.class] || item.count != 3 || !fieldName(item[0]) ||
-        ![item[1] isKindOfClass:NSString.class]) return nil;
+        ![@[@"=", @"!=", @">", @">=", @"<", @"<=", @"IN", @"NOT IN"] containsObject:item[1]]) return nil;
     NSString *field = item[0], *op = item[1];
-    NSString *operation = @{@"=":@"Eq", @"!=":@"NotEq", @">":@"Gt", @">=":@"Gte",
-                             @"<":@"Lt", @"<=":@"Lte", @"IN":@"In", @"NOT IN":@"NotIn"}[op];
-    if (!operation) return nil;
     BOOL key = [field isEqual:@"id"], list = [op isEqual:@"IN"] || [op isEqual:@"NOT IN"];
     BOOL ordered = !list && ![op isEqual:@"="] && ![op isEqual:@"!="];
     NSArray *values = list ? item[2] : @[item[2]];
@@ -113,49 +110,138 @@ static id filterClause(NSArray *item, BOOL turbo) {
             return nil;
         } else if (strings) {
             if (ordered || ![value length] || VWUTF8(value).length > 512) return nil;
-            if (turbo) [terms addObject:value];
-            else {
-                // Use Typesense exact literals. Reject literal delimiters,
-                // escapes, wildcard matching and boolean separators.
-                if ([value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
-                    [value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"`\\*|&"]].location != NSNotFound)
-                    return nil;
-                [terms addObject:[NSString stringWithFormat:@"`%@`", value]];
-            }
-        } else if (VWSearchInteger(value)) {
-            [terms addObject:turbo ? value : [value stringValue]];
-        } else if (!list && !ordered && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
-            [terms addObject:turbo ? value : [value boolValue] ? @"true" : @"false"];
+            [terms addObject:value];
+        } else if (VWSearchInteger(value) ||
+                   (!list && !ordered && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())) {
+            [terms addObject:value];
         } else return nil;
     }
-    if (turbo) return @[field, operation, list ? terms : terms.firstObject];
+    return terms;
+}
+
+static id filterClause(NSArray *item, BOOL turbo) {
+    NSArray *values = filterTerms(item);
+    if (!values) return nil;
+    NSString *field = item[0], *op = item[1];
+    BOOL list = [op isEqual:@"IN"] || [op isEqual:@"NOT IN"];
+    if (turbo) {
+        NSString *operation = @{@"=":@"Eq", @"!=":@"NotEq", @">":@"Gt", @">=":@"Gte",
+                                 @"<":@"Lt", @"<=":@"Lte", @"IN":@"In", @"NOT IN":@"NotIn"}[op];
+        return @[field, operation, list ? values : values.firstObject];
+    }
+    NSMutableArray *terms = [NSMutableArray array];
+    for (id value in values) {
+        if ([field isEqual:@"id"]) [terms addObject:value];
+        else if ([value isKindOfClass:NSString.class]) {
+            // Use Typesense exact literals. Reject literal delimiters,
+            // escapes, wildcard matching and boolean separators.
+            if ([value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+                [value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"`\\*|&"]].location != NSNotFound)
+                return nil;
+            [terms addObject:[NSString stringWithFormat:@"`%@`", value]];
+        } else if (VWSearchInteger(value)) [terms addObject:[value stringValue]];
+        else [terms addObject:[value boolValue] ? @"true" : @"false"];
+    }
     NSString *symbol = list ? ([op isEqual:@"IN"] ? @"=" : @"!=") : op;
     NSString *right = list ? [NSString stringWithFormat:@"[%@]", [terms componentsJoinedByString:@","]] : terms.firstObject;
     return [NSString stringWithFormat:@"%@:%@%@", field, symbol, right];
 }
 
-static NSDictionary *typedQuery(NSString *value, BOOL turbo, NSString *target, NSString *fields,
-                                uint64_t offset, uint64_t limit) {
+static BOOL validOrders(NSArray *orders) {
+    if (![orders isKindOfClass:NSArray.class] || orders.count > 8) return NO;
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSArray *order in orders) {
+        if (![order isKindOfClass:NSArray.class] || order.count != 2 || !fieldName(order[0]) ||
+            ![@[@"asc", @"desc"] containsObject:order[1]] || [seen containsObject:order[0]]) return NO;
+        [seen addObject:order[0]];
+    }
+    return YES;
+}
+
+// A replica is a deployment decision. Match both the logical index and
+// the complete ordered tuple list. Never synthesize a name from user input.
+static NSString *algoliaReplica(NSString *config, NSString *index, NSArray *orders) {
+    if (!config.length || VWUTF8(config).length > 65536) return nil;
+    NSArray *routes = [NSJSONSerialization JSONObjectWithData:VWUTF8(config) options:0 error:NULL];
+    if (![routes isKindOfClass:NSArray.class] || routes.count > 64) return nil;
+    NSString *target = nil;
+    NSMutableSet *sources = [NSMutableSet set], *replicas = [NSMutableSet set], *seen = [NSMutableSet set];
+    for (NSArray *route in routes) {
+        if (![route isKindOfClass:NSArray.class] || route.count != 3 ||
+            ![route[0] isKindOfClass:NSString.class] || !VWSearchName(route[0]) ||
+            !validOrders(route[1]) || ![route[1] count] ||
+            ![route[2] isKindOfClass:NSString.class] || !VWSearchName(route[2])) return nil;
+        NSArray *pair = @[route[0], route[1]];
+        if ([seen containsObject:pair] || [replicas containsObject:route[2]]) return nil;
+        [sources addObject:route[0]];
+        [replicas addObject:route[2]];
+        [seen addObject:pair];
+        if ([index isEqual:route[0]] && [orders isEqual:route[1]]) target = route[2];
+    }
+    return [sources intersectsSet:replicas] ? nil : target;
+}
+
+// Flat filter arrays are conjunctions. Only positive membership needs a
+// nested OR group. NOT IN becomes one exclusion per value, all required.
+static NSDictionary *algoliaQuery(NSDictionary *input, uint64_t offset, uint64_t limit) {
+    NSMutableArray *facets = [NSMutableArray array], *numbers = [NSMutableArray array];
+    NSUInteger count = 0;
+    for (NSArray *item in input[@"filter"]) {
+        NSArray *terms = filterTerms(item);
+        if (!terms || (count += terms.count) > 1000) return nil;
+        NSString *field = [item[0] isEqual:@"id"] ? @"objectID" : item[0], *op = item[1];
+        BOOL include = [op isEqual:@"IN"], exclude = [op isEqual:@"NOT IN"];
+        BOOL numeric = VWSearchInteger(terms.firstObject);
+        NSMutableArray *group = [NSMutableArray array];
+        for (id term in terms) {
+            if (numeric) {
+                if ([term longLongValue] < -4611686018427387LL || [term longLongValue] > 4611686018427387LL)
+                    return nil;
+                NSString *symbol = include ? @"=" : exclude ? @"!=" : op;
+                [group addObject:[NSString stringWithFormat:@"%@ %@ %@", field, symbol, [term stringValue]]];
+            } else {
+                NSString *value = [term isKindOfClass:NSString.class] ? term : [term boolValue] ? @"true" : @"false";
+                if ([value hasPrefix:@"-"]) value = [@"\\" stringByAppendingString:value];
+                NSString *negate = exclude || [op isEqual:@"!="] ? @"-" : @"";
+                [group addObject:[NSString stringWithFormat:@"%@:%@%@", field, negate, value]];
+            }
+        }
+        NSMutableArray *destination = numeric ? numbers : facets;
+        if (include) [destination addObject:group];
+        else [destination addObjectsFromArray:group];
+    }
+    NSMutableDictionary *request = [@{@"query":input[@"q"], @"offset":@(offset), @"length":@(limit),
+        @"attributesToRetrieve":@[@"id"], @"attributesToHighlight":@[], @"attributesToSnippet":@[]} mutableCopy];
+    if (facets.count) request[@"facetFilters"] = facets;
+    if (numbers.count) request[@"numericFilters"] = numbers;
+    return request;
+}
+
+static NSDictionary *typedInput(NSString *value, BOOL algolia, BOOL turbo, uint64_t offset, uint64_t limit) {
     if (!limit || limit > 100 || offset > (turbo ? 1000 - limit : 1000000)) return nil;
     NSDictionary *input = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
     if (![input isKindOfClass:NSDictionary.class] || input.count != 3) return nil;
     NSString *words = input[@"q"];
     NSArray *conditions = input[@"filter"], *orders = input[@"sort"];
-    if (![words isKindOfClass:NSString.class] || VWUTF8(words).length > 4096 || (turbo && !words.length) ||
-        ![conditions isKindOfClass:NSArray.class] || conditions.count > 16 ||
-        ![orders isKindOfClass:NSArray.class] || orders.count > (turbo ? 8 : 3)) return nil;
+    if (![words isKindOfClass:NSString.class] || VWUTF8(words).length > (algolia ? 512 : 4096) ||
+        (turbo && !words.length) || ![conditions isKindOfClass:NSArray.class] ||
+        conditions.count > 16 || !validOrders(orders)) return nil;
+    return input;
+}
+
+static NSDictionary *typedQuery(NSDictionary *input, BOOL turbo, NSString *target, NSString *fields,
+                                uint64_t offset, uint64_t limit) {
+    NSString *words = input[@"q"];
+    NSArray *conditions = input[@"filter"], *orders = input[@"sort"];
+    if (!turbo && orders.count > 3) return nil;
     NSMutableArray *filters = [NSMutableArray array], *sorts = [NSMutableArray array];
-    NSMutableSet *seen = [NSMutableSet set];
     for (NSArray *item in conditions) {
         id clause = filterClause(item, turbo);
         if (!clause) return nil;
         [filters addObject:clause];
     }
     for (NSArray *order in orders) {
-        if (![order isKindOfClass:NSArray.class] || order.count != 2 || !fieldName(order[0]) ||
-            ![@[@"asc", @"desc"] containsObject:order[1]] || [seen containsObject:order[0]] ||
-            (!turbo && [order[0] isEqual:@"id"])) return nil;
-        [seen addObject:order[0]];
+        if (!turbo && [order[0] isEqual:@"id"]) return nil;
         [sorts addObject:turbo ? order : [order componentsJoinedByString:@":"]];
     }
     NSMutableDictionary *request = [@{@"offset":@(offset), @"limit":@(limit)} mutableCopy];
@@ -186,7 +272,6 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     BOOL query = [op isEqual:@"query"], search = query || [op isEqual:@"search"];
     BOOL algolia = [provider isEqual:@"algolia"];
-    if (query && algolia) return vx_error("Typed queries are unavailable on Algolia");
     BOOL turbo = [provider isEqual:@"turbopuffer"];
     if (!(turbo || algolia || [provider isEqual:@"typesense"]) || ![env[@"VELA_SEARCH_PROVIDER"] isEqual:provider])
         return vx_error("Invalid VELA_SEARCH_PROVIDER");
@@ -214,6 +299,13 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     }
     if (problem) return vx_error([NSString stringWithFormat:@"Invalid %@%@", prefix, problem].UTF8String);
     if (!VWSearchName(index) || scope.length + index.length > 128) return vx_error("Invalid search index");
+    NSDictionary *options = query ? typedInput(value, algolia, turbo, offset, limit) : nil;
+    if (query && !options) return vx_error("Invalid hosted search options");
+    if (algolia && [options[@"sort"] count]) {
+        index = algoliaReplica(env[@"VELA_ALGOLIA_REPLICAS"], index, options[@"sort"]);
+        if (!index || scope.length + index.length > 128)
+            return vx_error("Missing or invalid VELA_ALGOLIA_REPLICAS mapping");
+    }
     NSString *target = [scope stringByAppendingString:index];
     NSString *base = [origin stringByAppendingFormat:@"%@%@", algolia ? @"/1/indexes/" : turbo ? @"/v2/namespaces/" : @"/collections/", target];
     NSString *url, *method = @"POST", *type = @"application/json";
@@ -224,7 +316,7 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
         if (![op isEqual:@"delete"] && (!VWMatch(field, @"[a-zA-Z_][a-zA-Z0-9_]{0,63}") || [field isEqual:@"id"]))
             return vx_error("Invalid VELA_TURBOPUFFER_QUERY_BY");
         url = search ? [base stringByAppendingString:@"/query"] : base;
-        NSDictionary *request = query ? typedQuery(value, YES, target, field, offset, limit)
+        NSDictionary *request = query ? typedQuery(options, YES, target, field, offset, limit)
                                       : namespaceRequest(op, field, value, offset, limit);
         if (!request) return vx_error("Invalid Turbopuffer request");
         body = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
@@ -235,15 +327,17 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
         NSDictionary *request;
         if (algolia) {
             url = [base stringByAppendingString:@"/query"];
-            request = @{@"query":value, @"offset":@(offset), @"length":@(limit),
-                        @"attributesToHighlight":@[], @"attributesToSnippet":@[]};
+            request = query ? algoliaQuery(options, offset, limit)
+                            : @{@"query":value, @"offset":@(offset), @"length":@(limit),
+                                @"attributesToHighlight":@[], @"attributesToSnippet":@[]};
+            if (!request) return vx_error("Invalid Algolia query");
         } else {
             // A POST keeps query text out of URLs and their length limits.
             NSString *fields = env[@"VELA_TYPESENSE_QUERY_BY"];
             if (!VWMatch(fields, @"[A-Za-z0-9_.-]{1,64}(?:,[A-Za-z0-9_.-]{1,64}){0,15}"))
                 return vx_error("Invalid VELA_TYPESENSE_QUERY_BY");
             url = [origin stringByAppendingString:@"/multi_search"];
-            request = query ? typedQuery(value, NO, target, fields, offset, limit)
+            request = query ? typedQuery(options, NO, target, fields, offset, limit)
                             : @{@"searches":@[@{@"collection":target, @"q":value, @"query_by":fields,
                                               @"offset":@(offset), @"limit":@(limit)}]};
             if (!request) return vx_error("Invalid Typesense query");

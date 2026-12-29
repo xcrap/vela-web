@@ -128,9 +128,10 @@ fn operand(kind: string, op: string, value: string) -> Result {
 // grammar and owns both the provider credentials and the actual index name.
 fn renderFor(provider: string, options: Options, words: string) -> Result {
     meili = provider == "meilisearch"
-    if !meili && provider != "typesense" && provider != "turbopuffer" {
-        return failure("Search options require Meilisearch, Typesense or Turbopuffer")
+    if !meili && provider != "typesense" && provider != "turbopuffer" && provider != "algolia" {
+        return failure("Unsupported search provider")
     }
+    if provider == "algolia" && words.len > 512 { return failure("Algolia queries accept up to 512 bytes") }
     raw = options.clauses
     if raw.len > 65536 || words.len > 4096 { return failure("Search query too large") }
     filterable = dict()
@@ -187,6 +188,24 @@ fn render(options: Options, words: string) -> Result {
     return renderFor("meilisearch", options, words)
 }
 
+// Algolia always returns objectID. Require the exact same text identity
+// used by the document writer before any SQL lookup takes place.
+fn algoliaHits(reply: string, limit: u64) -> Result {
+    if !ormsearch.wholeText(json.raw(reply, "nbHits")?) { return failure("Invalid Algolia result count") }
+    rows = ormsearch.stored("algolia", json.raw(reply, "hits")?, limit)?
+    at = json.skip(rows, 1)
+    while at < rows.len && rows[at] != ']' {
+        end = json.next(rows, at)
+        row = slice(rows, at, end)?
+        if json.getString(row, "objectID")? != json.get(row, "id")? {
+            return failure("Algolia hit ID mismatch")
+        }
+        at = json.skip(rows, end)
+        if at < rows.len && rows[at] == ',' { at = json.skip(rows, at + 1) }
+    }
+    return success(rows)
+}
+
 fn hits(provider: string, index: string, body: string, offset: u64, limit: u64) -> Result {
     if provider == "meilisearch" {
         reply = ormsearch.ormSearch("query", index, body, offset, limit)?
@@ -195,6 +214,7 @@ fn hits(provider: string, index: string, body: string, offset: u64, limit: u64) 
     reply = ormsearch.jsonObject(ormsearch.ormSearchHosted(provider, "query", index, body, offset, limit)?)?
     error = json.raw(reply, "error")
     if error.ok { return failure("Search service rejected the query") }
+    if provider == "algolia" { return algoliaHits(reply, limit) }
     if provider == "turbopuffer" {
         // The provider already applied the offset. Validate this page only.
         return json.raw(ormsearch.rankedPage(reply, 0, limit)?, "hits")

@@ -34,7 +34,11 @@ MARIA = Path("/usr" if LINUX else "/opt/homebrew/opt/mariadb")
 MARIADBD = MARIA / ("sbin" if LINUX else "bin") / "mariadbd"
 TITLE = "Café '\"; DROP TABLE notes; -- 🐋 " * 18
 
-FIXTURE = r'''import orm
+FIXTURE = r'''import db
+import orm
+import ormAsync
+import ormsearch
+import ormSearchProfile
 import web
 import json
 import schema
@@ -102,6 +106,34 @@ fn queries(db: string) -> Result {
     if orm.avg(times, "points")? != "2.5" { return failure("Average failed") }
     if orm.sum(times, "points")? != "5" { return failure("Sum failed") }
     orm.rollback(db)?
+    return success("")
+}
+
+fn searchWrites(database: string) -> Result {
+    ormsearch.install(database)?
+    orm.schema(database, "CREATE TABLE search_books (id INTEGER PRIMARY KEY, tenant INTEGER, title VARCHAR(40))")?
+    orm.insertMany(database, "search_books", "[{\"id\":1,\"tenant\":7,\"title\":\"Published\"}," +
+        "{\"id\":2,\"tenant\":7,\"title\":\"Draft\"},{\"id\":3,\"tenant\":8,\"title\":\"Private\"}]")?
+    books = orm.table(database, "search_books")
+    selected = orm.where(books, "tenant", "7")
+    profile = ormSearchProfile.Profile("search_books", "id, title", "title", "", "")
+    ormSearchProfile.watch(selected, profile)?
+    ormSearchProfile.watchBulk(database, "search_books")?
+    key = ormsearch.outboxKey(selected, profile.index, profile.columns)?
+    queue = orm.where(orm.table(database, "_vx_search_outbox"), "scope_key", key)
+    pending = orm.orderBy(queue, "doc_id", false)
+
+    orm.begin(database)?
+    print(orm.delete(selected)?)
+    print(orm.pluck(pending, "doc_id")?)
+    orm.rollback(database)?
+    print(orm.count(queue)?)
+
+    // One title already matches. MySQL must count both locked rows.
+    ticket = ormAsync.update(selected, "{\"title\":\"Published\"}", 10000)?
+    print(db.await(ticket)?)
+    print(orm.pluck(books, "title")?)
+    print(orm.pluck(pending, "doc_id")?)
     return success("")
 }
 
@@ -224,6 +256,7 @@ fn main() {
     reject(orm.all(orm.page(articles, 18446744073709551615, 2)))
     reject(orm.schema(db, "CREATE TABLE a (id INTEGER); DROP TABLE articles"))
     print(orm.count(articles)?)
+    searchWrites(db)?
 }
 '''
 
@@ -252,7 +285,10 @@ class Models(unittest.TestCase):
         cls.env = {"PATH": os.environ["PATH"], "TMPDIR": tmp.name, "HOME": tmp.name,
                    "LC_ALL": "C.UTF-8" if LINUX else "C"}
         for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel",
-                       "accept.vel", "input.vel", "strings.vel", "support.vel"):
+                       "accept.vel", "input.vel", "strings.vel", "support.vel",
+                       "db.vel", "ormAsync.vel", "ormBatch.vel", "ormsearch.vel", "searchOutbox.vel",
+                       "ormSearchProfile.vel", "ormSearchQuery.vel", "ormSemantic.vel", "ormVector.vel",
+                       "embeddings.vel", "ai.vel", "aiProviders.vel", "services.vel", "httpClient.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(FIXTURE)
         cls.exe = cls.base / "models"
@@ -272,7 +308,8 @@ class Models(unittest.TestCase):
         two = {"id": 2, "author_id": 1, "title": "Pico", "points": None}
         self.assertEqual(actual, [1, 1, [one, two], {"id": 1, "name": "Ana"}, None, None,
                                   [two], 1, 0, 1, dict(two, title="Revised", points=2.5), 1, 2,
-                                  one, [{"id": 1, "points": 1.5}], 1, 2])
+                                  one, [{"id": 1, "points": 1.5}], 1, 2,
+                                  2, ["1", "2"], 0, 2, ["Published", "Published", "Private"], ["1", "2"]])
 
         verify_relations(self, env)
         verify_graph(self, env)

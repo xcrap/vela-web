@@ -166,7 +166,7 @@ fn bookshelf(path: string) -> Result {
 }
 ```
 
-The eight-ticket limit includes SQL and model futures together. `db.both` expects exactly two live, unwatched tickets. A model ticket allows up to 64 statements and 4 MiB of combined statement results. Relationship limits still apply. The framework uses the same [driver tests](../test_database_futures.py) and [model tests](../test_orm_async.py) on SQLite, PostgreSQL, MariaDB and MySQL. SQLite needs a file.
+For writes with a [registered profile](search-profiles.md), see [search from model futures](search-futures.md). The eight-ticket limit includes SQL and model futures together. `db.both` expects exactly two live, unwatched tickets. A model ticket allows up to 64 statements and 4 MiB of combined statement results. Relationship limits still apply. The framework uses the same [driver tests](../test_database_futures.py) and [model tests](../test_orm_async.py) on SQLite, PostgreSQL, MariaDB and MySQL. SQLite needs a file.
 
 For a numbered page, replace the cursor call with `ormAsync.eagerPaginate(authors, books, 1, 20, 2000)?`. Its ticket reads the page, counts matching authors and loads books for the returned authors. `ormAsync.eagerSimplePaginate` skips the count. Both preserve the [pagination metadata](#numbered-pagination), accept 1–128 parents per page and fail the whole ticket on a relationship error. Cancel through `db.cancel` or the reactor that owns the watch.
 
@@ -674,7 +674,7 @@ Use `ormsearch.keys(visible, "public_essays", words, 0, 20)?` for current IDs al
 
 ### Filter, sort and load related search results
 
-Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for filters and sorting before pagination on Meilisearch, Typesense and Turbopuffer. Review [engine limits](search-profiles.md#filter-and-order-across-engines) before selecting fields. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
+Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for filters and sorting before pagination on Meilisearch, [Algolia](algolia-queries.md), Typesense and Turbopuffer. To query SQL directly, use [local search](local-search.md). Review [engine limits](search-profiles.md#filter-and-order-across-engines) before selecting fields. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
 
 ```vela
 import orm
@@ -696,11 +696,11 @@ fn findEssays(database: string, author: string, words: string, offset: u64) -> R
 
 For just the parent records call `ormSearchQuery.models(visible, "public_essays", "id, title", words, options, offset, 20)`. Both calls request only IDs from the search engine, then load current SQL values in rank order using the caller's visibility scope. Keep every authorization condition in that scope. The helper applies relation conditions separately. Here the approved notes for all visible essays take one additional query. Include any local foreign key required by an owner relation in the parent projection.
 
-Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Typesense limits sorting to three fields and excludes `id`. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
+Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Typesense limits sorting to three fields and excludes `id`. Algolia requires a configured replica for the requested order. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
 
 ### Synchronize models after commit
 
-To capture ordinary writes without wrapping each operation, [register a search profile](search-profiles.md).
+To capture ordinary writes without wrapping each operation, [register a search profile](search-profiles.md). The same registration covers [model futures and batches](search-futures.md). To capture a filtered update, increment or delete without listing IDs, enable [bulk capture](search-bulk.md).
 
 Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
 
@@ -777,9 +777,9 @@ The [outbox tests](../test_orm_search_outbox.py) use separate writer and worker 
 
 After [installing the outbox](#durable-search-outbox), call `ormsearch.enqueueAll(visible(db), "public_essays", "id, title", 50)?` outside a transaction to import existing visible rows. It returns the number of pages staged as text. The backfill reads only IDs. Each page of 1–100 rows commits independently. The scan stops at the initial maximum ID. Use nonnegative integer IDs of at most 16 digits. Rerun after interruption to refresh earlier entries and pick up later rows. A backfill cannot discover rows already deleted or hidden.
 
-For a bulk write, save the affected IDs before the change. Inside the same ORM transaction, use `ormsearch.enqueueMany(visible(db), "public_essays", "id, title", ids)?`. The whole list stages in one savepoint and returns the number of keys as text. Pass a JSON array of 1–100 distinct document IDs. Strings follow the index naming rules. Unsigned decimal numbers can have up to 16 digits. The values `1` and `"1"` identify the same document. Include keys that should be removed.
+For a bulk write without automatic capture, save the affected IDs before the change. Inside the same ORM transaction, use `ormsearch.enqueueMany(visible(db), "public_essays", "id, title", ids)?`. The whole list stages in one savepoint and returns the number of keys as text. Pass a JSON array of 1–100 distinct document IDs. Strings follow the index naming rules. Unsigned decimal numbers can have up to 16 digits. The values `1` and `"1"` identify the same document. Include keys that should be removed.
 
-For an [atomic model batch](#atomic-model-batches), append the same repairs before submitting the ticket. This example assumes the caller has authorized every ID for withdrawal.
+For an [atomic model batch](#atomic-model-batches) without a registered profile, append the same repairs before submitting the ticket. This example assumes the caller has authorized every ID for withdrawal.
 
 ```vela
 import db

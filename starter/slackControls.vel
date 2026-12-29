@@ -1,0 +1,125 @@
+import json
+import slack
+
+// Public: Scope, Selection, bind, selection, fromJob, on, dispatch
+
+// Match all three IDs before consulting the application's action policy.
+struct Scope {
+    app: string
+    team: string
+    channel: string
+}
+
+struct Selection {
+    name: string
+    record: string
+    user: string
+    kind: string
+    value: string
+}
+
+fn validRecord(record: string) -> bool {
+    return slack.validName(record, 128) && !contains(record, ".")
+}
+
+// Keep the resource ID separate from the button value or menu selection.
+// The ID travels in the public message, so use only non-sensitive keys.
+fn bind(element: slack.Element, record: string) -> slack.Element {
+    if element.problem != "" { return element }
+    if element.kind == "button" {
+        link = json.raw("{" + element.fields + "}", "url")
+        if link.ok { return slack.invalidElement("cannot bind Slack links") }
+    }
+    if !validRecord(record) || !slack.validName(element.name, 251 - record.len) {
+        return slack.invalidElement("invalid Slack control binding")
+    }
+    bound = element
+    bound.name = "v1." + record + "." + element.name
+    return bound
+}
+
+fn selection(scope: Scope, a: slack.Interaction) -> Result<Selection> {
+    if a.app != scope.app || a.team != scope.team || a.channel != scope.channel {
+        return failure("unexpected Slack installation")
+    }
+    slack.slackId(a.app, "A")?
+    slack.slackId(a.team, "T")?
+    slack.slackId(a.channel, "CGD")?
+    slack.slackId(a.user, "UW")?
+    slack.checkedChoice(a.kind, a.value)?
+    id = a.action
+    if !slack.actionTime(a.timestamp) || !slack.validName(id, 255) || id.len < 6 || slice(id, 0, 3)? != "v1." {
+        return failure("unbound Slack control")
+    }
+    at = 3
+    while at < id.len && id[at] != '.' { at = at + 1 }
+    record = slice(id, 3, at)?
+    if !validRecord(record) || at + 1 >= id.len { return failure("invalid Slack control binding") }
+    return success(Selection(slice(id, at + 1, id.len)?, record, a.user, a.kind, a.value))
+}
+
+// A job receives only the ordinary eight-field projection. Recheck the
+// installation and selection, then authorize the user against current state.
+fn fromJob(scope: Scope, data: string) -> Result<Selection> {
+    return selection(scope, slack.Interaction(json.getString(data, "app")?, json.getString(data, "team")?,
+        json.getString(data, "channel")?, json.getString(data, "user")?, json.getString(data, "kind")?,
+        json.getString(data, "action")?, json.getString(data, "value")?, json.getString(data, "timestamp")?))
+}
+
+// Register fixed action names, control kinds and local handlers in app code.
+fn on(mut routes: stringVector, name: string, kind: string, job: string) -> Result {
+    if !slack.validName(name, 250) || !slack.validName(job, 80) ||
+        (kind != "button" && kind != "static_select" && kind != "overflow" &&
+        kind != "users_select" && kind != "conversations_select") {
+        return failure("invalid Slack control route")
+    }
+    if routes.len % 3 != 0 || routes.len >= 300 { return failure("invalid Slack route list") }
+    for i in 0..routes.len / 3 {
+        if routes[i * 3] == name { return failure("duplicate Slack control route") }
+    }
+    push(mut routes, name)
+    push(mut routes, kind)
+    push(mut routes, job)
+    return success("")
+}
+
+fn resolve(routes: stringVector, selected: Selection) -> Result {
+    if routes.len % 3 != 0 || routes.len > 300 { return failure("invalid Slack route list") }
+    for i in 0..routes.len / 3 {
+        at = i * 3
+        if routes[at] == selected.name && routes[at + 1] == selected.kind && slack.validName(routes[at + 2], 80) {
+            return success(routes[at + 2])
+        }
+    }
+    return failure("unknown Slack control")
+}
+
+// Verify once, reject duplicate IDs and authorize every item before the first
+// write. A queue error may leave earlier receipts committed. Retrying the
+// signed delivery resumes at the first uncommitted item.
+fn dispatch(database: string, scope: Scope, routes: stringVector,
+    authorize: scoped fn(Selection) -> bool) -> Result {
+    doc = slack.slackPayload()?
+    actions = json.raw(doc, "actions")?
+    seen = dict()
+    handlers = stringVector()
+    for i in 0..26 {
+        item = json.select(actions, "", i, false, false, true)
+        if !item.ok { break }
+        if i == 25 { return failure("too many Slack controls") }
+        a = slack.readAction(doc, item.value)?
+        if hasKey(seen, a.action) { return failure("duplicate Slack control") }
+        seen[a.action] = 1
+        selected = selection(scope, a)?
+        job = resolve(routes, selected)?
+        if !authorize(selected) { return failure("Slack control denied") }
+        push(mut handlers, job)
+    }
+    if handlers.len == 0 { return failure("expected Slack controls") }
+    for i in 0..handlers.len {
+        a = slack.readAction(doc, json.select(actions, "", i, false, false, true)?)?
+        queued = slack.queueAction(database, a, handlers[i])
+        if !queued.ok { return failure("Slack control queue unavailable") }
+    }
+    return success("")
+}

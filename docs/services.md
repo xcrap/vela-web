@@ -561,6 +561,8 @@ The [loopback tests](../test_slack_bot.py) exercise both delivery paths.
 
 ### Slack interactions
 
+To keep a record ID separate from a menu selection or a button value, use [bound Slack controls](slack-controls.md). They support signed requests with up to 25 actions and check every selection before queuing jobs. For one action with a reply, use the handler below.
+
 Add a [button or menu](https://laravel.com/rust/docs/slack#buttons-and-menus)
 to a [Slack notification](#slack-notifications). The action ID identifies
 the operation. Put a public record ID in the value.

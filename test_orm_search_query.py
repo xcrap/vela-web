@@ -39,6 +39,17 @@ fn run(op: string, index: string, input: string) -> Result {
         if op != "relevance" { settings = ormSearchQuery.orderBy(settings, "price", true) }
         if op == "models" || op == "eager" { settings = ormSearchQuery.orderBy(settings, "id", false) }
     }
+    if op == "algolia-values" {
+        settings = ormSearchQuery.whereIn(settings, "price", value)
+        settings = ormSearchQuery.whereNotIn(settings, "price", "[2,3]")
+        settings = ormSearchQuery.whereText(settings, "tag", "=", "-rare")
+        settings = ormSearchQuery.whereText(settings, "tag", "!=", "-signed")
+        settings = ormSearchQuery.whereIn(settings, "tag", "[\"blue\",\"édition\"]")
+        settings = ormSearchQuery.whereBoolean(settings, "printed", "=", true)
+    }
+    if op == "expanded" {
+        for i in 0..11 { settings = ormSearchQuery.whereIn(settings, "tag", value) }
+    }
     if op == "field" { settings = ormSearchQuery.whereText(settings, value, "=", "ok") }
     if op == "literal" { settings = ormSearchQuery.whereText(settings, "tag", "=", value) }
     if op == "operator" { settings = ormSearchQuery.whereInteger(settings, "price", value, i64(1)) }
@@ -68,7 +79,9 @@ fn run(op: string, index: string, input: string) -> Result {
         relation = orm.columns(visible, "body")
         rows = ormSearchQuery.eager(scope, index, columns, "read", settings, 3, 8, relation)?
     } else {
-        rows = ormSearchQuery.models(scope, index, columns, "read", settings, 3, 8)?
+        words = "read"
+        if op == "words" { words = value }
+        rows = ormSearchQuery.models(scope, index, columns, words, settings, 3, 8)?
     }
     return success("[" + rows + "," + text(orm.queryCount() - before) + "]")
 }
@@ -80,6 +93,17 @@ fn main() {
 
 
 class HostedQuery(hosted.Fixture):
+    def algolia(self, body):
+        if (self.path not in ("/1/indexes/staging_books/query", "/1/indexes/staging_books_price/query")
+                or self.headers.get("X-Algolia-API-Key") != hosted.READ
+                or self.headers.get("X-Algolia-Application-Id") != hosted.APP
+                or "Authorization" in self.headers or "X-TYPESENSE-API-KEY" in self.headers):
+            return self.send(401, {"error": hosted.WRITE})
+        rows = [{"objectID": str(row["id"]), **row} for row in self.server.hits]
+        if self.server.failed:
+            return self.send(200, {"error": hosted.READ, "hits": rows, "nbHits": 100})
+        self.send(200, {"hits": rows, "nbHits": 100, "params": hosted.READ})
+
     def typesense(self, body, lines):
         if (self.path != "/multi_search" or self.headers.get("X-TYPESENSE-API-KEY") != hosted.READ
                 or "Authorization" in self.headers):
@@ -126,14 +150,18 @@ class SearchQuery(unittest.TestCase):
         cls.addClassCleanup(secure.shutdown)
         cls.origin = f"https://127.0.0.1:{secure.server_port}"
         cls.providers = {}
-        for provider in ("typesense", "turbopuffer"):
+        for provider in ("algolia", "typesense", "turbopuffer"):
             prefix = "VELA_" + provider.upper() + "_"
             cls.providers[provider] = {
                 "VELA_SEARCH_PROVIDER": provider, "VELA_MEILI_API_KEY": hosted.MEILI,
                 prefix + "SEARCH_KEY": hosted.READ, prefix + "WRITE_KEY": hosted.WRITE,
                 prefix + "ENDPOINT": cls.origin, prefix + "CA": str(cls.base / "ca.pem"),
-                prefix + "INDEX_PREFIX": "staging_", prefix + "QUERY_BY": "title",
+                prefix + "INDEX_PREFIX": "staging_",
             }
+            if provider == "algolia":
+                cls.providers[provider][prefix + "APP_ID"] = hosted.APP
+            else:
+                cls.providers[provider][prefix + "QUERY_BY"] = "title"
 
     def setUp(self):
         self.server.calls = []
@@ -160,6 +188,59 @@ class SearchQuery(unittest.TestCase):
 
     def query(self, provider, op, value="", **options):
         return hosted.HostedSearch.invoke(self, provider, op, json.dumps([str(self.path), value]), **options)
+
+    def test_algolia_facet_numeric_and_object_id_filters_use_read_credentials(self):
+        self.assertEqual(self.query("algolia", "relevance", VELA_ALGOLIA_WRITE_KEY=None),
+                         [[{"id": 4, "title": "Current"}, {"id": 1, "title": "One"}], 1])
+        self.assertEqual(self.secure.calls, [("POST", "/1/indexes/staging_books/query", {
+            "query": "read", "offset": 3, "length": 8, "attributesToRetrieve": ["id"],
+            "attributesToHighlight": [], "attributesToSnippet": [], "numericFilters": ["price >= -5"],
+            "facetFilters": ["tag:a OR b", "printed:-false", ["objectID:1", "objectID:4", "objectID:5"],
+                             "tag:-rare", "tag:-été"],
+        })])
+
+    def test_algolia_membership_exclusion_and_escaped_facet_values(self):
+        self.query("algolia", "algolia-values", "[-4611686018427387,4611686018427387]")
+        body = self.secure.calls[-1][2]
+        self.assertEqual(body["numericFilters"], [
+            ["price = -4611686018427387", "price = 4611686018427387"], "price != 2", "price != 3"])
+        self.assertEqual(body["facetFilters"], [
+            r"tag:\-rare", r"tag:-\-signed", ["tag:blue", "tag:édition"], "printed:true"])
+        self.query("algolia", "words", "é" * 256)
+        self.assertEqual(self.secure.calls[-1][2]["query"], "é" * 256)
+
+    def test_algolia_only_the_exact_order_uses_an_authorized_replica(self):
+        routes = [["books", [["price", "asc"]], "books_cheap"],
+                  ["books", [["price", "desc"], ["id", "asc"]], "books_price"]]
+        result = self.query("algolia", "eager", VELA_ALGOLIA_REPLICAS=json.dumps(routes))
+        self.assertEqual(result, [[
+            {"id": 4, "title": "Current", "notes": [{"body": "first"}, {"body": "second"}]},
+            {"id": 1, "title": "One", "notes": [{"body": "one"}]}], 2])
+        self.assertEqual(self.secure.calls[0][1], "/1/indexes/staging_books_price/query")
+        self.assertNotIn("sort", self.secure.calls[0][2])
+        self.query("algolia", "plain", VELA_ALGOLIA_REPLICAS=json.dumps(routes))
+        self.assertEqual(self.secure.calls[1][1], "/1/indexes/staging_books/query")
+
+    def test_algolia_rejects_bad_routes_and_inputs_before_sending(self):
+        order = [["price", "desc"], ["id", "asc"]]
+        good = ["books", order, "books_price"]
+        for routes in ([], [good, good], [["books", order, "books"]], [["other", order, "books_price"]],
+                       [["books", order[::-1], "books_price"]], [["books", order[:1], "books_price"]],
+                       [["books", order, "x" * 128]], [["books", order, "../other"]], [["books", None, "books_price"]]):
+            with self.subTest(routes=routes):
+                error = self.query("algolia", "models", ok=False, VELA_ALGOLIA_REPLICAS=json.dumps(routes))
+                self.assertIn("VELA_ALGOLIA_REPLICAS", error)
+        for op, value in (("models", ""), ("algolia-values", "[4611686018427388]"),
+                          ("algolia-values", '["ten",20]'), ("expanded", json.dumps(["a"] * 100)),
+                          ("words", "é" * 257)):
+            with self.subTest(op=op, value=value):
+                self.query("algolia", op, value, ok=False)
+        self.assertEqual(self.secure.calls, [])
+        self.assertEqual(self.server.calls, [])
+
+    def test_algolia_disagrees_with_sql_key_in_hit(self):
+        self.secure.hits = [{"id": 1}, {"id": 4, "objectID": "5"}]
+        self.assertIn("ID mismatch", self.query("algolia", "plain", ok=False))
 
     def test_typesense_applies_allowlisted_fields_before_the_page(self):
         self.assertEqual(self.query("typesense", "typesense", VELA_TYPESENSE_WRITE_KEY=None),
@@ -251,8 +332,7 @@ class SearchQuery(unittest.TestCase):
     def test_invalid_queries_and_unsupported_providers_never_fall_back(self):
         for op in ("transaction", "paged", "projection", "count", "duplicate"):
             self.client(op, ok=False)
-        self.assertIn("require Meilisearch", self.client("models", ok=False, VELA_SEARCH_PROVIDER="algolia"))
-        for provider in ("typesense", "turbopuffer"):
+        for provider in self.providers:
             self.client("plain", ok=False, VELA_SEARCH_PROVIDER=provider)
         self.assertEqual(self.server.calls, [])
 

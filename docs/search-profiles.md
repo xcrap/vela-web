@@ -35,9 +35,9 @@ Use `watch(visible(database), books())` for keywords alone or `watchEmbeddings(v
 
 ## Write and roll back
 
-Automatic capture covers synchronous inserts, single related inserts, updates, increments and deletes. Changes to existing rows need a top-level `id` equality filter with the canonical key. Generated IDs use the same [driver rules](database.md#synchronize-models-after-commit) as explicit synchronization. A registered write opens a transaction or a savepoint. Failure to queue either destination rolls back that write. An outer rollback discards its model changes and outbox records together. Do not mix explicit search transactions with registered writes.
+Automatic capture covers inserts, single related inserts, updates, increments and deletes, including [model futures](search-futures.md). Changes to existing rows need a top-level `id` equality filter with the canonical key unless you enable [bulk capture](search-bulk.md) for up to 100 rows per statement. Generated IDs use the same [driver rules](database.md#synchronize-models-after-commit) as explicit synchronization. A registered write opens a transaction or a savepoint. Failure to queue either destination rolls back that write. An outer rollback discards its model changes and outbox records together. Do not mix explicit search transactions with registered writes.
 
-With an unfiltered query, updates schedule only the destinations whose fields appear in the write. A visibility filter can depend on additional columns, so a scoped profile schedules every update. A write to the embedding column alone never enqueues itself. Keep that column out of visibility predicates. Use [explicit repair](database.md#repair-and-backfill-the-search-index) for bulk and asynchronous writes, joined updates, raw SQL, triggers and changes to related tables. Save IDs before deleting rows.
+With an unfiltered query, updates schedule only the destinations whose fields appear in the write. A visibility filter can depend on additional columns, so a scoped profile schedules every update. A write to the embedding column alone never enqueues itself. Keep that column out of visibility predicates. Use [explicit repair](database.md#repair-and-backfill-the-search-index) for untracked bulk changes, joined updates, raw SQL, triggers and changes to related tables. Save IDs before deleting rows.
 
 ## Deploy settings and run workers
 
@@ -58,7 +58,7 @@ Only `refresh` and `nearest` in this module call an AI provider. Pass an explici
 
 ## Filter and order across engines
 
-[Typed queries](../starter/ormSearchQuery.vel) use the same field lists on Meilisearch, Typesense and Turbopuffer. Pass trusted lists, validate user choices and use a SQL visibility query for each reader. The provider filters and sorts before applying the offset and limit. The ORM fetches authorized rows from SQL in provider order, so hidden or deleted hits can shorten a page.
+[Typed queries](../starter/ormSearchQuery.vel) use the same field lists on Meilisearch, Algolia, Typesense and Turbopuffer. For SQL reads without a provider, use [local search](local-search.md). Pass trusted lists, validate user choices and use a SQL visibility query for each reader. The provider filters and sorts before applying the offset and limit. The ORM fetches authorized rows from SQL in provider order, so hidden or deleted hits can shorten a page.
 
 ```vela
 import orm
@@ -73,12 +73,13 @@ fn largeBooks(database: string, words: string) -> Result {
 }
 ```
 
-All three engines support text and boolean equality or inequality, integer comparisons, membership and exclusion. Combine up to 16 filters. Use 1–100 values of one type for a list. A hosted ID is text, including an integer written from SQL. Use equality or membership for ID filters. Configure each field's index type and filtering or sorting capability before querying it.
+All four engines support text and boolean equality or inequality, integer comparisons, membership and exclusion. Combine up to 16 filters. Use 1–100 values of one type for a list. A hosted ID is text, including an integer written from SQL. Use equality or membership for ID filters. Configure each field's index type and filtering or sorting capability before querying it.
 
 | Engine | Ordering and page limits |
 | --- | --- |
+| [Algolia](algolia-queries.md) | Sorting requires a mapped replica. Use up to eight sort fields and 512 bytes of query text. |
 | Meilisearch | Up to eight sort fields. The index must allow each field. |
 | [Typesense](https://typesense.org/docs/29.0/api/search.html) | Up to three sort fields, excluding `id`. Text uses exact backtick literals. Backticks, wildcards, ampersands and vertical bars in text filters are rejected. |
 | [Turbopuffer](https://turbopuffer.com/docs/query) | Up to eight sort fields. Without sorting, results use BM25 relevance. Attribute sorting uses the [ContainsAnyToken filter](https://turbopuffer.com/docs/filtering) on the configured full-text field to retain matching documents. Use nonempty terms and keep offset plus limit within 1,000. |
 
-The two hosted engines require a separate search key. Each request asks for IDs only. Unsupported clauses and Algolia typed queries fail without sending a provider request. Use `ormsearch.models` for a basic Algolia search. The [TLS tests](../test_orm_search_query.py) check the outgoing JSON, credential selection, visibility and result ordering with synthetic records.
+Algolia, Typesense and Turbopuffer require a separate search key. Each request asks for IDs only. Unsupported clauses fail without sending a provider request. The [TLS tests](../test_orm_search_query.py) check the outgoing JSON, credential selection, visibility and result ordering with synthetic records.

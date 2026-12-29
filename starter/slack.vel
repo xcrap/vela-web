@@ -385,32 +385,42 @@ fn actionTime(value: string) -> bool {
     return dot > 0 && dot <= 20 && value.len > dot + 1 && value.len <= dot + 10
 }
 
+fn checkedChoice(kind: string, value: string) -> Result {
+    if kind == "button" && valid(value, 2000) { return success(value) }
+    if (kind == "static_select" || kind == "overflow") && valid(value, 150) { return success(value) }
+    if kind == "users_select" { return slackId(value, "UW") }
+    if kind == "conversations_select" { return slackId(value, "CGD") }
+    return failure("invalid Slack action")
+}
+
 fn choice(item: string, kind: string) -> Result {
-    if kind == "button" {
-        value = json.getString(item, "value")?
-        if valid(value, 2000) { return success(value) }
-    } else if kind == "static_select" || kind == "overflow" {
-        option = json.getString(json.raw(item, "selected_option")?, "value")?
-        if valid(option, 150) { return success(option) }
-    } else if kind == "users_select" {
-        return slackId(json.getString(item, "selected_user")?, "UW")
-    } else if kind == "conversations_select" {
-        return slackId(json.getString(item, "selected_conversation")?, "CGD")
+    if kind == "button" { return checkedChoice(kind, json.getString(item, "value")?) }
+    if kind == "static_select" || kind == "overflow" {
+        return checkedChoice(kind, json.getString(json.raw(item, "selected_option")?, "value")?)
+    }
+    if kind == "users_select" { return checkedChoice(kind, json.getString(item, "selected_user")?) }
+    if kind == "conversations_select" {
+        return checkedChoice(kind, json.getString(item, "selected_conversation")?)
     }
     return failure("invalid Slack action")
 }
 
 fn interaction() -> Result<Interaction> {
     doc = slackPayload()?
+    actions = json.raw(doc, "actions")?
+    item = json.select(actions, "", 0, false, false, true)?
+    extra = json.at(actions, 1)
+    if extra.ok { return failure("expected a single Slack action") }
+    return readAction(doc, item)
+}
+
+// Parse a projected item. Both entry points verify the active request first.
+fn readAction(doc: string, item: string) -> Result<Interaction> {
     if json.getString(doc, "type")? != "block_actions" { return failure("expected Slack block_actions") }
     app = slackId(json.getString(doc, "api_app_id")?, "A")?
     team = slackId(json.getString(json.raw(doc, "team")?, "id")?, "T")?
     channel = slackId(json.getString(json.raw(doc, "channel")?, "id")?, "CGD")?
     user = slackId(json.getString(json.raw(doc, "user")?, "id")?, "UW")?
-    actions = json.raw(doc, "actions")?
-    item = json.at(actions, 0)?
-    extra = json.at(actions, 1)
-    if extra.ok { return failure("expected a single Slack action") }
     kind = json.getString(item, "type")?
     name = json.getString(item, "action_id")?
     stamp = json.getString(item, "action_ts")?

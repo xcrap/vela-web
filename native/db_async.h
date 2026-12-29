@@ -48,3 +48,4 @@ vx_result VWDBSubmit(VWDBTask *task, uint64_t ms);
 - (void)receive:(NSDictionary *)response;
 @end
 int VWRunModelBatch(void);
+vx_result VWSubmitModelBatch(VWConnection *owner, NSArray *steps, BOOL single, uint64_t ms);

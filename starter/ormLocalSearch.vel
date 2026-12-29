@@ -1,0 +1,46 @@
+import orm
+import ormSearchProfile
+import ormSearchQuery
+import strings
+
+// Public: prepare a bounded SQL query for orm.select or ormAsync.select.
+// Use profile.columns as the projection. No index or provider is involved.
+fn databaseQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64) -> Result<orm.Query> {
+    if scope.number != 0 || scope.size != 0 || page == 0 || size == 0 || size > 100 ||
+        page - 1 > 1000000 / size {
+        return failure("Expected an unpaged scope and a bounded search page")
+    }
+    if words.len > 4096 || strings.trim(words)? == "" {
+        return failure("Expected nonblank search terms up to 4096 bytes")
+    }
+    for c in words {
+        if c == 0 { return failure("Invalid search terms") }
+    }
+    ormSearchProfile.settings(profile)?
+    order = scope.ordering
+    if order != "" {
+        sortable = dict()
+        ormSearchQuery.fields(profile.sortable, mut sortable)?
+        if order[0] != '+' && order[0] != '-' || !hasKey(sortable, slice(order, 1, order.len)?) {
+            return failure("Expected a sortable search field")
+        }
+    }
+    fields = dict()
+    ormSearchQuery.fields(profile.searchable, mut fields)?
+    // Keep all OR terms inside one group, so no match can bypass the scope.
+    matches = orm.table(scope.database, scope.model)
+    for i in 0..fields.len {
+        matches = orm.search(matches, keyAt(fields, i), words)
+    }
+    return success(orm.page(orm.group(scope, "any", matches), page, size))
+}
+
+// Public: read only the fields in the profile. Discard performs no I/O.
+fn models(engine: string, scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64) -> Result {
+    if engine == "discard" { return success("[]") }
+    if engine != "database" { return failure("Expected database or discard search") }
+    query = databaseQuery(scope, profile, words, page, size)?
+    return orm.select(query, profile.columns)
+}

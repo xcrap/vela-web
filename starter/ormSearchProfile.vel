@@ -19,6 +19,8 @@ struct Profile {
 extern fn ormSearchWatch(database: string, model: string, keys: string, fields: string,
     vectors: string, inputs: string, column: string, filtered: u64) -> Result
 
+extern fn ormSearchWatchBulk(database: string, model: string) -> Result
+
 fn list(names: string, projection: dict, includeId: bool) -> Result {
     selected = dict()
     ormSearchQuery.fields(names, mut selected)?
@@ -81,6 +83,12 @@ fn watchBoth(query: orm.Query, profile: Profile, index: ormSemantic.Index) -> Re
     vectors = ormSemantic.destination(query, index)?
     return ormSearchWatch(query.database, query.model, words, profile.columns,
         vectors, index.fields, index.column, filtered(query))
+}
+
+// Public: after registering the model, capture up to 100 matches per
+// filtered update, increment or delete. A larger match rolls the write back.
+fn watchBulk(database: string, model: string) -> Result {
+    return ormSearchWatchBulk(database, model)
 }
 
 // Public: remove this request's registration. Already staged rows survive.
