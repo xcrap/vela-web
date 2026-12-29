@@ -129,7 +129,7 @@ export VELA_REDIS_CLUSTER=redis-b.example.test:6380,redis-c.example.test:6380
 
 The installer uses [CLUSTER NODES](https://redis.io/docs/latest/commands/cluster-nodes/) and `CLUSTER MYID` to discover primaries, check their identities and verify a complete, stable slot map. It then loads the library on each primary. Give the deployment identity those permissions plus `FUNCTION LOAD`. Install before enabling workers and repeat after adding a primary. This operation is sequential. If one node fails, fix the error and rerun the install before resuming work.
 
-Each queue's eight base keys share the hash tag `{namespace:queue}`. [Stale cache entries and their counters](#stale-while-revalidate-request-memos-and-counters) use the same tag so one Redis function can claim a lease and enqueue work atomically. Spread independent queues across slots by choosing different names. Direct `services.redisPut` entries, coordination locks and counters, and broadcast streams route by their own keys. The CLI and native host follow at most four [Redis Cluster redirects](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) for the expected slot and configured nodes. Grant `ASKING` to runtime users for live slot moves. Workers can remember a moved slot. An `ASK` applies to one command on one connection.
+Each queue's eight base keys share the hash tag `{namespace:queue}`. [Stale cache entries and their counters](#stale-while-revalidate-request-memos-and-counters) and [Slack action receipts](#slack-interactions) use the same tag so one Redis function can update an entry and enqueue work atomically. Spread independent queues across slots by choosing different names. Direct `services.redisPut` entries, coordination locks and counters, and broadcast streams route by their own keys. The CLI and native host follow at most four [Redis Cluster redirects](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) for the expected slot and configured nodes. Grant `ASKING` to runtime users for live slot moves. Workers can remember a moved slot. An `ASK` applies to one command on one connection.
 
 If the seed is unreachable the driver can connect to another listed node before sending a command. A dropped reply leaves the result unknown. The driver reports an error without replaying the write. A slot split during migration can also interrupt a multi-key operation. Reconcile the job or workflow state before retrying. Sentinel discovery is unsupported. See the [three-node fixture](../test_redis_cluster.py) and [cross-volume tests](../test_services_distributed.py).
 
@@ -558,15 +558,33 @@ URL and the original message. Map `team` and `user` to a local account, load
 the record, then check current permissions before acting. Choose the job
 name in application code. Treat selections as input.
 
-`queueAction` uses the local SQLite queue. It rejects distributed drivers.
-The receipt and job commit together. For 601 seconds the same app, team,
-channel, user, action ID and action timestamp enqueue only once, even after
-the worker finishes. The next submission clears expired receipts. Jobs
-remain at-least-once, so make effects idempotent. The queue fake records
-attempts without storing receipts. [Loopback tests](../test_slack_actions.py)
-cover verification, menu choices, replay, worker dispatch and rollback.
-Workspace installation via OAuth and replies through response URLs are
-outside this helper.
+`queueAction` accepts the same app, team, channel, user, action ID and
+action timestamp only once per queue for 601 seconds. This covers the full
+five-minute clock tolerance in both directions. A repeat gets the same
+successful acknowledgment even after the job finishes or is cancelled.
+Job delivery remains at-least-once, so make effects idempotent.
+
+- **SQLite** is the default. The receipt and job commit together. The next
+  submission clears expired receipts.
+- **Redis 7+** shares receipts across HTTP hosts. Set `VELA_QUEUE_DRIVER=redis`
+  and use the same [namespace and queue](#workers-on-different-hosts) for
+  every producer and worker. Run `./vela web queue:install APP` after upgrading.
+  One `FCALL` enqueues the job and stores a receipt with its own expiration.
+  The runtime needs `GET` and `SET` on the receipt keys and `ZCARD` on the
+  ready set in addition to the queue's write permissions. The Redis call
+  has a two-second deadline. If the reply is lost, return an error so the
+  same interaction can be retried against the same queue.
+- **SQS** is unavailable for Slack actions. Standard queues have no send
+  deduplication and the five-minute FIFO window is shorter than the receipt
+  lifetime. Unsupported drivers and failed remote calls return errors
+  without writing local jobs.
+
+The queue fake records attempts without storing receipts.
+[Loopback tests](../test_slack_actions.py) cover verification, menu choices,
+replay, worker dispatch, SQLite rollback and remote errors. Set
+`VELA_TEST_REDIS_SERVER` to a TLS-enabled Redis executable to include the
+shared queue test. Workspace installation via OAuth and replies through
+response URLs are outside this helper.
 
 ### Telnyx SMS
 

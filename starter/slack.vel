@@ -240,7 +240,11 @@ fn queueAction(database: string, a: Interaction, job: string) -> Result {
         ",\"kind\":" + json.quote(a.kind) + ",\"action\":" + json.quote(a.action) +
         ",\"value\":" + json.quote(a.value) + ",\"timestamp\":" + json.quote(a.timestamp) + "}"
     if services.serviceFake("queue") == 1 { return services.serviceRecord("queue", job, receipt, data) }
-    if services.distributed() { return failure("Slack actions require the local SQLite queue") }
+    if services.distributed() {
+        status = services.queueCall("queue:slack", receipt, job, data, "")?
+        if status != "accepted" && status != "duplicate" { return failure("Slack job unconfirmed") }
+        return success("")
+    }
     // Cover the entire ±300 second signature window even for a fast worker.
     return sqlite.batch(database,
         "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS _vx_slack_actions(" +

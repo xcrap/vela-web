@@ -59,6 +59,7 @@ redis.register_function("vela_queue_v1", function(k, a)
     local now = tonumber(redis.call("TIME")[1])
     local op = a[1]
     if op:match("^cache:") then return cache(k, a, now) end
+    if op == "queue:slack" then return slackAction(k, a, now) end
     if #k ~= 8 then return problem("Expected Vela queue keys") end
     if op == "queue:pause" then redis.call("HSET", k[1], "paused", 1)
     elseif op == "queue:resume" then redis.call("HDEL", k[1], "paused")

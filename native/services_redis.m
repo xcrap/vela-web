@@ -13,6 +13,7 @@
 
 #define REDIS_LINE 384
 #define CACHE_BYTES (1024 * 1024)
+#define REDIS_TIMEOUT_MS 5000
 
 typedef struct {
     CURL *handle;
@@ -58,7 +59,7 @@ static int connect_cache(Redis *client, const char *host, unsigned port, int tls
            !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, left) &&
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) &&
            !curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) &&
-           !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
+           !curl_easy_setopt(curl, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2) &&
            (!ca || (!curl_easy_setopt(curl, CURLOPT_CAINFO, ca) &&
                     !curl_easy_setopt(curl, CURLOPT_CAPATH, NULL)));
     if (!configured) return 0;
@@ -162,7 +163,8 @@ static const char *exchange(Redis *client, size_t count, const char **args, cons
     return !count || request(client, line, count, args) ? NULL : "Redis I/O failed";
 }
 
-static vx_result redis_call(size_t count, const char **args, size_t limit, const VWRedisBatch *batch) {
+static vx_result redis_call(size_t count, const char **args, size_t limit, const VWRedisBatch *batch,
+                            unsigned timeout_ms) {
     if (!count || count > 128 || !args) return vx_error("invalid Redis arguments");
     for (size_t i = 0; i < count; ++i)
         if (!args[i] || strlen(args[i]) > CACHE_BYTES) return vx_error("invalid Redis argument");
@@ -192,7 +194,7 @@ static vx_result redis_call(size_t count, const char **args, size_t limit, const
         unsigned cached = redis_find(&peers, &last);
         if (cached < peers.count) node = cached;
     }
-    int64_t deadline = now_ms() + 5000;
+    int64_t deadline = now_ms() + timeout_ms;
     int asking = 0;
     for (unsigned redirects = 0; redirects < 5; ++redirects) {
         Redis client = {.deadline = deadline};
@@ -245,12 +247,12 @@ static vx_result redis_call(size_t count, const char **args, size_t limit, const
 }
 
 vx_result VWRedisCall(size_t count, const char **args) {
-    return redis_call(count, args, CACHE_BYTES, NULL);
+    return redis_call(count, args, CACHE_BYTES, NULL, REDIS_TIMEOUT_MS);
 }
 
 vx_result VWRedisRunBatch(const char *route, const VWRedisBatch *batch) {
     const char *args[] = {"EXISTS", route};
-    return redis_call(2, args, CACHE_BYTES, batch);
+    return redis_call(2, args, CACHE_BYTES, batch, REDIS_TIMEOUT_MS);
 }
 
 vx_result vx_ext_redisCommand(const char *op, const char *key, const char *value, uint64_t ttl) {
@@ -323,11 +325,13 @@ vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const c
         snprintf(keys[i], sizeof keys[i], "vela:{%s:%s}:%s", scope, queue, names[i]);
         args[i + 3] = keys[i];
     }
-    if (!strncmp(op, "cache:", 6)) {
-        if (!*a || vx_len(a) > 1024) return vx_error("invalid cache key");
+    int slack = !strcmp(op, "queue:slack");
+    if (slack || !strncmp(op, "cache:", 6)) {
+        if (!*a || vx_len(a) > 1024) return vx_error(slack ? "invalid Slack receipt" : "invalid cache key");
         int counter = !strcmp(op, "cache:add") || !strcmp(op, "cache:counter") || !strcmp(op, "cache:reset");
         char entry[1200];
-        snprintf(entry, sizeof entry, "vela:{%s:%s}:%s:%s", scope, queue, counter ? "tally" : "swr", a);
+        const char *kind = slack ? "slack" : counter ? "tally" : "swr";
+        snprintf(entry, sizeof entry, "vela:{%s:%s}:%s:%s", scope, queue, kind, a);
         const char *owner = (!strcmp(op, "cache:lookup") || !strcmp(op, "cache:flexible")) ? vx_ext_leaseOwner() : NULL;
         args[2] = "9";
         args[11] = entry;
@@ -336,9 +340,11 @@ vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const c
         args[14] = owner ? owner : b;
         args[15] = c;
         args[16] = d;
+        // Leave time in Slack's three-second callback window for the HTTP response.
+        if (slack) return redis_call(17, args, 9, NULL, 2000);
         // A stale cache read carries a status byte and optional 32-byte lease.
         size_t framing = !strcmp(op, "cache:lookup") ? 33 : 0;
-        vx_result reply = redis_call(17, args, CACHE_BYTES + framing, NULL);
+        vx_result reply = redis_call(17, args, CACHE_BYTES + framing, NULL, REDIS_TIMEOUT_MS);
         if (owner) vx_release(owner);
         return reply;
     }

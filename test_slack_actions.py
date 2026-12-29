@@ -1,4 +1,4 @@
-"""Signed Slack callbacks, local job handoff and worker-side block checks."""
+"""Signed Slack callbacks, replay-safe job handoff and worker-side block checks."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
@@ -16,11 +16,11 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from service import delivery, queue, slack
+from service import delivery, distributed, queue, redis, slack
 from test_auth import AuthHarness
 from test_notifications import Telnyx as JSONGateway
 from test_services import HERE, SCRATCH, fixture
-from test_services_production import certificates
+from test_services_production import certificates, secure_redis
 
 SECRET = "synthetic-slack-signing-secret-01"
 FORM = "application/x-www-form-urlencoded; charset=UTF-8"
@@ -29,6 +29,8 @@ ACTION = {"type": "button", "action_id": "review", "value": "Pico + São Miguel 
 PAYLOAD = {"type": "block_actions", "api_app_id": "A10", "team": {"id": "T10"},
            "user": {"id": "U11"}, "channel": {"id": "C12"}, "actions": [ACTION],
            "token": "private-token", "response_url": "https://example.invalid/private"}
+PROJECTED = {"app": "A10", "team": "T10", "channel": "C12", "user": "U11", "kind": "button",
+             "action": "review", "value": ACTION["value"], "timestamp": ACTION["action_ts"]}
 
 
 def form(payload):
@@ -164,9 +166,7 @@ class SlackActions(AuthHarness):
         body = form(PAYLOAD)
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(self.send, [body] * 4))
-        self.assertEqual(self.jobs(), [("reviewInvoice", {
-            "app": "A10", "team": "T10", "channel": "C12", "user": "U11", "kind": "button",
-            "action": "review", "value": ACTION["value"], "timestamp": ACTION["action_ts"]})])
+        self.assertEqual(self.jobs(), [("reviewInvoice", PROJECTED)])
         self.work()
         self.send(body)
         self.assertFalse(self.jobs())
@@ -187,6 +187,75 @@ class SlackActions(AuthHarness):
     def test_remote_driver_does_not_fall_back_to_local_jobs(self):
         self.start_worker({**self.environment(), "VELA_QUEUE_DRIVER": "redis"})
         self.send(form(PAYLOAD), 503)
+        self.assertFalse(self.jobs())
+
+    def redis_env(self, path, port):
+        return {**self.environment(), "VELA_QUEUE_DRIVER": "redis", "VELA_REDIS_NAMESPACE": "demo",
+                "VELA_QUEUE": "reviews", "VELA_REDIS_HOST": "127.0.0.1", "VELA_REDIS_PORT": str(port),
+                "VELA_REDIS_TLS": "1", "VELA_REDIS_CA": str(path / "ca.pem"),
+                "VELA_REDIS_PASSWORD": "only-this-test"}
+
+    def test_redis_requires_explicit_acknowledgment_without_implicit_retries(self):
+        from test_redis_cluster import Fault
+        with tempfile.TemporaryDirectory(dir=self.app) as path, fixture(Fault) as gateway:
+            gateway.context = certificates(Path(path))
+            self.start_worker(self.redis_env(Path(path), gateway.server_address[1]))
+            for reply, status in ((b"", 503), (b"+OK\r\n", 503), (b"$8\r\naccepted\r\n", 200),
+                                  (b"$9\r\nduplicate\r\n", 200)):
+                gateway.reply = reply
+                self.send(form(PAYLOAD), status)
+            self.assertEqual(gateway.commands, [b"AUTH", b"FCALL"] * 4)
+        self.assertFalse(self.jobs())
+
+    @unittest.skipUnless(os.getenv("VELA_TEST_REDIS_SERVER"), "set VELA_TEST_REDIS_SERVER for Redis 7+ TLS")
+    def test_redis_receipt_shared_across_workers_and_retained_after_completion(self):
+        body = form(PAYLOAD)
+        with tempfile.TemporaryDirectory(dir=self.app) as path:
+            home = Path(path)
+            certificates(home)
+            with secure_redis(home) as port, patch.dict(os.environ, self.redis_env(home, port), clear=True):
+                self.start_worker(dict(os.environ))
+                self.send(body, 503)  # Queue functions not installed yet.
+                redis.install()
+                prefix = redis.namespace()
+                receipt = prefix + "slack:A10:T10:C12:U11:review:" + ACTION["action_ts"]
+                redis.raw("SET", prefix + "ready", "wrong type")
+                self.send(body, 503)
+                self.assertEqual(redis.raw("EXISTS", prefix + "state", receipt), "0")
+                redis.raw("DEL", prefix + "ready")
+                with ThreadPoolExecutor(4) as pool:
+                    list(pool.map(self.send, [body] * 4))
+                self.assertEqual(json.loads(redis.call("queue:stats")), [{"state": "ready", "count": 1}])
+                self.assertTrue(0 < int(redis.raw("TTL", receipt)) <= 601)
+                job = json.loads(redis.raw("HGET", prefix + "state", "job:1"))
+                self.assertEqual((job["name"], json.loads(job["payload"])), ("reviewInvoice", PROJECTED))
+                with redirect_stdout(io.StringIO()):
+                    result = distributed.run_attempt(self.app, self.database, self.program, False)
+                self.assertEqual(result, (True, False))
+                self.assertEqual(self.db.execute("SELECT message FROM _vx_notifications").fetchall(),
+                                 [(ACTION["value"],)])
+                self.start_worker(dict(os.environ))
+                self.send(body)
+                self.assertEqual(redis.call("queue:reserve"), "")
+                self.start_worker({**os.environ, "VELA_QUEUE": "other"})
+                self.send(body)
+                with patch.dict(os.environ, VELA_QUEUE="other"):
+                    self.assertTrue(redis.call("queue:reserve"))
+                self.assertEqual(redis.call("queue:reserve"), "")
+        self.assertFalse(self.jobs())
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='_vx_slack_actions'").fetchone())
+
+    def test_sqs_cannot_cover_the_replay_window(self):
+        from test_sqs import CONFIG
+        with tempfile.TemporaryDirectory(dir=self.app) as path, fixture(JSONGateway) as gateway:
+            gateway.context = certificates(Path(path))
+            gateway.status, gateway.reply = 200, '{"MessageId":"unexpected"}'
+            url = f"https://127.0.0.1:{gateway.server_address[1]}/123456789012/actions"
+            for suffix in ("", ".fifo"):
+                self.start_worker({**self.environment(), **CONFIG, "VELA_SQS_QUEUE_URL": url + suffix,
+                                   "VELA_SQS_GROUP_ID": "reviews", "VELA_SQS_CA": str(Path(path) / "ca.pem")})
+                self.send(form(PAYLOAD), 503)
+            self.assertFalse(gateway.commands)
         self.assertFalse(self.jobs())
 
     def test_menus_use_only_the_selection(self):

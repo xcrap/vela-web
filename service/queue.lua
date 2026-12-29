@@ -61,6 +61,30 @@ local function releaseUnique(state, job)
     end
 end
 
+-- A pending-job key is released on completion. Keep the Slack receipt for
+-- the whole signature window, independent of job retries and cancellation.
+local function slackAction(k, a, now)
+    local receipt, name, payload = a[2], a[3], a[4]
+    local entry = k[9]
+    if #k ~= 9 or not receipt or #receipt > 546 or not receipt:match("^[%w._:-]+$") or
+       entry ~= k[1]:sub(1, -6) .. "slack:" .. receipt or
+       not name or not payload or not validJob(name, payload) then return problem("Invalid Slack job") end
+    local prior = redis.call("GET", entry)
+    if prior == "accepted" then return "duplicate" end
+    if prior then return problem("Invalid Slack receipt") end
+    -- Redis functions isolate concurrent calls but do not roll back errors.
+    -- Check the ready set's type and write permissions before inserting.
+    redis.call("ZCARD", k[2])
+    if not redis.acl_check_cmd("HSET", k[1], "job:0", "") or
+       not redis.acl_check_cmd("ZADD", k[2], "0", "0") or
+       not redis.acl_check_cmd("SET", entry, "accepted", "EX", "601") then
+        return problem("Slack queue permissions required")
+    end
+    insert(k, now, name, payload, 0, "")
+    redis.call("SET", entry, "accepted", "EX", 601)
+    return "accepted"
+end
+
 local settleBatch
 
 local function finish(k, now, job, message)
