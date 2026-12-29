@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -50,6 +51,10 @@ def cluster(root):
                        "--cluster-enabled", "yes", "--cluster-port", busport, "--tls-cluster", "yes",
                        "--cluster-announce-ip", "127.0.0.1", "--cluster-node-timeout", "3000",
                        "--save", "", "--dir", home, "--logfile", log]
+            if sys.platform == "darwin":
+                # Apple's libcurl with LibreSSL 3.3.6 fails the TLS 1.3 handshake
+                # when Redis requests an optional client certificate.
+                command.extend(["--tls-protocols", "TLSv1.2"])
             client.close()
             bus.close()
             server = subprocess.Popen(command, cwd=home, env={"HOME": str(home), "TMPDIR": str(home)})
