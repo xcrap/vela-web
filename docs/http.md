@@ -28,6 +28,64 @@ Production preference cookies use authenticated encryption and require libsodium
 
 Use [OpenAPI](development.md#openapi) to enumerate the running application's HTTP routes. For scoped model binding, pass a query to `orm.bind` as in [controller.show](../starter/controller.vel). The handler decides which ID formats and scopes are appropriate.
 
+## Choose a response format
+
+Use `web.negotiate` when one URL can serve an HTML page or a JSON representation. Escape dynamic HTML and quote JSON values independently.
+
+```vela
+fn show(title: string) -> web.Response {
+    markup = "<h1>" + escapeHtml(title) + "</h1>"
+    document = "{\"title\":" + json.quote(title) + "}"
+    return web.negotiate(200, markup, document)
+}
+```
+
+With no `Accept` header this serves HTML. A client asking for `application/json` receives JSON. If neither format is acceptable, the response is 406. The helper adds `Accept` to `Vary` while preserving existing fields.
+
+For expensive renders, call `web.prefers("text/html, application/json")` first and render just the chosen type. It returns the lowercase type or an empty string. Pass up to 16 concrete media types. The [parser](../starter/accept.vel) respects quality weights, wildcards, UTF-8 charset parameters and repeated Accept lines. The most specific matching range supplies each type's weight. Client order breaks ties, followed by offer order. A zero weight excludes that type.
+
+`web.accepts("text/csv")` checks a single offer. `web.wantsJson()` checks whether the client's highest-weight type is JSON, including a vendor type ending in `+json`. Use `web.prefetch()` to skip page-view counters for a browser preload signaled by `Purpose` or `Sec-Purpose`.
+
+## Read submitted fields
+
+`web.input(request)` and `web.queryFields()` return separate JSON objects as `Result` values. A query parameter cannot supply a missing body field. `web.rawBody()?` returns the exact UTF-8 bytes of a JSON or URL-encoded body as a string, including whitespace and original escape sequences. It returns an empty string for an absent body. Use the upload API for multipart bodies, which may contain binary data.
+
+In forms and query strings, `author[city]` becomes a nested object and `items[0][sku]` introduces a list. Repeating `tags[]=a&tags[]=b` produces `{"tags":["a","b"]}` in wire order. The listener assigns explicit indices before building the flat `request.body` or serving `web.query("tags[0]")`. This also works for multipart fields. Read repeated uploads named `docs[]` with `storage.save(owner, "docs[0]")`, then `"docs[1]"` and so on.
+
+Use terminal `[]` for repeated values or explicit, consecutive indices starting at zero for records. Mixing the two styles, repeating an ordinary scalar name, or mixing text and files within one repeated field returns 400. The [decoder](../starter/input.vel) rejects mixed object and list keys, collisions such as `author` alongside `author[city]`, gaps and more than 16 bracket segments. The listener allows 100 URL-encoded fields, 100 query fields and 32 multipart parts.
+
+To normalize before validation, call `middleware.normalize(request)` once and use the returned request's body. This opt-in step expands form fields, trims string values recursively and turns empty strings into JSON null. It preserves whitespace in `password`, `password_confirmation` and `current_password`. Keys, numbers and booleans keep their values. To normalize query fields separately, call `input.normalize(web.queryFields()?)?` in a function returning `Result`.
+
+```vela
+cleaned = middleware.normalize(request)
+if !cleaned.ok { return web.error(422, cleaned.error) }
+submitted = cleaned.value
+form = forms.start(submitted.body)
+form = forms.field(form, "items.*.sku", "required|string")
+```
+
+See the [request tests](../test_route_input.py) for real HTTP examples.
+
+## Send stored attachments
+
+From a request handler, send a private upload to the [configured HTTPS client](services.md#outgoing-https-and-ai). Derive `owner` from the authorized account and choose the destination and file metadata in application code. The key comes from `storage.save`.
+
+```vela
+response = httpClient.attach("/documents", owner, key, "document",
+    "report.pdf", "application/pdf", "{\"caption\":\"Monthly report\"}")?
+return httpClient.requireSuccess(response)
+```
+
+For several files, create their descriptors with `httpClient.attachment`, then pass a JSON array to `httpClient.multipart`. The client sends each file in array order. All files come from the same owner's upload directory.
+
+```vela
+report = httpClient.attachment(reportKey, "report", "report.pdf", "application/pdf")
+chart = httpClient.attachment(chartKey, "chart", "chart.png", "image/png")
+return httpClient.multipart("/reports", owner, "{}", "[" + report + "," + chart + "]")
+```
+
+The client sends a POST with a ten-second timeout. Supply up to 32 text fields as a JSON object and one to eight files. The encoded body including multipart framing must fit in 1 MiB. Field names accept letters, digits, dot, underscore and hyphen. Choose an ASCII filename beginning with a letter or digit and a bare media type. Filesystem paths, symlinks, overlapping text and file names and nested multipart types are rejected. [HTTP fakes](../test_services_http.py) record file field names and byte counts only.
+
 ## Short routes
 
 Use [routes.vel](../starter/routes.vel) to group methods that share the same action, redirect local paths or render a page directly.
@@ -123,13 +181,21 @@ if checked.status != 0 { return checked }
 
 | Check | Rules |
 | --- | --- |
-| Presence | `required`, `sometimes`, `nullable`, `present`, `missing`, `prohibited`, `required_if:mode,ship`, `required_unless`, `required_with`, `required_without`, `prohibited_if` |
-| Types and size | `string`, `object`, `array`, `distinct`, `integer`, `numeric`, `boolean`, `accepted`, `digits:6`, `min`, `max`, `between`, `max_bytes` |
-| Format | `line`, `email`, `url`, `uuid`, `ip`, `json`, `alpha`, `alpha_num`, `date`, `before`, `after`, `starts_with`, `ends_with` |
-| Comparison | `in`, `not_in`, `same`, `different`, `confirmed`, `password` |
+| Presence | `required`, `filled`, `sometimes`, `nullable`, `present`, `missing`, `prohibited`, `prohibits:a,b`, `accepted`, `declined` |
+| Conditional presence | `required_if:mode,ship,mail`, `required_unless`, `required_with:a,b`, `required_with_all`, `required_without`, `required_without_all`, `required_if_accepted:terms`, `required_if_declined`, `present_if`, `present_unless`, `missing_if`, `missing_unless`, `prohibited_if`, `prohibited_unless`, `prohibited_if_accepted`, `accepted_if`, `declined_if` |
+| Exclusion | `exclude`, `exclude_if:mode,pickup`, `exclude_unless`, `exclude_with`, `exclude_without` |
+| Types and size | `string`, `object`, `array`, `distinct`, `integer`, `numeric`, `decimal:0,2`, `boolean`, `digits:6`, `digits_between:4,8`, `min_digits`, `max_digits`, `min`, `max`, `between`, `size`, `multiple_of:0.25`, `max_bytes` |
+| Comparison | `gt:field`, `gte:1`, `lt`, `lte`, `in`, `not_in`, `same`, `different`, `confirmed` |
+| Format | `line`, `email`, `url`, `uuid`, `ip`, `json`, `alpha`, `alpha_num`, `starts_with:a,b`, `ends_with` |
+| Dates | `date`, `date_format:Y-m-d H:i`, `before`, `after`, `before_or_equal`, `after_or_equal`, `date_equals` |
+| Passwords | `password`, `password:12,letters,mixed,numbers,symbols` |
 | Files and processing | `file`, `extensions:png,jpg`, `trim`, `upper`, `lower`, `bail` |
 
-Use ISO calendar dates such as `2026-12-27`. Length checks count Unicode scalar values for strings, elements for lists and numeric values with `integer` or `numeric`. File extensions are only a client-supplied label. `forms.record(scopedQuery, true)` checks that a record exists. Pass `false` to require its absence. Keep the corresponding database constraint to prevent competing inserts.
+Use ISO calendar dates such as `2026-12-27`. A date rule takes a literal date, `today`, `tomorrow`, `yesterday` (UTC) or another field. `date_format` accepts `Y`, `m`, `d`, `H`, `i` and `s` with `-`, `/`, `:`, `.`, space and `T` separators. Length checks count Unicode scalar values for strings, elements for lists and numeric values with `integer`, `numeric` or `decimal`. `gt`, `gte`, `lt` and `lte` compare a number with a literal or another field of the same type. Conditional values match text, numbers, `null` and booleans as `true`/`false` or `1`/`0`. Inside a wildcard, `*` in a referenced field means the same index, as in `required_with:guests.*.email`.
+
+Missing fields skip every rule except presence rules, including `accepted` and `declined`. `bail` stops at the first failure of its field. An excluded field is neither checked nor copied into values. On a wildcard field, `distinct` rejects values repeated across siblings. On an array it rejects repeated elements. Add `strict` to compare types or `ignore_case` for strings. `password` requires 15 Unicode characters and at most 1,024 bytes. A number of 8 to 1,024 sets another minimum. `mixed` needs upper and lowercase letters and `symbols` needs punctuation, a symbol or a space. A schema with an unknown rule, missing argument or unsupported option returns 500.
+
+Each failure defaults to `field failed rule`. Use `forms.message(form, "required", "Please fill in :attribute.")` to replace it for one rule, or a key such as `contacts.*.email.email` or `contacts.0.email.email` for one field. `:attribute` is the path. `:other`, `:value`, `:date`, `:size`, `:digits` and `:min` are the first argument, `:max` is the last and `:values` lists them all. Messages never include the submitted value. There is no `regex` rule, because its pattern conflicts with the `|` and `,` separators. File extensions are only a client-supplied label. `forms.record(scopedQuery, true)` checks that a record exists. Pass `false` to require its absence. Keep the corresponding database constraint to prevent competing inserts.
 
 Send `Precognition: true` to `POST /api/notes` or `POST /notes` for validation without saving. `Precognition-Validate-Only: title` selects fields. Successful preflight returns 204 with `Precognition-Success: true`. Middleware still checks authentication and CSRF. To add more endpoints, explicitly allow them in middleware and return the validation response before doing any work.
 
@@ -202,11 +268,21 @@ Use `channels.toOthers("notes", "note.updated", data)` to exclude the tab that m
 
 Client events are off by default. To let a subscribed client send a typing indicator, set `VELA_PUSHER_CLIENT_EVENTS=1` on the server. An Echo client can then call `channel.whisper("typing", {active: true})` on a private or presence channel. The server verifies the subscription and forwards the `client-typing` event to other sockets on that channel. For presence events it supplies the signed member ID. Treat the payload as untrusted. A public subscription cannot send a whisper.
 
-Each socket has up to 16 channel subscriptions and 20 incoming application frames per second. At most 10 of those frames can publish client events in any one-second window. Event data is limited to 10 KiB. Use a WebSocket transport with TLS in production. Encrypted-channel payloads and polling fallback are unsupported.
+Each socket has up to 16 channel subscriptions and 20 incoming application frames per second. At most 10 of those frames can publish client events in any one-second window. Event data is limited to 10 KiB. Use a WebSocket transport with TLS in production. Polling fallback is unsupported.
+
+### Encrypted channels
+
+The [Pusher encrypted-channel protocol](https://pusher.com/docs/channels/using_channels/encrypted-channels/) is opt-in. Set `VELA_PUSHER_ENCRYPTED_CHANNELS=1` for the primary app or `"encrypted_channels":true` for an entry in `VELA_PUSHER_APPS`. Restart each listener with the same configuration. An encrypted channel has a nonempty name after `private-encrypted-`. Client events are always disabled on these channels.
+
+Your application authorizes each subscription over HTTPS. Check the user and channel, then use `channels.channelsSignFor(appKey, socketId, room, memberId)?` for the private signature. Your application or Pusher SDK supplies the per-channel `shared_secret` to the authorized client in that HTTPS response. The [encrypted Pusher client](https://github.com/pusher/pusher-js/blob/master/src/core/channels/encrypted_channel.ts) consumes that secret locally and sends only the channel and signature to the WebSocket server. The starter's `/broadcasting/auth` route retains its original allowlist. Keep encryption keys separate from signing credentials and out of events, logs and Redis.
+
+Use an encryption-capable Pusher SDK to publish a sealed event. You can also forward an already sealed JSON string with `channels.send("private-encrypted-vault", "updated", envelope)?`. The string must contain exactly two standard base64 fields, `nonce` for the 24-byte nonce and `ciphertext` for at least 16 bytes of SecretBox output. The entire envelope must fit in 10 KiB. Each encrypted event targets one channel. A batch can include separate, independently sealed events.
+
+The relay checks the frame structure and preserves the payload. Clients verify authenticity and decrypt. Channel names, event names and delivery metadata remain visible to the relay. The [integration tests](../test_pusher.py) exercise signed subscriptions, tenant separation and delivery across two Redis-backed listeners.
 
 ### Separate applications
 
-Give the primary app a `VELA_PUSHER_APP_ID` to enable the [signed HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/). Configure additional keys in `VELA_PUSHER_APPS` as a JSON object. Each key maps to an object with a string `id`, a random `secret` of at least 32 bytes and an optional `client_events` boolean. IDs and keys each use 1–64 letters, digits, hyphens or underscores. The listener rejects duplicate keys, IDs or secrets and accepts up to 16 apps including the primary one. Keep secrets in server configuration and restart the listener after changing them.
+Give the primary app a `VELA_PUSHER_APP_ID` to enable the [signed HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/). Configure additional keys in `VELA_PUSHER_APPS` as a JSON object. Each key maps to an object with a string `id`, a random `secret` of at least 32 bytes and optional `client_events` and `encrypted_channels` booleans. IDs and keys each use 1–64 letters, digits, hyphens or underscores. The listener rejects duplicate keys, IDs or secrets and accepts up to 16 apps including the primary one. Keep secrets in server configuration and restart the listener after changing them.
 
 Subscriptions, presence, user identities and publishing are scoped to one app. Select the key using server-side authorization policy. For example, inside a route that has already checked access to the support app, use `channels.authorizeFor(request, "support")`. Publish with `channels.sendTo("support", "private-team", "ticket.closed", data, "")`. The final argument can hold a socket ID to exclude. An empty first argument selects the primary app.
 
@@ -238,4 +314,4 @@ The HTTP body limit of 16 KiB also applies to batches. A transport failure can l
 
 ## Limits
 
-The [HTTP adapter](../native/request.m) uses one request per connection. The development listener accepts a local Host. The private listener requires the configured HTTPS host and proxy protocol. Both check Origin when supplied and close the connection after each ordinary response. It bounds header and body reads to five seconds total. Request targets can use up to 2,048 bytes. Headers and ordinary JSON or URL-encoded bodies can each use up to 16 KiB. Multipart bodies can use up to 2 MiB including boundaries and up to 32 parts. The host rejects duplicate input keys, malformed UTF-8, chunked requests and compressed request bodies. There are up to 32 simultaneous connections, including at most 16 WebSocket subscribers. A worker handles one request at a time. The supervisor enforces a separate [handler deadline](deployment.md#worker-lifecycle).
+The [HTTP adapter](../native/request.m) uses one request per connection. The development listener accepts a local Host. The private listener requires the configured HTTPS host and proxy protocol. Both check Origin when supplied and close the connection after each ordinary response. It bounds header and body reads to five seconds total. Request targets can use up to 2,048 bytes. Headers and ordinary JSON or URL-encoded bodies can each use up to 16 KiB. Multipart bodies can use up to 2 MiB including boundaries and up to 32 parts. The host rejects duplicate JSON keys, repeated scalar fields, malformed UTF-8, chunked requests and compressed request bodies. There are up to 32 simultaneous connections, including at most 16 WebSocket subscribers. A worker handles one request at a time. The supervisor enforces a separate [handler deadline](deployment.md#worker-lifecycle).

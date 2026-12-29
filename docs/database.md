@@ -136,12 +136,16 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | Operation | Behavior |
 | --- | --- |
 | `where(q, key, value)`, `whereNull(q, key)`, `whereNotNull(q, key)` | Add an equality or SQL NULL condition. Successive conditions use AND. |
-| `whereBetween(q, key, low, high)` | Add two bound comparisons including both endpoints. |
+| `whereCompare(q, key, op, value)` | Compare against a bound value with `=`, `<>`, `<`, `>`, `<=`, `>=`, `LIKE` or `NOT LIKE`. |
+| `whereColumn(q, key, op, other)` | Compare two columns of the same table with one of the six non-pattern operators. |
+| `whereBetween(q, key, low, high)`, `whereNotBetween(q, key, low, high)` | Include both endpoints in the range. Each range is one condition in an OR group. |
 | `when(q, enabled, scope)` | Apply a checked query callback when enabled. Otherwise keep the input query. |
+| `scope(q, callback)`, `whereAny(q, callback)`, `whereNot(q, callback)` | Append a group using AND, OR or the negation of the whole AND group. |
 | `whereIn(q, key, "[1,2]")` | Bind each item in a JSON array of non-null scalars. An empty array matches no rows. |
+| `whereNotIn(q, key, "[1,2]")` | Exclude a nonempty array. An empty exclusion list fails to avoid an accidental unfiltered write. |
+| `whereInQuery(q, key, inner, column)` | Match against a single column of an unordered, unpaged query on the same connection. |
 | `search(q, key, text)` | Literal substring search with escaped LIKE wildcards. |
 | `fullText(q, key, words)` | Database-native token search on a column with a `fulltext` migration. |
-| `filter(q, compare(key, op, value))` | Accepts `=`, `<>`, `<`, `>`, `<=`, `>=` and `LIKE`. |
 | `orderBy(q, key, descending)`, `page(q, number, size)` | Default order is ascending ID. Pages start at 1 and default to 100 rows, maximum 1,000. |
 | `all(q)`, `select(q, "id, title")` | JSON array of records, with all columns or a chosen subset. |
 | `first(q)`, `find(db, table, id)` | One JSON record or the literal `null` on a miss. |
@@ -156,6 +160,69 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | `schema(db, ddl)` | One trusted `CREATE TABLE` statement. |
 
 All terminal operations return a text `Result`. Propagate failures with `?` or inspect `.ok`, `.error` and `.value`. Supply writes as JSON objects with up to 64 scalar fields. Use JSON numbers, strings and null for portable data. SQL comparisons, numeric conversion and text collation follow the selected engine. The builder checks identifiers and values at runtime.
+
+### Reuse filters without losing the outer scope
+
+This query selects a team's entries that exceeded their goal and either scored 10–20 or match a requested category. The category alone cannot select another team's entries.
+
+```vela
+import orm
+
+fn winning(q: orm.Query) -> orm.Query {
+    return orm.whereColumn(q, "score", ">", "goal")
+}
+
+fn shortlist(db: string, teamId: string, kind: string) -> Result {
+    team = orm.where(orm.table(db, "entries"), "team_id", teamId)
+    choices = orm.whereAny(orm.scope(team, winning), fn[kind](q) {
+        return orm.where(orm.whereBetween(q, "score", "10", "20"), "kind", kind)
+    })
+    return orm.pluck(choices, "id")
+}
+```
+
+Each group callback starts with a fresh query for the same model. Return at least one predicate. Switching model or database, ordering and pagination inside a group fail at execution. The caller's filters, order and page remain intact. Use `whereNot(q, winning)` to exclude winners. SQL comparisons against null remain unknown, including under negation. Include a separate `whereNull` branch to match them.
+
+To select teams that have a winning entry, pass `orm.scope(orm.table(db, "entries"), winning)` as the inner query to `orm.whereInQuery(teams, "id", inner, "team_id")`. This compiles to a single SQL statement with bound values. Groups and subqueries share a budget of eight levels, 64 conditions including group nodes and 128 bound values per statement. Apply authorization filters to each query in your application.
+
+### Group and filter totals
+
+Use `groupBy` for one or more comma-separated columns. Each result contains those keys and an `aggregate` field. The following returns up to 25 teams with at least three scored entries, highest count first.
+
+```vela
+import orm
+
+fn busiestTeams(db: string) -> Result {
+    entries = orm.whereNotNull(orm.table(db, "entries"), "score")
+    ranked = orm.page(orm.orderBy(entries, "aggregate", true), 1, 25)
+    teams = orm.having(orm.groupBy("team_id"), ">=", "3")
+    return orm.groupCount(ranked, teams)
+}
+```
+
+`groupCount(q, group)` counts rows. `groupSum(q, group, column)`, `groupAvg`, `groupMin` and `groupMax` operate on a single column. For example, `orm.groupSum(entries, orm.groupBy("team_id, kind"), "score")?` sums scores for each team and category. Exact decimals may arrive as strings.
+
+Query predicates run before grouping. `having(group, op, threshold)` compares a numeric aggregate with a bound decimal using `=`, `<>`, `<`, `>`, `<=` or `>=`. Use a signed decimal string with at most 19 integer and eight fractional digits. Up to eight calls combine with AND. The default order follows the group keys, which also break ties after explicit ordering. Reserve the output name `aggregate`.
+
+### Join or combine two filtered queries
+
+Apply the required filters separately to each input. A left join keeps teams without a matching blue entry and returns null for their entry columns.
+
+```vela
+import orm
+
+fn teamsWithBlueEntries(db: string) -> Result {
+    teams = orm.table(db, "teams")
+    blue = orm.where(orm.table(db, "entries"), "kind", "blue")
+    return orm.leftJoin(teams, blue, "id", "team_id", "id", "id AS entry_id, score")
+}
+```
+
+`join` has the same signature and returns matching pairs only. Both forms use an equality join on the specified keys. List columns for each input separately. Use `column AS name` to avoid duplicate output fields. The two tables' IDs determine the default ordering and break ties.
+
+`orm.union(first, second, "id, kind")?` selects the named columns from each query and removes duplicate rows. Use `unionAll` to preserve duplicates. Supply the same column names with compatible types on both tables. Selected columns determine the default ordering.
+
+Apply `orderBy` and `page` to the first query to order and page the combined result. Choose a selected output name for ordering. Both inputs must use the same database. All these grouped and combined queries accept up to 64 distinct output names and 128 bindings. Pages default to 100 rows and allow at most 1,000.
 
 ### Find or write one record
 
@@ -486,9 +553,12 @@ For up to 127 essays this takes at most four queries. The approval filter occupi
 
 | Helper | Result |
 | --- | --- |
-| `matching(relation, column, value)` | Add a bound equality condition on the related table. Up to eight filters combine with AND. |
+| `matching(relation, column, value)`, `matchingCompare(relation, column, op, value)` | Add an equality test or another `whereCompare` operator on the related table. Up to eight related and pivot filters combine with AND. |
 | `columns(relation, names)` | Read only the chosen fields. Supply 1–64 comma-separated identifiers and include the keys needed for nested lookups. |
 | `latestChild(table, foreignKey)` | One matching child with the largest ID, or `null`. |
+| `orderRelated(relation, column, descending)` | Sort a collection by a related column. Nulls come last and ascending ID breaks ties. |
+| `takeRelated(relation, size)` | Keep 1–1,000 matches per parent. A parent with no matches gets an empty array. |
+| `ofMany(relation, column, descending)` | Choose one record per parent by the same sort rules. A parent with no matches gets `null`. |
 | `through("reviews", "essays", "writer_id", "essay_id")` | All reviews for a writer via `essays.writer_id` and `reviews.essay_id`. Intermediate rows stay out of the result. |
 | `oneThrough(...)` | The lowest-ID match on the same joined path. |
 | `counted(relation)` | Group a collection by parent and return an integer, including zero for missing matches. The default field ends in `_count`. Counts cannot have nested children or a projection. |
@@ -497,9 +567,11 @@ For up to 127 essays this takes at most four queries. The approval filter occupi
 
 For example, `orm.eager(writers, orm.withSum(essays, "rating"))?` loads totals without fetching every essay. Use `orm.load` for additional aggregates or `orm.named` for a custom result key. Empty groups and all-null measures yield zero for sums and null for averages and extremes. Exact decimals may be strings. Aggregates accept related filters and reject projections and nested children.
 
-Use explicit projections before returning data to clients. An unrestricted load reads every column. Use `orm.select` followed by `orm.load` to project the root records. Choose all table and column names in application code. The loader reserves `__vw_owner` internally on joins and projections. A relationship may not overwrite a parent field or a sibling branch. Link writes accept plain pivot descriptors only.
+For each writer's two highest-rated essays, use `orm.takeRelated(orm.orderRelated(essays, "rating", true), 2)`. For one best essay, use `orm.ofMany(essays, "rating", true)`. The database ranks each writer's matching rows before the graph budget is applied. These operations and single-child selection require SQL window functions. Apply one ordering and one limit to a collection. Omit ordering and limits when computing aggregates or filtering parents with `whereHas` or `whereCount`.
 
-Each call accepts at most 128 root records, five relationship levels, 16 branches, 1,000 fetched or expanded rows in each branch and 4,096 expanded rows across the graph. Single-record branches still enforce the fetched-row limit. Batches hold up to 128 bound parameters including filters. Larger levels split into batches. A limit violation returns a failure so the application can request a narrower page.
+Use explicit projections before returning data to clients. An unrestricted load reads every column. Use `orm.select` followed by `orm.load` to project the root records. Choose all table and column names in application code. The loader reserves the `__vw_` prefix for hidden join, rank and pivot columns. A relationship may not overwrite a parent field or a sibling branch. Link writes accept plain pivot descriptors only.
+
+Each call accepts at most 128 root records, five relationship levels, 16 branches, 1,000 fetched or expanded rows in each branch and 4,096 expanded rows across the graph. Batches hold up to 128 bound parameters including filters. Larger levels split into batches. A limit violation returns a failure so the application can request a narrower page.
 
 ### Polymorphic relationships
 
@@ -563,6 +635,34 @@ fn setTopics(db: string, writerId: string, topicIds: string) -> Result {
 ```
 
 Authorize the owner and target keys before making changes. Pass a JSON array of distinct positive integer keys, for example `[1,3]`. `attach` adds missing links, `detach` removes listed links, `toggle` flips membership and `sync` replaces the set. Syncing an empty array removes all the owner's links. Each returns a JSON object with `attached` and `detached` arrays. The operation locks the owner inside a transaction, preserves unchanged pivot rows and supports up to 128 links per owner. Use `related(writer)` to read one owner's topics or `eager(writers, topics)` for a page.
+
+### Pivot attributes and polymorphic links
+
+Suppose `writer_topic` also has a `state` column and an integer `priority`. Select the public attributes explicitly. Each topic includes a `pivot` object with those fields.
+
+```vela
+import orm
+
+fn featured(db: string, writerId: string) -> Result {
+    topics = orm.manyToMany("topics", "writer_topic", "writer_id", "topic_id")
+    active = orm.wherePivot(topics, "state", "active")
+    sorted = orm.orderByPivot(active, "priority", true)
+    details = orm.withPivot(orm.columns(sorted, "id, title"), "priority, state")
+    return orm.related(orm.link(db, "writers", writerId, details))
+}
+```
+
+`wherePivot` also applies to relationship counts and parent filters. Use the plain `topics` descriptor to build the link for writes. Supply a nonempty JSON object of scalar attributes and allow only application-approved columns. The link's two keys and any type discriminator are reserved.
+
+| Operation | Effect |
+| --- | --- |
+| `attachWithPivot(link, keys, fields)` | Set the attributes only on newly attached links. |
+| `syncWithPivot(link, keys, fields)` | Replace membership and apply the attributes to new and retained links. |
+| `updatePivot(link, key, fields)` | Update one existing link by its related ID and return the driver's affected-row count. A missing link fails. |
+
+The first two operations return the same membership changes as `attach` and `sync`. Membership and attribute changes commit together. For example, `orm.updatePivot(writer, "3", "{\"priority\":5}")?` updates the writer's link to topic 3.
+
+To share topics across essays and videos, give `topic_links` a composite primary key of `subject_type`, `subject_id` and `topic_id`. Use `orm.morphToMany("topics", "topic_links", "subject", "topic_id", "essay")` from essays and `orm.morphedByMany("essays", "topic_links", "subject", "topic_id", "essay")` from topics. Both directions constrain reads and writes by the declared type, including sync and detach. Choose stable application-defined aliases that are distinct under the column's database collation.
 
 ## Model events
 
@@ -634,7 +734,7 @@ fn library(db: string, seed: u64) -> Result {
 
 `python3 packages/vela-web/test_orm_blueprint.py -v` checks invalid schema definitions and a detached release with its own storage directory. `python3 packages/vela-web/test_orm_search.py -v` exercises the external search adapter against an isolated loopback fixture with synthetic keys and a temporary HTTPS certificate. `python3 packages/vela-web/test_orm_search_hosted.py -v` checks the Algolia and Typesense adapters against a local TLS fixture, including untrusted certificates, hostname mismatches and key separation. Neither requires a live search provider.
 
-Run `python3 packages/vela-web/test_orm.py` for SQLite, including [query and relationship checks](../test_orm_query.py), [transaction and batch callbacks](../test_orm_callbacks.py), and the checks for missing or local URLs during server setup. Set `VELA_WEB_TEST_SERVERS=1` to include disposable PostgreSQL and MariaDB clusters. Run as an unprivileged user. The tests use new private data directories under `.build` and Unix sockets with TCP disabled. They ignore your application database URL.
+Run `python3 packages/vela-web/test_orm.py` for SQLite, including [query and relationship checks](../test_orm_query.py), [scopes, per-parent limits and pivot writes](../test_orm_scopes.py), [transaction and batch callbacks](../test_orm_callbacks.py), and the checks for missing or local URLs during server setup. Set `VELA_WEB_TEST_SERVERS=1` to include disposable PostgreSQL and MariaDB clusters. Run as an unprivileged user. The tests use new private data directories under `.build` and Unix sockets with TCP disabled. They ignore your application database URL.
 
 On Debian ARM64, provide the server tools from `postgresql`, `mariadb-server` and `mariadb-client` in the test environment. The runner selects the highest installed PostgreSQL version under `/usr/lib/postgresql`. Set `VELA_TEST_PGBIN` to choose another directory containing `initdb`, `postgres` and `pg_isready`. The MariaDB fixture expects `/usr/bin/mariadb-install-db`, `/usr/bin/mariadb` and `/usr/sbin/mariadbd`.
 

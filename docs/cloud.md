@@ -1,4 +1,4 @@
-# Private S3-compatible file storage
+# Local and S3-compatible storage
 
 The [cloud module](../starter/cloud.vel) supports private objects and multipart uploads with a path-style S3 API. Configure a pre-existing bucket, keep it private and grant the app only the permissions it needs. Each request is synchronous and signed with AWS Signature Version 4 using CommonCrypto on macOS and OpenSSL on Linux. In-memory object reads and writes are limited to 2 MiB. A [streaming download](#download-large-objects-to-private-storage) can exceed this limit. Multipart writes accept up to 8 MiB per part.
 
@@ -126,7 +126,38 @@ The first call returns a generated private file ID. Save that value with the own
 
 Files live under `uploads/{owner}` beside the application database. The adapter stages privately in `.incoming`, flushes completed bytes and creates the final name with an exclusive hard link. The local filesystem must support hard links and advisory locks. If a worker dies during transfer, the next import for that owner removes abandoned partials and leaves active downloads alone. A restart downloads the object from the beginning. A crash after publication can leave a complete file without an application record. Reconcile such files against your owner records.
 
+## Named local disks
+
+The [disk module](../starter/disk.vel) stores files in private local directories, similar to Laravel's `local` disk. Configure each disk with `VELA_DISK_<NAME>`. The name has 1–32 lowercase letters, digits or underscores and starts with a letter, so `media_2` reads `VELA_DISK_MEDIA_2`. The value must be an existing canonical absolute directory, with no symlink, `..` or trailing slash, owned by the server user with mode `0700`. Any other value fails every call with `Invalid disk root`. The module never creates or relaxes the root.
+
+```vela
+import disk
+
+fn keepAvatar(owner: string, png: string) -> Result {
+    return disk.put("media", "avatars/" + owner + ".png", png)
+}
+```
+
+Paths are relative and have up to 1,024 bytes and 32 segments. Each segment has letters, digits, `.`, `_`, `-` or `~` and cannot start with a dot. Every call reopens the root and walks one directory at a time without following symlinks. A symlink anywhere in the path fails with `Symbolic links are not followed`. File contents are canonical padded Base64 without whitespace, up to 8 MiB decoded.
+
+| Call | Successful result |
+| --- | --- |
+| `put(disk, path, base64)` | The path. Creates missing parents and fails with `Already exists` instead of replacing a file. |
+| `replace(disk, path, base64)` | The path, after atomically writing or replacing a file |
+| `get(disk, path)` | The file contents as Base64 |
+| `copyFile(disk, from, to)`, `moveFile(disk, from, to)` | The destination. Both refuse an existing destination. A move renames one regular file. |
+| `delete(disk, path)` | The path of the removed regular file |
+| `exists(disk, path)` | Text `true` for a file or directory, `false` if missing |
+| `metadata(disk, path)` | JSON with `type` (`file` or `directory`), `size` in bytes and `modified` Unix seconds |
+| `makeDirectory(disk, path)` | The path. Creates parents with mode `0700` and succeeds if the directory exists. |
+| `list(disk, path)` | Sorted names, one per line, with `/` after directories. Pass `""` for the root. At most 10,000 entries. |
+| `removeDirectory(disk, path)` | The path of the removed empty directory |
+
+Writes stage a `0600` file named `.vela-disk-*.part` in the destination directory, flush it and publish it with an exclusive hard link or an atomic rename. Concurrent writers to one path produce exactly one complete file, and the others fail with `Already exists`. Moves use `renameatx_np` with `RENAME_EXCL` on macOS and `renameat2` with `RENAME_NOREPLACE` on Linux. They fall back to an exclusive hard link where the filesystem lacks an exclusive rename. Listings omit dot-prefixed names, symlinks and special files. A killed process can leave a staged `.part` file, which the module does not remove. Authorize the owner before you choose a path, and never use an uploaded filename directly.
+
 ## Tests
+
+Run `python3 packages/vela-web/test_disk.py -v` for [local disk tests](../test_disk.py). They compile a fixture and use synthetic scratch directories to check binary round trips, no-clobber writes, copy and move, directory listing and removal, traversal and symlink rejection, invalid roots, the 8 MiB and 10,000-entry limits and concurrent writers.
 
 Run `python3 packages/vela-web/test_cloud.py -v` from the repository root. The test starts an isolated loopback endpoint with synthetic credentials and checks signed methods and query strings, part contents, completion XML, cancellation, provider failures, redirect refusal and size limits. It requires no cloud account.
 

@@ -26,7 +26,7 @@ The `X-Vela-SSR` response header reports `rendered` or `fallback` when rendering
 
 ## HTML templates
 
-The [Vela renderer](../starter/template.vel) works without a JavaScript client. Pass a JSON object to `template.view("groups", data)?` to render `views/groups.html`. Use trusted view files and interpolate data as HTML text or quoted attributes. Fields are escaped once. A value containing `{{title}}` stays literal. Validate URL schemes separately and keep interpolated values out of scripts and CSS.
+The [Vela renderer](../starter/template.vel) works without a JavaScript client. Pass a JSON object to `template.view("groups", data)?` to render `views/groups.html`. Use trusted view files and interpolate data as HTML text or quoted attributes. Fields are escaped once. A value containing `{{title}}` stays literal. Validate URL schemes separately. Keep interpolated values out of CSS, and use only the [`json` filter](#filters) inside scripts.
 
 ```html
 {{?unread>=10}}Many unread messages{{:else}}Inbox{{/unread}}
@@ -42,6 +42,24 @@ The [Vela renderer](../starter/template.vel) works without a JavaScript client. 
 * Use `=` and `!=` for exact text and `<`, `<=`, `>` or `>=` for unsigned decimal integers through 18,446,744,073,709,551,615. Write expressions without spaces around the operator and close with the field name. For example, `{{?user.role!=guest}}Welcome{{/user.role}}`. Missing fields, invalid numbers and mismatched closing tags return a failure. Enforce permissions in the controller.
 * `{{#items}}` iterates an array. Inside a row, `{{.}}` prints the current value and `{{name}}` reads a row field. The empty branch uses the enclosing scope. Loop fields include zero-based `@index`, one-based `@iteration`, and the booleans `@first` and `@last`. Use `@parent.name` for the enclosing object and `@root.title` for the original document.
 * [Partials, components and layouts](http.md#templates) preserve the current scope. Sections and includes share a nesting limit of 16.
+* `{{! note }}` is a comment that renders nothing and ends at the first `}}`. `{{%raw}}…{{%endraw}}` prints trusted template text literally, so `{{title}}` inside it stays as written. Sections skip raw blocks when they match closing tags. There is no unescaped output for data.
+
+### Filters
+
+Output fields accept a chain of fixed filters, such as `{{name|trim|title}}` or `{{user.nick|default:Guest}}`. Write no spaces around the bars. An unknown filter, an empty step, a missing or unexpected argument and text filters applied to an array or object return a failure. Conditions and section names do not accept filters.
+
+| Filter | Result |
+| --- | --- |
+| `upper`, `lower` | ASCII case. Other UTF-8 bytes stay unchanged. |
+| `capitalize`, `title` | `capitalize` uppercases the first letter. `title` uppercases the first letter of each word, after a space or hyphen, and lowercases the rest. ASCII only. |
+| `trim` | Remove spaces, tabs and line breaks from both ends. |
+| `length` | Count array items, object members or UTF-8 characters. `{{@root.items\|length}}` works inside a loop. |
+| `default:TEXT` | Replace a missing field, `null` or `""`. `0` and `false` are kept. A missing field is accepted only when `default` is the first filter, and the field must be a plain dotted name. |
+| `url` | Percent-encode every byte except `A-Z a-z 0-9 - _ . ~`, for one query or path component. Validate the URL scheme separately. |
+| `nl2br` | Escape the text for HTML, then add `<br>` before each line break. Must be the last filter. |
+| `json` | Print the value as JSON for a `<script>` element. `<`, `>`, `&`, `'`, U+2028 and U+2029 become `\u` escapes. Must be the last filter. Use it only inside `<script>` content, never in an attribute. |
+
+Every other result is escaped for HTML once. For example, `<script>const board = {{board|json}};</script>` keeps a title containing `</script>` inside the string.
 
 ## Inertia props
 
@@ -51,6 +69,21 @@ The [Inertia module](../starter/inertia.vel) exposes these [protocol](https://la
 * `deferred("total", "reports")?` declares a deferred prop. Only perform the expensive query when `requested("Dashboard", "total")` is true and add the result to the props document for that visit. The initial page tells the client which groups to request.
 * `scroll("feed", pagination)?` adds pagination metadata and signals merge or prepend for `feed.data`. Pass JSON with `pageName`, `currentPage`, `nextPage` and `previousPage`. The adapter honors the client's reset header.
 * `encryptHistory()?` and `clearHistory()?` set the corresponding page flags. The client library implements browser-history behavior.
+* `optional("audit")?` leaves a prop out of every full visit. Build it only when `requested(component, "audit")` is true. `always("user")?` keeps a prop on every partial reload, even one that excludes it.
+* `merge(key)?`, `prepend(key)?` and `deepMerge(key)?` tell the client to combine the new value with the current one. `matchOn("feed", "id")?` lists `feed.id` in `matchPropsOn`, so items with the same id are replaced, not duplicated. A key named in `X-Inertia-Reset` is sent without these hints.
+
+A partial reload only applies when `X-Inertia-Partial-Component` matches the page. The adapter applies `X-Inertia-Partial-Data` first and then `X-Inertia-Partial-Except`. If neither header is present, the reload includes every prop. `errors` is always included.
+
+## Head metadata
+
+[head.vel](../starter/head.vel) stores per-request entries. Set defaults in middleware and override them in the controller. A later value with the same name replaces the earlier one, and `forget(kind, key)?` or an empty value removes it.
+
+* `defaults("Notes", "Field notes")?` supplies the title and description when `inertia.page` receives empty values. `titleTemplate("%s · Notes")?` wraps every rendered title and must contain exactly one `%s`. Templates only affect the server-rendered `<title>`, so configure the client's `title` callback to match.
+* `meta`, `social` and `structured` work as before. `meta` escapes its content and rejects `viewport`, `description` and `charset`.
+* `link(relation, url)?` accepts `canonical`, `icon`, `apple-touch-icon`, `manifest` and `alternate`, which have one entry each. It also accepts the hints `preconnect`, `dns-prefetch`, `prefetch` and `modulepreload`, which have one entry per URL.
+* `preload(kind, url)?` takes `script`, `style`, `font`, `image` or `fetch` and adds one hint per URL. Fonts and fetches get `crossorigin`. `alternate("pt", url)?` adds one `hreflang` link per locale, including `x-default`.
+
+URLs must be same-origin paths or `https` URLs without credentials. Each request has a limit of 32 tags.
 
 ## Translation catalogs
 
@@ -132,7 +165,7 @@ Each catalog tries an exact count, the locale's category, then `other` before mo
 
 Other languages use `one` for 1 and `other` for every other count. Plain `pt` follows European Portuguese, where 0 is `other`.
 
-Run `python3 -B -m unittest test_template test_views test_locales` in `packages/vela-web` to check the compiled renderer and catalogs. [Locale tests](../test_locales.py) compare each category with CLDR's published integer samples.
+Run `python3 -B -m unittest test_template test_view_filters test_views test_locales` in `packages/vela-web` to check the compiled renderer and catalogs. [Locale tests](../test_locales.py) compare each category with CLDR's published integer samples.
 
 ## Reproduce the browser checks
 

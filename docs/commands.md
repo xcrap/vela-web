@@ -104,6 +104,8 @@ The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, 
 | Application | [`package:new`, `package:add`, `package:discover`, `package:list` and `call`](development.md) |
 | Data | [`db:make`, `db:plan`, `db:migrate`, `db:status`, `db:rollback` and `db:seed`](database.md#migrations-and-seeds) |
 | Workers | [`queue:push`, `queue:work`, `queue:cancel` and `queue:retry`](services.md#start-a-worker) |
+| Batches | [`batch:start`, `batch:add`, `batch:after`, `batch:status`, `batch:retry` and `batch:cancel`](services.md#job-batches-and-chains) |
+| Schedules | [`schedule:add`, `schedule:at`, `schedule:list`, `schedule:run` and `schedule:work`](services.md#calendar-jobs) |
 | Workflows | [`workflow:start`, `workflow:resume` and `workflow:status`](services.md#durable-workflows) |
 | Packages | [`package:verify`, `package:restore` and `package:update`](providers.md) |
 | SQLite recovery | [`db:snapshot`, `db:verify` and `db:restore`](snapshots.md) |

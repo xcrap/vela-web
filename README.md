@@ -16,6 +16,10 @@ Vela Web runs full MVC applications on Apple Silicon and [GNU/Linux ARM64](LINUX
 
 See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable guides](https://xcrap.github.io/vela/docs/web/). For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The reference deployment runs behind a trusted HTTPS proxy on one host. The full framework, portable and concurrent starters have integration tests on both platforms. The framework is still under development.
 
+## Upgrading an existing project
+
+Run `./vela web migrate APP` before restarting web and queue workers. Applications that use Redis queues also need `./vela web queue:install APP` to update the shared functions. Existing projects keep their own Vela modules. Review the [upgrade plan](docs/tooling.md) and bring in any modules you want to use, including new imports. The [support table](docs/coverage.md) links to the regression tests and lists service limits.
+
 ## Choose the application
 
 | Project | Command | Supported host |
@@ -72,9 +76,9 @@ The checked-in [framework starter](starter/) runs in place too. From `packages/v
 | [Logging](docs/logging.md) | Application events, levels, request context and redaction |
 | [HTTP and views](docs/http.md) | Wildcards, nested resources, middleware, query parameters, cookies, validation rules, escaped templates, uploads, streamed responses and WebSockets |
 | [Accounts](docs/auth.md) | Browser sessions, CSRF, permissions, API tokens, throttling, authenticator apps, linked social accounts, recovery, signed URLs and encryption |
-| [Models and databases](docs/database.md) | Queries, relationship filters, atomic upserts, pagination and choosing SQLite, PostgreSQL, MySQL or MariaDB |
-| [Cloud files](docs/cloud.md) | S3-compatible multipart uploads, signed temporary URLs and streaming downloads |
-| [Background services](docs/services.md) | Jobs, workflows, schedules, events, flags, Redis Cluster, SQS, mail, Slack, SMS, HTTPS, model streams, vectors and media |
+| [Models and databases](docs/database.md) | Filtered joins and unions, group totals, relationship filters, atomic upserts, pagination and choosing SQLite, PostgreSQL, MySQL or MariaDB |
+| [Cloud files](docs/cloud.md) | Named local disks, S3-compatible multipart uploads, signed URLs and streaming downloads |
+| [Background services](docs/services.md) | Job batches, chains, workflows, calendar jobs, cache refresh, Redis Cluster, SQS, multi-channel notifications, model conversations, vectors and media |
 
 A new project contains editable sibling modules. For example, put the following inside `dispatch` in [main.vel](starter/main.vel) before the final `routes.finish` call.
 

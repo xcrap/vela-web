@@ -35,6 +35,50 @@ Register a handler in [jobs.run](../starter/jobs.vel), validate its payload and 
 
 **Delivery is at least once.** A crash between a side effect and its acknowledgement can repeat a handler. Use `services.jobId()` as a stable operation ID during retries. The scaffold's `notifyOnce`, `mailOnce`, `slackOnce` and `smsOnce` calls persist the ID with the effect. Each inbox and outbox has a separate uniqueness constraint. Append distinct suffixes for multiple effects in the same table. Outside a job the ID is empty and deduplication is disabled.
 
+## Job batches and chains
+
+Use [batches.vel](../starter/batches.vel) when a group of jobs needs one progress record. Choose a **chain** when the second job must wait for the first one to succeed. Use a **parallel batch** for independent jobs. Use a [workflow](#durable-workflows) when a later step needs a result from an earlier step.
+
+This example runs two jobs already registered in the starter. Each job has a handler name and a text payload. Here the payload is itself a JSON document.
+
+```sh
+plan='[{"name":"notify","payload":"{\"recipient\":\"ana\",\"message\":\"First update\"}"},{"name":"notify","payload":"{\"recipient\":\"ana\",\"message\":\"Second update\"}"}]'
+./vela web batch:start "$app" digest-42 "$plan" --chain
+./vela web queue:work "$app" --concurrency 2
+./vela web batch:status "$app" digest-42
+./vela web notifications:list "$app" ana
+```
+
+The status contains `state`, `total`, `pending`, `completed`, `failed` and `cancelled`. It omits payloads. The same key and identical plan acknowledge a duplicate submission, including after a worker restart. Use a fresh key for a new run.
+
+```vela
+import batches
+
+fn sendDigest(database: string, key: string, plan: string) -> Result {
+    batches.dispatch(database, key, plan, false)?
+    batches.after(database, key, "done", "digestReady")?
+    return batches.status(database, key)
+}
+```
+
+Register `digestReady` in [jobs.run](../starter/jobs.vel). It receives the batch key as text. A hook queues a separate job once per batch, event and handler. The events are `done`, `failed` and `cancelled`. Registering a hook when its event already matches the current state also queues it. Like other queued jobs, hook deliveries may repeat after a crash.
+
+| Operation | Behavior |
+| --- | --- |
+| `batch:start APP KEY PLAN` | Dispatch in parallel. An exhausted job stops new reservations for the batch. Already leased jobs may finish. |
+| `--allow-failures` | Let other jobs finish before marking the batch failed. Pass `true` as the last argument to `batches.dispatch`. |
+| `--chain` | Use `batches.chain(database, key, plan)`. Earlier jobs keep their place through backoff and retries. |
+| `batch:add APP KEY TOKEN PLAN` | Append to a running batch. A nonempty token identifies one addition. Reusing the token with a different plan fails. |
+| `batch:after APP KEY EVENT HANDLER` | Register a handler for a batch event. |
+| `batch:retry APP KEY` | Reset exhausted jobs and resume blocked work. Completed jobs stay complete. |
+| `batch:cancel APP KEY` | Cancel pending jobs and invalidate their leases. Committed effects remain. |
+| `batch:forget APP KEY` | Delete a terminal batch, releasing its key. Pending members or outstanding hook jobs keep the key reserved. |
+| `batch:prune APP --hours 24` | Remove completed and cancelled batches older than the retention period. Keep retryable failures and batches with outstanding hooks. |
+
+Use `batches.add`, `status`, `retry`, `cancel` and `forget` from Vela with the same argument order, replacing the app path with the database path. Use the batch commands to retry and cancel members. For a failed hook, use `queue:retry` or `queue:cancel` on its individual job ID before removing the batch. `queue:stats` counts waiting chain members as blocked.
+
+Both SQLite and Redis support batches. Run `web migrate` after upgrading existing local storage. For Redis, reinstall the queue functions with `queue:install` on all primaries before starting producers and workers. Amazon SQS supports individual jobs. Each plan is a nonempty JSON array of at most 1 MiB. SQLite accepts 1,000 jobs per submission and 100,000 per batch. Redis caps the entire batch at 256 jobs and 32 hooks to bound each atomic operation. Each job accepts a required `name`, a text `payload` up to 16 KiB, `tries` from 1 to 100 and `timeout` from 1 to 3,600 seconds. The defaults are an empty payload, three attempts and 30 seconds.
+
 ## Workers on different hosts
 
 With `VELA_QUEUE_DRIVER=redis`, producers and workers use Redis 7+ on a standalone server or cluster for jobs, schedules, workflow plans and results, listener registrations, feature flags, locks and counters. Each queue is isolated by `VELA_REDIS_NAMESPACE` and `VELA_QUEUE` (defaults to `default`). Names use 1–64 ASCII letters, digits, dots, underscores or hyphens. Locks and counters share the namespace across queues.
@@ -161,11 +205,35 @@ A control request against the wrong state returns a failed result. For example, 
 ./vela web flag:set "$app" editor true --scope ana
 ```
 
-A new schedule is due immediately. Run `schedule:run` periodically or keep `schedule:work` running. A tick enqueues due work and advances the clock atomically. Missed intervals and pending occurrences coalesce. Each handler has one interval in seconds. Updating it preserves its next execution time. Vela exposes `services.schedule(database, name, payload, seconds)` and `services.unschedule(database, name)`.
+A new interval schedule is due immediately. Run `schedule:run` periodically or keep `schedule:work` running. A tick enqueues due work and advances the clock atomically. Missed intervals and pending occurrences coalesce. Each handler has one interval in seconds. Updating it preserves its next execution time. Vela exposes `services.schedule(database, name, payload, seconds)` and `services.unschedule(database, name)`.
 
 [Events](../starter/events.vel) map names to queued handlers. Use `events.listen(database, event, job)`, `events.emit(database, event, payload)` and `events.forget(database, event, job)`. One operation queues all listeners in the selected store. Redis accepts up to 256 registered event and handler pairs per queue. The equivalent CLI commands are `event:listen`, `event:emit`, `event:forget` and `event:list`.
 
 [Feature flags](../starter/features.vel) support JSON values and scoped overrides. Define one with `features.define(database, name, scope, value, percent)`. An empty scope is global. `features.value(database, name, scope)` selects an explicit override first and returns JSON `false` for missing or excluded subjects. A stable hash of name and scope assigns rollout buckets from 0 to 99. `features.enabled` checks for boolean true and returns false on lookup failure. Use a stable authenticated ID for scope. Keep access control separate. `features.forget(database, name, scope)`, `flag:forget APP NAME --scope ID` and `flag:list APP` manage overrides.
+
+### Calendar jobs
+
+To send a weekday notice at 09:00 in the Azores, use a named SQLite calendar job. The task name is separate from the handler name, so one handler can have several schedules.
+
+```sh
+./vela web schedule:at "$app" morning notify '{"recipient":"ana","message":"Good morning"}' 09:00 --timezone Atlantic/Azores --days 12345
+./vela web schedule:list "$app"
+./vela web schedule:work "$app"
+```
+
+Run `queue:work` in a separate process to consume the jobs. Remove this schedule with `schedule:remove-at APP morning`. Times use a 24-hour clock. The default zone is UTC. ISO weekday 1 is Monday and 7 is Sunday. Add `--day-of-month 1` for the first day of a month. When you select both a month day and weekdays, both must match.
+
+```vela
+import schedule
+
+fn morning(database: string, message: string) -> Result {
+    return schedule.weekdays(database, "morning", "notify", message, "09:00", "Atlantic/Azores")
+}
+```
+
+Use `schedule.daily` with the same arguments. For `schedule.weekly` or `schedule.monthly`, append a weekday or a day of the month. `schedule.at` accepts both the weekday string and the month day, with zero meaning any month day. `schedule.remove(database, task)` removes one calendar entry.
+
+Install matching time zone data on the registering host and scheduler. If the scheduler cannot resolve a zone, it reports and skips that zone while the other jobs continue. The scheduler checks the current local minute. A missing hour in spring or a day absent from a short month is skipped. A repeated hour in autumn fires once. A stopped scheduler does not replay past calendar times. Pending occurrences coalesce, and editing a schedule preserves its last local firing date. [The calendar tests](../test_calendar_jobs.py) cover both clock changes.
 
 ## Cache
 
@@ -192,6 +260,33 @@ Redis equivalents are `services.redisPut`, `redisGet`, `redisForget`, `redisReme
 
 Set `VELA_REDIS_PORT` and optionally `VELA_REDIS_HOST` (defaults to `127.0.0.1`). Production and all other hosts require `VELA_REDIS_PASSWORD` and verified TLS. Set `VELA_REDIS_USER` for an ACL user and `VELA_REDIS_CA` for a private PEM trust bundle. Credentials always require TLS. Only an unauthenticated development instance on `127.0.0.1` may use plaintext. Set `VELA_REDIS_TLS=1` to force TLS there too. The cache API is independent of the queue driver.
 
+### Stale while revalidate, request memos and counters
+
+[`cache`](../starter/cache.vel) adds three local SQLite helpers. Its tables are created on first use and are separate from `services.put`. `cache:clear` empties local entries, refresh leases and cache counters. Coordination counters and locks are independent. Keys are 1 to 1024 bytes. Fresh windows range from one second to 365 days, and stale windows from zero to 365 days.
+
+`cache.flexible` uses the SQLite queue so the refresh handler can access the same local cache. It returns a fresh hit at once. A stale hit is also returned at once, and the reader that claims the refresh lease queues the handler you name with `services.unique`, keyed by the lease token. Concurrent stale readers queue one job. Vela never starts a background task by itself. The handler must be one your job runner already dispatches, and it calls `cache.revalidate`. On a miss or after the stale window, `load` runs in the current request and the first insert wins, as with `remember`.
+
+```vela
+fn report(database: string) -> Result {
+    return cache.flexible(database, "report", 60, 600, "cacheRefresh", fn[database](key) {
+        return buildReport(database)
+    })
+}
+
+// In the job runner
+if name == "cacheRefresh" {
+    return cache.revalidate(database, payload, fn[database](key) { return buildReport(database) })
+}
+```
+
+`revalidate` stores only while its lease is current. It returns `false` if the lease or stale window has expired, another writer stored a value or a newer reader claimed the entry. A failed load keeps the lease, so a queue retry can still store. The value stays stale until then, and the lease lapses after 300 seconds so that another reader can queue a new attempt. If queueing fails, `flexible` releases the lease and returns that error.
+
+Without a queue, use `cache.lookup(database, key, leaseSeconds)` directly. It returns an `Entry` with `value`, `fresh` and `lease`, or `cache miss`. Exactly one concurrent reader of a stale entry receives a non-empty lease. That caller computes the value and calls `cache.refresh(database, key, lease, value, fresh, stale)`, or `cache.release` to give the lease up. Other readers serve the stale value. `cache.store` writes unconditionally and clears any lease. `cache.forget` removes an entry.
+
+`cache.memo(mut seen, mut values, key, load)` reuses successful loads within one request. Create `seen = dict()` and `values = stringVector()` in the handler and pass them to each call. They end with the request, so nothing is shared across requests or workers. Failures are not memoized. `cache.memoPut` overwrites an entry and `cache.memoForget` drops it after a write. Past 4096 entries, further loads run uncached.
+
+`cache.increment(database, key, by, ttl)` atomically adds an `i64` and returns the new total. The first increment opens the TTL window and later increments keep its deadline. After expiry the next increment starts again from `by`. `cache.decrement`, `cache.counter` (zero when absent or expired) and `cache.resetCounter` complete the set. A result outside the `i64` range fails with `cache counter overflow` and leaves the counter unchanged. The [tests](../test_cache_helpers.py) compile a synthetic app and cover expiry, concurrent leases and increments, queued refreshes and request isolation.
+
 ### Coordination
 
 [Coordination](../starter/coordination.vel) uses SQLite locally and Redis when the Redis queue driver is configured. `acquire` returns a random ownership token. A competing claim, an expired lease or a mismatched release returns a failed result. A lock expires even when the owner is still running. Check each refresh and stop protected work on failure. Use a unique database constraint for irreversible operations. `increment` returns a decimal string. Its first call opens a fixed window and further calls preserve the original deadline.
@@ -215,9 +310,13 @@ Calling `services.mail(database, to, subject, body)`, `services.slack(database, 
 | --- | --- |
 | `mail` | `VELA_MAIL_FROM` and the providers listed in `VELA_MAIL_PROVIDERS` (default `smtp`). SMTP uses `VELA_SMTP_HOST`, optional `VELA_SMTP_PORT` (465), and `VELA_SMTP_USER` with `VELA_SMTP_PASSWORD`. Implicit TLS starts immediately. Use one plain ASCII mailbox per address. Resend and Postmark are described below. |
 | `slack` | `VELA_SLACK_WEBHOOK` is the full HTTPS incoming webhook URL. Keep the entire URL secret. Messages are sent as text. |
-| `sms` | Set `VELA_SMS_URL` to a full HTTPS endpoint, `VELA_SMS_FROM` and `VELA_SMS_TOKEN`. Default requests use a bearer token and JSON fields `from`, `to`, `body`. Setting `VELA_SMS_ACCOUNT` selects Basic authentication and form fields `From`, `To`, `Body` for a Twilio-compatible Messages endpoint. Use international numbers with a leading plus. |
+| `sms` | Set `VELA_SMS_URL` to a full HTTPS endpoint, `VELA_SMS_FROM` and `VELA_SMS_TOKEN`. Default requests use a bearer token and JSON fields `from`, `to`, `body`. Setting `VELA_SMS_ACCOUNT` selects Basic authentication and form fields `From`, `To`, `Body` for a Twilio-compatible Messages endpoint. Use international numbers with a leading plus. Set `VELA_SMS_PROVIDER=telnyx` to use Telnyx instead, described below. |
 
-TLS uses system trust or the `VELA_SMTP_CA`, `VELA_NOTIFY_CA`, `VELA_RESEND_CA` and `VELA_POSTMARK_CA` PEM files. The HTTPS workers refuse redirects. An accepted submission confirms relay acceptance only. A timeout after submission or a crashed worker can leave an `uncertain` item. Reconcile with the provider before running `mail:retry APP ID --confirmed`. A confirmed rejection may retry automatically up to three attempts. Inspect `mail:list APP`, requeue a failed item with `mail:retry APP ID`, or submit a specific pending or failed email with `mail:send APP ID`.
+### Telnyx SMS
+
+With `VELA_SMS_PROVIDER=telnyx` the SMS worker posts JSON fields `from`, `to` and `text` to `https://api.telnyx.com/v2/messages`, or to `VELA_TELNYX_URL`. Set `VELA_TELNYX_API_KEY` in the worker environment only and `VELA_SMS_FROM` to the sending number in international form. Optional `VELA_TELNYX_PROFILE` adds a messaging profile ID. Configuration is checked before any item is claimed, and a recipient that is not an international number or equals the sender fails without a request. Only a 2xx reply carrying a Telnyx message ID marks an item `sent`. A 429 retries. Other 4xx replies fail, except 408 and 409. A 5xx reply, a 2xx reply without an ID or a lost connection after submission leaves the item `uncertain`, because a resubmission could deliver a second message. The key never appears in the outbox, the worker output or an error.
+
+TLS uses system trust or the `VELA_SMTP_CA`, `VELA_NOTIFY_CA`, `VELA_TELNYX_CA`, `VELA_RESEND_CA` and `VELA_POSTMARK_CA` PEM files. The HTTPS workers refuse redirects. An accepted submission confirms relay acceptance only. A timeout after submission or a crashed worker can leave an `uncertain` item. Reconcile with the provider before running `mail:retry APP ID --confirmed`. A confirmed rejection may retry automatically up to three attempts. Inspect `mail:list APP`, requeue a failed item with `mail:retry APP ID`, or submit a specific pending or failed email with `mail:send APP ID`.
 
 Development account codes have state `local` and never leave the outbox. **Anyone with database or local CLI access can read development codes** using `mail:show APP ID`. Keep output out of logs. In production, body inspection is disabled. Production verification and recovery rows stay private across retries. The worker clears private bodies after acceptance or when it finds an expired item after 15 minutes. Protect the database, backups and worker environment.
 
@@ -230,6 +329,20 @@ For a release bundle, point every process at the same migrated storage. Run the 
 ./vela web mail:work "$bundle" --storage "$storage" --channel slack --watch
 ./vela web mail:work "$bundle" --storage "$storage" --channel sms --watch
 ```
+
+### Multi-channel notifications
+
+[Notifications](../starter/notifications.vel) routes one notice to each selected destination. `Notice(key, channels, subject, message)` takes a comma list of distinct channels from `mail`, `sms`, `inbox` and `slack`. `Recipient(id, email, phone)` names the inbox owner. An empty email or phone skips that channel. `send` and `sendMany` count selected routes, including retries, duplicate operations and fakes. A missing destination contributes zero. `sendMany` takes parallel string vectors and rejects duplicate ids.
+
+```vela
+notice = notifications.Notice("invoice-42-paid", "mail,sms,inbox", "Invoice paid", "Invoice 42 is paid.")
+person = notifications.Recipient(user, email, phone)
+notifications.send(database, person, notice)?
+```
+
+Vela validates every recipient and writes the inbox and outbox rows in one SQLite transaction. If a write fails, all new rows roll back. Each external delivery happens separately. The inbox accepts 16 KiB, email 1 MiB, SMS 1,600 bytes and Slack 4,000 bytes. Use plain ASCII email addresses.
+
+Use an event key such as `invoice-42-paid` for every retry. The first stored row for a key, recipient ID and channel wins while it exists. Slack uses one webhook per event key. If tenants share a database, include the tenant in both the event key and recipient ID. Test fakes record attempts outside the transaction. [Notification tests](../test_notifications.py) cover concurrent retries, rollback and mixed fake and real channels.
 
 ### Full mail messages
 
@@ -333,7 +446,7 @@ while part != "" {
 
 ### Text providers and failover
 
-The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts and streaming for six allowlisted providers across three protocols. Configure only the HTTPS endpoints approved to receive your input. Include the API version prefix in the base URL. Each provider has its own base, key and optional private PEM root. A provider never falls back to another provider's settings. For example, `groq` fails with `set VELA_GROQ_KEY` even when `VELA_AI_KEY` is present. In production, a CA setting must be an absolute path.
+The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts and streaming for eight allowlisted providers across three protocols. Configure only the HTTPS endpoints approved to receive your input. Include the API version prefix in the base URL. Each provider has its own base, key and optional private PEM root. Only the `ollama` key is optional. A provider never falls back to another provider's settings. For example, `groq` fails with `set VELA_GROQ_KEY` even when `VELA_AI_KEY` is present. In production, a CA setting must be an absolute path.
 
 | Name | Operation | Base, key and optional trust root |
 | --- | --- | --- |
@@ -341,10 +454,25 @@ The [Vela adapters](../starter/aiProviders.vel) support single-turn text prompts
 | `groq` | [Chat Completions](https://console.groq.com/docs/api-reference#chat-create) through the OpenAI protocol | `VELA_GROQ_BASE`, `VELA_GROQ_KEY`, `VELA_GROQ_CA` |
 | `mistral` | [Chat Completions](https://docs.mistral.ai/api/#tag/chat) through the OpenAI protocol | `VELA_MISTRAL_BASE`, `VELA_MISTRAL_KEY`, `VELA_MISTRAL_CA` |
 | `deepseek` | [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion) through the OpenAI protocol. Reasoning content is never returned. | `VELA_DEEPSEEK_BASE`, `VELA_DEEPSEEK_KEY`, `VELA_DEEPSEEK_CA` |
+| `xai` | [Chat Completions](https://docs.x.ai/docs/api-reference#chat-completions) through the OpenAI protocol. Reasoning content is never returned. | `VELA_XAI_BASE`, `VELA_XAI_KEY`, `VELA_XAI_CA` |
+| `ollama` | [OpenAI-compatible Chat Completions](https://docs.ollama.com/api/openai-compatibility) behind an HTTPS proxy. Reasoning content is never returned. | `VELA_OLLAMA_BASE`, optional `VELA_OLLAMA_KEY`, `VELA_OLLAMA_CA` |
 | `anthropic` | [Messages](https://platform.claude.com/docs/en/api/messages/create), version `2023-06-01`, 4,096 output token default | `VELA_ANTHROPIC_BASE`, `VELA_ANTHROPIC_KEY`, `VELA_ANTHROPIC_CA` |
 | `gemini` | [generateContent, streamGenerateContent](https://ai.google.dev/api/generate-content) and [embedContent](https://ai.google.dev/api/embeddings) | `VELA_GEMINI_BASE`, `VELA_GEMINI_KEY`, `VELA_GEMINI_CA` |
 
-For example, use `https://api.groq.com/openai/v1`, `https://api.mistral.ai/v1`, `https://api.deepseek.com/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta`. Choose models available to your deployment. Pass the Gemini model ID without a `models/` prefix. Other model IDs, such as Groq's `openai/gpt-oss-20b`, travel only in the JSON body. The native client sends each key only to its own base, as a bearer token, `x-api-key` or `x-goog-api-key`. AI requests accept only a `Content-Type` header, so application code cannot attach another credential. The following example accepts model IDs from trusted application code.
+**Ollama.** Ollama serves plain HTTP on `127.0.0.1:11434`, and the adapters send AI input only over HTTPS. Keep Ollama bound to loopback and put a local TLS reverse proxy in front of it, for example this Caddyfile.
+
+```text
+localhost:8443 {
+    tls internal
+    reverse_proxy 127.0.0.1:11434 {
+        header_up Host localhost:11434
+    }
+}
+```
+
+Then set `VELA_OLLAMA_BASE=https://localhost:8443/v1` and point `VELA_OLLAMA_CA` at the proxy's root, a PEM file with one certificate. Caddy stores it as `pki/authorities/local/root.crt` in its data directory. The proxy certificate must name the host in the base URL. Without `VELA_OLLAMA_KEY`, requests carry no `Authorization` header. When it is set, the key travels as a bearer token, for example to a proxy that checks it or to a hosted Ollama endpoint. `VELA_AI_KEY` never substitutes for it.
+
+For example, use `https://api.groq.com/openai/v1`, `https://api.mistral.ai/v1`, `https://api.deepseek.com/v1`, `https://api.x.ai/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta`. Choose models available to your deployment. Pass the Gemini model ID without a `models/` prefix. Other model IDs, such as Groq's `openai/gpt-oss-20b` or Ollama's `llama3.2:3b`, travel only in the JSON body. The native client sends each key only to its own base, as a bearer token, `x-api-key` or `x-goog-api-key`. AI requests accept only a `Content-Type` header, so application code cannot attach another credential. Adapter errors name the setting or HTTP status, never a key or a provider error body. The following example accepts model IDs from trusted application code.
 
 ```vela
 answer = ai.promptWith("anthropic", primaryModel, input)?
@@ -357,7 +485,7 @@ answerText = json.getString(reply, "text")?
 
 As in the [Laravel Rust provider guide](https://laravel.com/rust/docs/ai), the application chooses the order. The two calls above are independent examples. `failover` validates 1–4 provider and model pairs in up to 4 KiB of JSON before sending anything. It returns JSON fields `provider`, `model` and `text`. Each attempt has its own 30-second limit. Only HTTP 408, 429, 500, 502, 503, 504 and 529 advance to the next entry, plus 498 from `groq`, which reports that its flex tier is at capacity. A transport or configuration error, failed authentication, malformed response or incomplete generation stops the chain. Grant access to every fallback deliberately. Each attempted provider can receive the entire prompt and charge for it.
 
-**Response controls.** `ai.promptUsing(provider, model, input, options)`, `ai.failoverUsing(chain, input, options)` and `ai.streamUsing(provider, model, input, options, callback)` accept a JSON object with optional `maxTokens` (1–65536) and `temperature`. Temperature must be a plain decimal with up to four fractional digits. The range is 0–2, or 0–1 for `anthropic`. Empty text keeps provider defaults. Unknown fields, exponents and out-of-range values fail before any request. `failoverUsing` checks the controls against every entry first. The adapters send `max_completion_tokens` to `openai` and `groq`, `max_tokens` to `mistral`, `deepseek` and `anthropic`, and `generationConfig.maxOutputTokens` to `gemini`. A provider may enforce a narrower model limit.
+**Response controls.** `ai.promptUsing(provider, model, input, options)`, `ai.failoverUsing(chain, input, options)` and `ai.streamUsing(provider, model, input, options, callback)` accept a JSON object with optional `maxTokens` (1–65536) and `temperature`. Temperature must be a plain decimal with up to four fractional digits. The range is 0–2, or 0–1 for `anthropic`. Empty text keeps provider defaults. Unknown fields, exponents and out-of-range values fail before any request. `failoverUsing` checks the controls against every entry first. The adapters send `max_completion_tokens` to `openai`, `groq` and `xai`, `max_tokens` to `mistral`, `deepseek`, `ollama` and `anthropic`, and `generationConfig.maxOutputTokens` to `gemini`. A provider may enforce a narrower model limit.
 
 ```vela
 answer = ai.promptUsing("groq", model, input, "{\"maxTokens\":256,\"temperature\":0.2}")?
@@ -370,9 +498,9 @@ ai.streamTo("gemini", model, input, fn[](piece) {
 })?
 ```
 
-The callback receives visible text as it arrives. Returning a failed result closes the stream and passes the failure back to the caller. The reader checks provider completion markers and fails on premature EOF. OpenAI-protocol streams, including Groq, Mistral and DeepSeek, must send a `stop` finish reason followed by `[DONE]`. A usage-only event may come between them. An `error` event, another finish reason or a missing marker fails the call, even after partial text. A stream is never replayed to another provider.
+The callback receives visible text as it arrives. Returning a failed result closes the stream and passes the failure back to the caller. The reader checks provider completion markers and fails on premature EOF. OpenAI-protocol streams, including Groq, Mistral, DeepSeek, xAI and Ollama, must send a `stop` finish reason followed by `[DONE]`. A usage-only event may come between them. An `error` event, another finish reason or a missing marker fails the call, even after partial text. A stream is never replayed to another provider.
 
-`ai.structuredWith(provider, model, input, schema)` uses the same schema rules as `structured`. `openai`, `groq` and `mistral` receive a strict `json_schema` response format. `gemini` receives `responseMimeType` `application/json` with `responseJsonSchema`. `anthropic` and `deepseek` fail before sending. `ai.embedWith(provider, model, input)` accepts `openai` (Embeddings) or `gemini`, which uses native `embedContent` and returns `embedding.values` as a nonempty JSON array of numbers. Automatic model tool calls use the `openai` profile. Tests use synthetic loopback HTTPS endpoints, so verify live model IDs, permissions and quotas before deployment.
+`ai.structuredWith(provider, model, input, schema)` uses the same schema rules as `structured`. `openai`, `groq`, `mistral`, `xai` and `ollama` receive a strict `json_schema` response format. `gemini` receives `responseMimeType` `application/json` with `responseJsonSchema`. `anthropic` and `deepseek` fail before sending. `ai.embedWith(provider, model, input)` accepts only `openai` (Embeddings) or `gemini`, which uses native `embedContent` and returns `embedding.values` as a nonempty JSON array of numbers. Automatic model tool calls use the `openai` profile. Tests use synthetic loopback HTTPS endpoints, so verify live model IDs, permissions and quotas before deployment.
 
 ```vela
 counted = ai.structuredWith("gemini", model, "Count the islands", schema)?
@@ -419,6 +547,24 @@ fn main() {
 * `embeddings.cached(database, tenant, provider, model, input, ttl)?` caches a single vector. The key hashes the tenant, provider, model and input. The vector itself is stored in plain form in the local cache. Apply the same retention and access controls as for the original data.
 
 The [tests](../test_ai_data.py) use local HTTPS fixtures and exercise invalid responses, cache isolation and ranking.
+
+### Conversation memory
+
+[conversations.vel](../starter/conversations.vel) stores the turns of an `ai.chat` conversation in SQLite. Each conversation belongs to one tenant and one user. No default migration creates the tables. Call `conversations.install(database)?` once from your own migration. It can be run again safely.
+
+```vela
+id = conversations.create(db, tenant, user, "Trip to Pico")?
+reply = conversations.chat(db, tenant, user, id, 0, "demo", "Name an island")?
+print(conversations.read(db, tenant, user, id)?)
+```
+
+* Tenants and users use 1–128 bytes, and titles 1–200 bytes, with no control characters. Ids are 32 random lowercase hex characters. A conversation owned by someone else returns `unknown conversation`, just like one that does not exist.
+* `list(db, tenant, user, limit)` returns 1–100 rows with `id`, `title`, `version`, `turns` and `updated_at`, most recently updated first. It does not include turn contents. `rename` changes the title, and `delete` removes the conversation and its turns in one transaction. Each owner can keep up to 1,000 conversations.
+* `read` returns `{"id","title","version","turns":[{"role","content"}]}` in the order the turns were written. Only the newest 100 turns are kept, and each turn holds 1–64 KiB.
+* `chat(db, tenant, user, id, expected, model, input)` sends the stored turns and the new input to `ai.chat`. Pass the `version` that the client last read as `expected`. The user turn and the reply are written together, and only if the reply is complete and nonempty. If anything else has written to the conversation since that version, whether before the model call or while the reply is in flight, the call fails with `conversation changed; reload and retry` and stores nothing.
+* To use another provider, call `prepare(db, tenant, user, id, input)?` to get `version` and the `messages` JSON, then store the result with `append(db, tenant, user, id, version, input, reply)?`. `append` applies the same version check and returns the new version.
+
+The [tests](../test_conversations.py) run a compiled program against real SQLite with fake replies. They cover isolation, invalid input, incomplete replies, stale writes and the turn limit.
 
 ### Model tool calls
 
