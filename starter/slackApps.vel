@@ -1,0 +1,41 @@
+import json
+import services
+import slack
+
+// Public: Installation, authorizeUrl, install, post
+
+// Persist this record against the authorized account. The grant is sealed
+// for this account, workspace and channel. Keep it out of client responses.
+struct Installation {
+    team: string
+    channel: string
+    grant: string
+}
+
+extern fn slackAuthorize(account: string) -> Result
+extern fn slackInstall(account: string) -> Result
+extern fn slackPost(account: string, team: string, channel: string, grant: string, body: string) -> Result
+
+// Start from a signed-in POST with X-CSRF-Token. Only the current session
+// may consume the state. Check account permissions on both requests.
+fn authorizeUrl(account: string) -> Result {
+    return slackAuthorize(account)
+}
+
+fn install(account: string) -> Result<Installation> {
+    doc = slackInstall(account)?
+    return success(Installation(json.getString(doc, "team")?, json.getString(doc, "channel")?,
+        json.getString(doc, "grant")?))
+}
+
+// Post once using the installed bot. A successful response contains the
+// message timestamp. An ambiguous delivery must be reconciled before retry.
+fn post(account: string, route: Installation, m: slack.Message) -> Result {
+    slack.slackId(route.team, "T")?
+    slack.slackId(route.channel, "CGD")?
+    envelope = slack.envelope(m)?
+    if services.serviceFake("notification") == 1 {
+        return services.serviceRecord("notification", "slack.post", route.team + ":" + route.channel, envelope)
+    }
+    return slackPost(account, route.team, route.channel, route.grant, envelope)
+}

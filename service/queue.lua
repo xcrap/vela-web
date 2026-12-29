@@ -31,7 +31,7 @@ local function due(key, now, limit)
     return redis.call("ZRANGEBYSCORE", key, "-inf", now, "LIMIT", 0, limit)
 end
 
-local function insert(k, now, name, payload, delay, unique, tries, timeout, debounce, batch)
+local function insert(k, now, name, payload, delay, unique, tries, timeout, debounce, batch, reply)
     local state, ready = k[1], k[2]
     if unique ~= "" then
         local existing = redis.call("HGET", state, unique)
@@ -47,7 +47,7 @@ local function insert(k, now, name, payload, delay, unique, tries, timeout, debo
         end
     end
     local id = tostring(redis.call("HINCRBY", state, "serial", 1))
-    local job = {id=id, name=name, payload=payload, unique=unique, attempts=0, batch=batch,
+    local job = {id=id, name=name, payload=payload, unique=unique, attempts=0, batch=batch, reply=reply,
                  tries=tries or 3, timeout=timeout or 30}
     save(state, "job:" .. id, job)
     if unique ~= "" then redis.call("HSET", state, unique, id) end
@@ -72,6 +72,14 @@ local function slackAction(k, a, now)
     local prior = redis.call("GET", entry)
     if prior == "accepted" then return "duplicate" end
     if prior then return problem("Invalid Slack receipt") end
+    local reply
+    if a[1] == "queue:slack-reply" then
+        local valid, data = pcall(cjson.decode, a[5] or "")
+        if not valid or type(data) ~= "table" or type(data.sealed) ~= "string" or
+           #data.sealed > 1024 or not data.sealed:match("^v1%.") or
+           not number(data.expires, now + 1, now + 2100) then return problem("Invalid Slack grant") end
+        reply = {sealed=data.sealed, expires=tonumber(data.expires)}
+    end
     -- Redis functions isolate concurrent calls but do not roll back errors.
     -- Check the ready set's type and write permissions before inserting.
     redis.call("ZCARD", k[2])
@@ -80,7 +88,7 @@ local function slackAction(k, a, now)
        not redis.acl_check_cmd("SET", entry, "accepted", "EX", "601") then
         return problem("Slack queue permissions required")
     end
-    insert(k, now, name, payload, 0, "")
+    insert(k, now, name, payload, 0, "", nil, nil, nil, nil, reply)
     redis.call("SET", entry, "accepted", "EX", 601)
     return "accepted"
 end
@@ -90,7 +98,7 @@ local settleBatch
 local function finish(k, now, job, message)
     local state, ready, reserved, failed = k[1], k[2], k[3], k[4]
     redis.call("ZREM", reserved, job.id)
-    job.lease = nil
+    job.lease, job.reply_owner = nil, nil
     if message == "" then
         releaseUnique(state, job)
         redis.call("HDEL", state, "job:" .. job.id)
@@ -100,6 +108,7 @@ local function finish(k, now, job, message)
     job.error = message
     if job.attempts >= job.tries then
         releaseUnique(state, job)
+        job.reply = nil
         job.failed_at = now
         redis.call("ZADD", failed, now, job.id)
     else
@@ -134,9 +143,15 @@ local function jobs(k, a, now)
         job.attempts = job.attempts + 1
         job.lease = tostring(redis.call("HINCRBY", state, "serial", 1))
         job.error = nil
+        if job.reply and job.reply.expires <= now then job.reply = nil end
+        if job.reply and id and #id == 44 then job.reply_owner = id end
         redis.call("ZREM", ready, nextId)
         redis.call("ZADD", reserved, now + job.timeout + 30, nextId)
         save(state, "job:" .. nextId, job)
+        -- Only expose whether the worker has a grant. Keep sealed data out
+        -- of worker payloads, job status output and reservation responses.
+        job.slack_response = job.reply_owner and true or nil
+        job.reply_owner, job.reply = nil, nil
         return cjson.encode(job)
     elseif op == "queue:stats" then
         local waiting = redis.call("ZCOUNT", ready, "-inf", now)
@@ -160,6 +175,17 @@ local function jobs(k, a, now)
         return encode(rows)
     end
     local job = get(state, "job:" .. id)
+    if op == "queue:slack-claim" then
+        local untilAt = tonumber(redis.call("ZSCORE", reserved, id))
+        if not job or not job.reply or not job.reply_owner or job.reply_owner ~= a[3] or
+           job.name ~= a[4] or job.attempts ~= tonumber(a[5]) or job.reply.expires <= now or
+           not untilAt or untilAt <= now + 30 then return "" end
+        local claim = cjson.encode({sealed=job.reply.sealed, expires=job.reply.expires,
+                                    deadline=untilAt - 30, payload=job.payload})
+        job.reply, job.reply_owner = nil, nil
+        save(state, "job:" .. id, job)
+        return claim
+    end
     if op == "queue:current" or op == "queue:finish" then
         if not job or job.lease ~= a[3] then return "0" end
         if op == "queue:finish" then finish(k, now, job, a[4]) end

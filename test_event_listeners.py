@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from build import HERE, SCRATCH, compile_app
 import services
+from service import redis
+from test_services_production import certificates, secure_redis
 
 PROGRAM = """
 import events
@@ -180,13 +182,44 @@ class EventListeners(unittest.TestCase):
         with patch.dict(os.environ, {'VELA_ENV': 'production'}):
             self.run_op('only', 'order.paid', fail=True)
 
-    def test_distributed_queue_rejects_unsupported_dispatch(self):
+    @unittest.skipUnless(os.getenv("VELA_TEST_REDIS_SERVER"), "set VELA_TEST_REDIS_SERVER for Redis 7+ TLS")
+    def test_redis_staged_and_debounced_groups(self):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            certificates(home)
+            env = {"VELA_QUEUE_DRIVER": "redis", "VELA_REDIS_NAMESPACE": "demo", "VELA_REDIS_HOST": "127.0.0.1",
+                   "VELA_REDIS_TLS": "1", "VELA_REDIS_PASSWORD": "only-this-test", "VELA_REDIS_CA": str(home / "ca.pem")}
+            with secure_redis(home) as port, patch.dict(os.environ, {**env, "VELA_REDIS_PORT": port}):
+                redis.install()
+                prefix = redis.namespace()
+                self.run_op("listen", "order.paid", "receipt")
+                self.run_op("debounce", "order.shipped", "tracking", "120")
+                self.run_op("tx", "paid", "sent")
+                self.run_op("later", "order.shipped", "updated", "60")
+                self.run_op("keyed", "order.shipped", "another", "key", "0")
+                self.run_op("keyed", "order.shipped", "latest", "key", "1")
+                self.assertEqual(redis.raw("ZCARD", prefix + "ready"), "3")
+                jobs = [json.loads(redis.raw("HGET", prefix + "state", "job:" + str(i))) for i in (1, 2, 3)]
+                self.assertEqual([(job["name"], job["payload"]) for job in jobs],
+                                 [("receipt", "paid"), ("tracking", "updated"), ("tracking", "latest")])
+                self.assertEqual(json.loads(redis.call("queue:reserve", "worker"))["name"], "receipt")
+                self.assertEqual(redis.call("queue:reserve", "worker"), "")
+                invalid = [["order.paid", "do not queue", "", 0], ["order.shipped", "x", "", -1]]
+                with self.assertRaisesRegex(ValueError, "Invalid event group"):
+                    redis.call("event:group", json.dumps(invalid))
+                self.assertEqual(redis.raw("ZCARD", prefix + "ready"), "2")
+                self.run_op("listen", "order.shipped", "tracking")
+                self.run_op("emit", "order.shipped", "now")
+                self.assertEqual(json.loads(redis.call("queue:reserve", "worker"))["payload"], "now")
+                self.assertEqual(self.jobs(), [])
+
+    def test_unconfigured_distributed_queue_does_not_fall_back(self):
         self.run_op('listen', 'a', 'h')
-        with patch.dict(os.environ, {'VELA_QUEUE_DRIVER': 'redis'}):
+        with patch.dict(os.environ, {'VELA_QUEUE_DRIVER': 'redis', 'VELA_REDIS_NAMESPACE': ''}):
             for args in (('debounce', 'a', 'd', '10'), ('later', 'a', 'p', '5'),
                          ('keyed', 'a', 'p', 'k', '0'), ('tx', 'p', 's')):
                 result = self.run_op(*args, fail=True)
-                self.assertIn('VELA_QUEUE_DRIVER=sqlite', result.stderr)
+                self.assertIn('invalid Redis queue or namespace', result.stderr)
         self.assertEqual(self.jobs(), [])
         self.assertIsNone(self.db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='_vx_event_rules'").fetchone())

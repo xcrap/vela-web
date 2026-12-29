@@ -109,3 +109,77 @@ fn expire(scope: string, key: string, seconds: u64) -> Result<bool> {
 fn forget(scope: string, key: string) -> Result<u64> {
     return count(scope, "DEL", key, "")
 }
+
+// Public: Run a single validated command or an atomic conditional plan.
+// Commands and plans are JSON arrays. Values are passed separately to Redis.
+fn command(scope: string, row: string) -> Result {
+    parsed = json.parse(row)?
+    rows = pipeline(scope, "[" + parsed + "]")?
+    return json.at(rows, 0)
+}
+
+fn get(scope: string, key: string) -> Result {
+    return one(scope, "GET", key, "")
+}
+
+fn set(scope: string, key: string, value: string) -> Result {
+    return one(scope, "SET", key, argText(value))
+}
+
+fn setEx(scope: string, key: string, value: string, seconds: u64) -> Result {
+    return one(scope, "SETEX", key, argText(text(seconds)) + argText(value))
+}
+
+fn setNx(scope: string, key: string, value: string) -> Result<bool> {
+    return success(count(scope, "SETNX", key, argText(value))? == 1)
+}
+
+fn exists(scope: string, key: string) -> Result<bool> {
+    return success(count(scope, "EXISTS", key, "")? == 1)
+}
+
+fn ttl(scope: string, key: string) -> Result {
+    return one(scope, "TTL", key, "")
+}
+
+fn incr(scope: string, key: string) -> Result {
+    return one(scope, "INCR", key, "")
+}
+
+fn decr(scope: string, key: string) -> Result {
+    return one(scope, "DECR", key, "")
+}
+
+extern fn redisGuard(scope: string, key: string, expected: string, missing: u64, plan: string) -> Result
+
+fn whenEqual(scope: string, key: string, expected: string, plan: string) -> Result {
+    return json.at(redisGuard(scope, key, expected, 0, plan)?, 0)
+}
+
+fn whenMissing(scope: string, key: string, plan: string) -> Result {
+    return json.at(redisGuard(scope, key, "", 1, plan)?, 0)
+}
+
+// Public: Standalone Redis only. Subscribe waits for one message.
+// Blocking pops fail on timeout, preserving an empty string as a valid item.
+extern fn redisWait(scope: string, op: string, key: string, value: string, ms: u64) -> Result
+
+fn publish(scope: string, channel: string, message: string) -> Result<u64> {
+    result = redisWait(scope, "PUBLISH", channel, message, 0)?
+    raw = json.at(result, 0)?
+    n = scan.integer(raw, 0)
+    if raw == "" || n.end != raw.len || n.value < 0 { return failure("invalid Redis subscriber count") }
+    return success(u64(n.value))
+}
+
+fn subscribe(scope: string, channel: string) -> Result {
+    return json.at(redisWait(scope, "SUBSCRIBE", channel, "", 0)?, 0)
+}
+
+fn blpop(scope: string, key: string, ms: u64) -> Result {
+    return json.at(redisWait(scope, "BLPOP", key, "", ms)?, 0)
+}
+
+fn brpop(scope: string, key: string, ms: u64) -> Result {
+    return json.at(redisWait(scope, "BRPOP", key, "", ms)?, 0)
+}

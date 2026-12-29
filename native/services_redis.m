@@ -325,7 +325,7 @@ vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const c
         snprintf(keys[i], sizeof keys[i], "vela:{%s:%s}:%s", scope, queue, names[i]);
         args[i + 3] = keys[i];
     }
-    int slack = !strcmp(op, "queue:slack");
+    int slack = !strcmp(op, "queue:slack") || !strcmp(op, "queue:slack-reply");
     if (slack || !strncmp(op, "cache:", 6)) {
         if (!*a || vx_len(a) > 1024) return vx_error(slack ? "invalid Slack receipt" : "invalid cache key");
         int counter = !strcmp(op, "cache:add") || !strcmp(op, "cache:counter") || !strcmp(op, "cache:reset");

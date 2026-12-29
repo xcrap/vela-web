@@ -1,6 +1,9 @@
 """Remote workers execute only registered local app handlers, never Redis-supplied code."""
 
+from base64 import b64encode
+from hashlib import sha256
 import json
+import os
 from . import calendar_jobs, redis, workflows
 from .queue import execute
 from .steps import perform
@@ -96,12 +99,23 @@ def step(app, database, program, raw):
 
 
 def run_attempt(app, database, program, prefer_flow):
-    raw = "" if prefer_flow else redis.call("queue:reserve")
+    # Publish only a digest with this reservation. A retried job receives a
+    # fresh grant. A cancelled job has no live lease to claim.
+    grant = None
+    if os.getenv("VELA_SLACK_JOB_RESPONSES") == "1":
+        grant = f"1:{os.getpid()}:{os.urandom(32).hex()}"
+
+    def reserve():
+        if not grant:
+            return redis.call("queue:reserve")
+        return redis.call("queue:reserve", b64encode(sha256(grant.encode()).digest()).decode())
+
+    raw = "" if prefer_flow else reserve()
     if not raw:
         run = redis.call("workflow:claim")
         if run:
             return step(app, database, program, run)
-        if not prefer_flow or not (raw := redis.call("queue:reserve")):
+        if not prefer_flow or not (raw := reserve()):
             return None
     job = json.loads(raw)
     number, lease = job["id"], job["lease"]
@@ -110,7 +124,8 @@ def run_attempt(app, database, program, prefer_flow):
         return redis.call("queue:current", number, lease) == "1"
 
     _, error = execute(app, database, program, job["name"], job["payload"], job["timeout"],
-                       token=f"{redis.namespace()}job:{number}", current=current, attempt=job["attempts"])
+                       token=f"{redis.namespace()}job:{number}", current=current, attempt=job["attempts"],
+                       reply_lease=grant if job.get("slack_response") else None)
     accepted = redis.call("queue:finish", number, lease, error or "") == "1"
     if accepted:
         print(f"Job {number} {job['name']} attempt {job['attempts']}: {error or 'completed'}", flush=True)

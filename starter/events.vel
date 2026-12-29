@@ -44,11 +44,15 @@ fn listen(database: string, event: string, job: string) -> Result {
 }
 
 // Each emission replaces the payload of a pending job of this listener with the same
-// key and moves its due time to the end of the window. Requires the SQLite queue.
+// key and moves its due time to the end of the window.
 fn debounce(database: string, event: string, job: string, seconds: u64) -> Result {
     if !validEvent(event) { return failure("invalid event name") }
     if seconds == 0 || seconds > maxDelay { return failure("invalid debounce window") }
-    if services.distributed() { return failure("debounced listeners require VELA_QUEUE_DRIVER=sqlite") }
+    if services.distributed() {
+        ack = services.queueCall("event:debounce", event, job, text(seconds), "")?
+        if ack != "registered" { return failure("Update Redis functions with queue:install") }
+        return success("")
+    }
     sqlite.batch(database, ruleTable() + "; " +
         "CREATE TEMP TABLE args AS SELECT ? AS event, ? AS handler, CAST(? AS INTEGER) AS delay; BEGIN IMMEDIATE; " +
         "INSERT INTO _vx_listeners(event,handler) SELECT event,handler FROM args WHERE true ON CONFLICT DO NOTHING; " +
@@ -137,7 +141,7 @@ fn fakeTarget(key: string, seconds: string) -> string {
     return key + "@" + seconds
 }
 
-// One SQL statement queues every listener of every staged emission, or none.
+// One SQL statement or Redis function dispatches the staged listeners.
 // Faked events are recorded only after that statement succeeds. Clears pending.
 fn commit(database: string, mut pending: stringVector) -> Result {
     fakes = selection()?
@@ -158,10 +162,14 @@ fn commit(database: string, mut pending: stringVector) -> Result {
     }
     if real.len > 0 {
         if services.distributed() {
-            if real.len != 1 || pending[plain + 2] != "" || pending[plain + 3] != "0" {
-                return failure("keyed, delayed and multi-event dispatch require VELA_QUEUE_DRIVER=sqlite")
+            if real.len == 1 && pending[plain + 2] == "" && pending[plain + 3] == "0" {
+                services.queueCall("event:emit", pending[plain], pending[plain + 1], "", "")?
+            } else {
+                group = "[" + joinText(real, ",") + "]"
+                if group.len > 1048576 { return failure("Event group too large") }
+                ack = services.queueCall("event:group", group, "", "", "")?
+                if ack != "queued" { return failure("Update Redis functions with queue:install") }
             }
-            services.queueCall("event:emit", pending[plain], pending[plain + 1], "", "")?
         } else {
             sqlite.exec(database, dispatchSql(rules(database)?), "[" + joinText(real, ",") + "]")?
         }

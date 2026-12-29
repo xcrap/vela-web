@@ -3,7 +3,7 @@ import slack
 // Public: queue, reply, update, delete
 
 // Queue one authorized action with a private return channel. Only the
-// matching local worker can use it. Authorize the user again in that job.
+// matching SQLite or Redis worker can use it. Authorize the user again in that job.
 extern fn slackQueueReply(database: string, receipt: string, job: string, data: string) -> Result
 extern fn slackJobRespond(database: string, job: string, body: string) -> Result
 

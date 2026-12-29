@@ -2,6 +2,7 @@
 #import "auth_store.h"
 #import "services_fake.h"
 #import "slack_signature.h"
+#import "slack.h"
 #include <curl/curl.h>
 #include <stdlib.h>
 #include <time.h>
@@ -49,25 +50,37 @@ vx_result vx_ext_slackPayload(void) {
     return encoded ? vx_ok(encoded.bytes, encoded.length) : vx_error("Invalid Slack payload");
 }
 
+typedef struct {
+    __unsafe_unretained NSMutableData *data;
+    size_t limit;
+} SlackReply;
+
 static size_t readReply(char *bytes, size_t unit, size_t count, void *target) {
-    NSMutableData *reply = (__bridge NSMutableData *)target;
-    if (!unit || count > (64 - reply.length) / unit) return 0;
+    SlackReply *buffer = target;
+    NSMutableData *reply = buffer->data;
+    if (!unit || count > (buffer->limit - reply.length) / unit) return 0;
     [reply appendBytes:bytes length:unit * count];
     return unit * count;
 }
 
-// The signed URL is itself a credential. Never attach a bot token, trace,
-// cookie or Authorization header, follow a redirect or expose a provider body.
-static BOOL postResponse(NSString *url, NSString *ca, NSData *body) {
+// The caller chooses a fixed Slack endpoint. Never forward a credential
+// across redirects or through a proxy, or expose a raw provider body.
+NSData *VWSlackPost(NSString *url, NSString *ca, NSData *body, NSString *type, NSString *authorization) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{ ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; });
     CURL *curl = ready ? curl_easy_init() : NULL;
-    if (!curl) return NO;
-    struct curl_slist *fields = curl_slist_append(NULL, "Content-Type: application/json");
+    if (!curl) return nil;
+    struct curl_slist *fields = curl_slist_append(NULL, type.UTF8String);
     NSMutableData *reply = [NSMutableData data];
+    SlackReply buffer = {reply, authorization ? 65536 : 64};
     long status = 0;
     if (!fields) goto done;
+    if (authorization) {
+        struct curl_slist *headers = curl_slist_append(fields, authorization.UTF8String);
+        if (!headers) goto done;
+        fields = headers;
+    }
 #define SET(key, value) do { if (curl_easy_setopt(curl, CURLOPT_##key, value)) goto done; } while (0)
     SET(URL, url.UTF8String);
     SET(PROXY, "");
@@ -86,14 +99,13 @@ static BOOL postResponse(NSString *url, NSString *ca, NSData *body) {
     SET(POSTFIELDSIZE_LARGE, (curl_off_t)body.length);
     SET(POSTFIELDS, body.bytes);
     SET(WRITEFUNCTION, readReply);
-    SET(WRITEDATA, (__bridge void *)reply);
+    SET(WRITEDATA, &buffer);
 #undef SET
     if (curl_easy_perform(curl) == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 done:
     curl_slist_free_all(fields);
     curl_easy_cleanup(curl);
-    return status == 200 && [[VWDecode(reply) stringByTrimmingCharactersInSet:
-                              NSCharacterSet.newlineCharacterSet] isEqual:@"ok"];
+    return status == 200 ? reply : nil;
 }
 
 static NSString *responseOrigin(BOOL queued) {
@@ -102,7 +114,7 @@ static NSString *responseOrigin(BOOL queued) {
         return nil;
     NSString *driver = env[@"VELA_QUEUE_DRIVER"];
     if (queued && (![env[@"VELA_SLACK_JOB_RESPONSES"] isEqual:@"1"] || VWIsFake(@"queue") ||
-                   (driver.length && ![driver isEqual:@"sqlite"]))) return nil;
+                   (driver.length && ![driver isEqual:@"sqlite"] && ![driver isEqual:@"redis"]))) return nil;
     NSString *port = env[@"VELA_SLACK_RESPONSE_TEST_PORT"];
     NSString *ca = env[@"VELA_SLACK_RESPONSE_TEST_CA"];
     if ([env[@"VELA_ENV"] isEqual:@"testing"]) {
@@ -121,7 +133,10 @@ static NSData *responseBody(const char *text) {
 
 static vx_result sendResponse(NSString *origin, NSString *path, NSData *body) {
     NSString *ca = NSProcessInfo.processInfo.environment[@"VELA_SLACK_RESPONSE_TEST_CA"];
-    if (!postResponse([origin stringByAppendingString:path], ca, body))
+    // A response URL is itself a credential. Never attach a bot token.
+    NSData *reply = VWSlackPost([origin stringByAppendingString:path], ca, body, @"Content-Type: application/json", nil);
+    if (!reply || reply.length > 64 ||
+        ![[VWDecode(reply) stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet] isEqual:@"ok"])
         return vx_error("Slack response unconfirmed");
     return vx_ok("", 0);
 }
@@ -156,20 +171,63 @@ static id queueTransaction(NSString *database, id (^work)(VAStore *)) {
     return result;
 }
 
-vx_result VASlackCipher(const char *input, const char *job, BOOL decrypt);
-
 // Authenticate the exact job, its projected action, expiry and environment.
 // The Vela-facing application cipher uses a different key domain.
 static NSString *protectPath(NSString *input, BOOL decrypt, NSString *origin, NSString *database,
                              NSNumber *job, NSString *name, NSString *payload, NSNumber *expires) {
     NSString *binding = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%@\n%@", origin,
-        database.stringByResolvingSymlinksInPath, job, expires, name, payload];
+        job ? database.stringByResolvingSymlinksInPath : database, job.stringValue ?: @"redis", expires, name, payload];
     NSString *purpose = [VADigest(binding) base64EncodedStringWithOptions:0];
     vx_result result = VASlackCipher(input.UTF8String, purpose.UTF8String, decrypt);
     NSString *output = vx_len(result.error) ? nil : @(result.value);
     vx_release(result.value);
     vx_release(result.error);
     return output;
+}
+
+// Use the queue adapter's namespace, TLS and Cluster checks. Do not rely on
+// identical SQLite paths on different hosts. Redis assigns its own job ID
+// during the atomic receipt and enqueue, so bind the sealed path to the
+// queue, projected action, handler, origin and expiry instead.
+static NSString *redisScope(void) {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSString *scope = env[@"VELA_REDIS_NAMESPACE"], *queue = env[@"VELA_QUEUE"];
+    if (!queue.length) queue = @"default";
+    if (!VWMatch(scope, @"[A-Za-z0-9._-]{1,64}") || !VWMatch(queue, @"[A-Za-z0-9._-]{1,64}")) return nil;
+    return [NSString stringWithFormat:@"vela:{%@:%@}:", scope, queue];
+}
+
+vx_result vx_ext_queueCall(const char *, const char *, const char *, const char *, const char *);
+
+static NSString *redisSlack(NSString *operation, NSString *a, NSString *b, NSString *c, NSString *d) {
+    const char *op = VWText(operation), *first = VWText(a), *second = VWText(b), *third = VWText(c), *last = VWText(d);
+    vx_result result = vx_ext_queueCall(op, first, second, third, last);
+    NSString *output = vx_len(result.error) || vx_len(result.value) > 65536 ? nil : @(result.value);
+    vx_release(result.value);
+    vx_release(result.error);
+    vx_release(op);
+    vx_release(first);
+    vx_release(second);
+    vx_release(third);
+    vx_release(last);
+    return output;
+}
+
+static NSString *claimRedis(NSString *origin, NSString *token, NSString *attempt, NSString *lease, NSString *name) {
+    NSString *scope = redisScope(), *prefix = [scope stringByAppendingString:@"job:"];
+    if (!scope || ![token hasPrefix:prefix]) return nil;
+    NSString *number = [token substringFromIndex:prefix.length];
+    if (!VWMatch(number, @"[1-9][0-9]{0,18}")) return nil;
+    NSString *owner = [VADigest(lease) base64EncodedStringWithOptions:0];
+    NSString *result = redisSlack(@"queue:slack-claim", number, owner, name, attempt);
+    if (!result.length || !VWValidJSONObject(VWUTF8(result))) return nil;
+    NSDictionary *claim = [NSJSONSerialization JSONObjectWithData:VWUTF8(result) options:0 error:NULL];
+    if (![claim[@"sealed"] isKindOfClass:NSString.class] || ![claim[@"payload"] isKindOfClass:NSString.class] ||
+        ![claim[@"expires"] isKindOfClass:NSNumber.class] || ![claim[@"deadline"] isKindOfClass:NSNumber.class])
+        return nil;
+    NSString *path = protectPath(claim[@"sealed"], YES, origin, scope, nil, name, claim[@"payload"],
+                                 @([claim[@"expires"] longLongValue]));
+    return MIN([claim[@"expires"] longLongValue], [claim[@"deadline"] longLongValue]) > time(NULL) ? path : nil;
 }
 
 static const char *replySchema =
@@ -195,6 +253,17 @@ vx_result vx_ext_slackQueueReply(const char *file, const char *receipt, const ch
         return vx_error("Slack job response unavailable");
     long long signedAt = VWHeader(@"x-slack-request-timestamp").longLongValue;
     NSNumber *expires = @(MIN(signedAt, time(NULL)) + 1800);
+    if ([NSProcessInfo.processInfo.environment[@"VELA_QUEUE_DRIVER"] isEqual:@"redis"]) {
+        NSString *scope = redisScope();
+        NSString *sealed = scope ? protectPath(path, NO, origin, scope, nil, @(job), @(data), expires) : nil;
+        if (!sealed) return vx_error("Cannot queue Slack response");
+        NSString *grant = VAJSON(@{@"sealed":sealed, @"expires":expires});
+        NSString *status = redisSlack(@"queue:slack-reply", @(receipt), @(job), @(data), grant);
+        if (![status isEqual:@"accepted"] && ![status isEqual:@"duplicate"])
+            return vx_error("Cannot queue Slack response");
+        state[@"slack.sent"] = @YES;
+        return vx_ok("", 0);
+    }
     id queued = queueTransaction(database, ^id(VAStore *db) {
         if (sqlite3_exec(db->local, replySchema, NULL, NULL, NULL) != SQLITE_OK) return nil;
         NSArray *key = @[@(receipt)];
@@ -219,7 +288,7 @@ vx_result vx_ext_slackJobRespond(const char *file, const char *job, const char *
     NSString *token = env[@"VELA_JOB_ID"], *attempt = env[@"VELA_JOB_ATTEMPT"];
     NSString *lease = env[@"VELA_SLACK_JOB_LEASE"], *origin = responseOrigin(YES);
     if (!origin || VWCurrent() || !VWMatch(lease, @"[1-9][0-9]{0,18}:[1-9][0-9]{0,9}:[a-f0-9]{64}") ||
-        !VWMatch(token, @"job:[1-9][0-9]{0,18}") || !VWMatch(attempt, @"[1-9][0-9]{0,2}"))
+        !VWMatch(attempt, @"[1-9][0-9]{0,2}"))
         return vx_error("Slack job response unavailable");
     // A nested job or an orphan cannot inherit the original worker's grant.
     NSArray *grant = [lease componentsSeparatedByString:@":"];
@@ -227,6 +296,12 @@ vx_result vx_ext_slackJobRespond(const char *file, const char *job, const char *
     NSData *body = responseBody(text);
     if (!body) return vx_error("Invalid Slack response");
     NSString *database = @(file), *name = @(job);
+    if ([env[@"VELA_QUEUE_DRIVER"] isEqual:@"redis"]) {
+        NSString *path = claimRedis(origin, token, attempt, lease, name);
+        if (!path) return vx_error("Slack job response unavailable");
+        return sendResponse(origin, path, body);
+    }
+    if (!VWMatch(token, @"job:[1-9][0-9]{0,18}")) return vx_error("Slack job response unavailable");
     NSNumber *number = @([token substringFromIndex:4].longLongValue);
     __block long long deadline = 0;
     NSString *path = queueTransaction(database, ^id(VAStore *db) {
