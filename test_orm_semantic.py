@@ -34,6 +34,23 @@ fn run(path: string, op: string) -> Result {
     if op == "bad-name" { index.column = "other,embedding" }
     if op == "batch" { return ormSemantic.enqueueAll(scope, index, 2) }
     if op == "repair" { return ormSemantic.enqueueMany(scope, index, "[1,2,3,4,99]") }
+    if op == "both" || op == "veto" || op == "expose" {
+        fields = "id, title"
+        if op == "expose" { fields = "id, EMBEDDING" }
+        return ormSemantic.withKeywords(scope, index, "public_notes", fields, fn[op](db) {
+            if op == "expose" { fail("Unexpected model callback") }
+            orm.insert(db, "notes", "{\"title\":\"First\",\"body\":\"Draft\",\"tenant\":\"red\"}")?
+            orm.begin(db)?
+            orm.insert(db, "notes", "{\"title\":\"Discard\",\"tenant\":\"red\"}")?
+            orm.rollback(db)?
+            orm.update(orm.where(orm.table(db, "notes"), "id", "1"), "{\"body\":\"Final\"}")?
+            if op == "veto" { return failure("Declined") }
+            return success("true")
+        })
+    }
+    if op == "keywords" {
+        return ormsearch.enqueueMany(scope, "public_notes", "id, title", "[1]")
+    }
     if op == "pending" {
         task = ormAsync.count(scope, 10000)?
         attempt = ormSemantic.drain(scope, index, 10, fn[](s) {
@@ -157,6 +174,29 @@ class Semantic(unittest.TestCase):
         self.assertEqual(self.queued(), [])
         self.assertEqual(self.client("query"), [{"score": 1, "row": {"id": 1, "title": "  First "}}])
         self.client("blank", ok=False)
+
+    def test_both_queues_share_one_commit_and_have_independent_delivery(self):
+        self.client("veto", ok=False)
+        self.client("expose", ok=False)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone(), (0,))
+        self.assertTrue(self.client("both"))
+        self.assertEqual(self.queued(), [("1", 0), ("1", 0)])
+        self.assertEqual(self.client("drain"), [1, 0, 0])
+        self.assertEqual(self.queued(), [("1", 0)])
+        self.assertEqual(self.db.execute("SELECT embedding FROM notes").fetchall(), [("[0,1]",)])
+        self.assertEqual(self.client("keywords"), 1)
+        self.assertEqual(self.queued(), [("1", 0)])
+
+    def test_skipped_first_or_second_queue_rolls_back_model_and_both_deliveries(self):
+        for before in (0, 1):
+            self.db.execute(f"""CREATE TRIGGER skip BEFORE INSERT ON _vx_search_outbox
+                WHEN (SELECT count(*) FROM _vx_search_outbox) = {before}
+                BEGIN SELECT RAISE(IGNORE); END""")
+            self.client("both", ok=False)
+            self.assertEqual(self.queued(), [])
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone(), (0,))
+            self.db.execute("DROP TRIGGER skip")
 
     def test_only_visible_nonblank_text_reaches_embedder(self):
         self.db.executescript("""

@@ -40,6 +40,17 @@ fn durable(query: orm.Query, index: Index, work: scoped fn(string) -> Result) ->
     return ormsearch.recordScope(query, index.name, "id," + index.fields, scope, false, work)
 }
 
+// Public: queue keyword and embedding updates for the same visible rows.
+// The keyword document must not include the asynchronously written vector.
+fn withKeywords(query: orm.Query, index: Index, keywordIndex: string, columns: string,
+    work: scoped fn(string) -> Result) -> Result {
+    semantic = destination(query, index)?
+    keywords = ormsearch.outboxKey(query, keywordIndex, columns)?
+    names = stringVector()
+    ormVector.columns(columns, index.column, mut names)?
+    return ormsearch.recordScopes(query, keywordIndex, columns, keywords, semantic, false, work)
+}
+
 fn enqueueMany(query: orm.Query, index: Index, ids: string) -> Result {
     return ormsearch.stageList(query.database, destination(query, index)?, ids)
 }

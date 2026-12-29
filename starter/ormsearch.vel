@@ -423,10 +423,18 @@ fn recordChanges(query: orm.Query, index: string, columns: string, debounce: boo
 // separate delivery state. The caller computes the destination fingerprint.
 fn recordScope(query: orm.Query, index: string, columns: string, scope: string, debounce: bool,
     work: scoped fn(string) -> Result) -> Result {
+    return recordScopes(query, index, columns, scope, "", debounce, work)
+}
+
+// Keep both destinations inside one outer transaction. The native change
+// list is a snapshot, so both passes observe identical committed savepoints.
+fn recordScopes(query: orm.Query, index: string, columns: string, scope: string, additional: string,
+    debounce: bool, work: scoped fn(string) -> Result) -> Result {
     checkScope(query, index, columns, "begin")?
     result = work(query.database)
     if result.ok {
         staged = stageChanges(query, scope, debounce)
+        if staged.ok && additional != "" { staged = stageChanges(query, additional, debounce) }
         if !staged.ok { result = failure(staged.error) }
     }
     if !result.ok {

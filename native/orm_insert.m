@@ -120,5 +120,13 @@ id vwUpsert(VWConnection *db, NSString *table, NSArray *args, NSString **error) 
     NSString *action = db.mysql ? @" ON DUPLICATE KEY UPDATE " :
         [NSString stringWithFormat:@" ON CONFLICT (%@) DO UPDATE SET ", conflict];
     NSString *suffix = [action stringByAppendingString:[updates componentsJoinedByString:@", "]];
-    return insert(db, table, rows, suffix, NO, error) ? @(rows.count) : nil;
+    NSNumber *saved = insert(db, table, rows, suffix, NO, error);
+    if (!saved) return nil;
+    // Both SQLite and PostgreSQL count one row per conflict update. A
+    // trigger may instead skip an outbox write without raising an error.
+    // MySQL reports two for an update and has no trigger skip equivalent.
+    if (!db.mysql && [table isEqual:vwIdentifier(@"_vx_search_outbox", NO)] &&
+        saved.unsignedLongLongValue != rows.count)
+        return vwDatabaseError(error, @"Search outbox did not persist every key");
+    return @(rows.count);
 }
