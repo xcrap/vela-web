@@ -1,0 +1,125 @@
+import json
+import modelHooks
+import orm
+import ormHooks
+import support
+
+// Require canonical field names. This keeps ID and timestamp checks identical
+// on databases that disagree about case-sensitive identifiers.
+fn columns(fields: string, mut names: dict) -> Result {
+    json.index(fields, mut names)?
+    tape = array(258)
+    if names.len > 64 || json.events(fields, mut tape) != 1 + 2 * names.len {
+        return failure("Expected up to 64 distinct scalar model fields")
+    }
+    for i in 0..names.len {
+        key = keyAt(names, i)
+        if key == "" || key.len > 63 || key[0] >= '0' && key[0] <= '9' {
+            return failure("Invalid model column")
+        }
+        for c in key {
+            if c != '_' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') {
+                return failure("Expected lowercase model columns")
+            }
+        }
+        at = valueAt(names, i)
+        if fields[at] == '{' || fields[at] == '[' { return failure("Expected scalar model fields") }
+    }
+    return success(fields)
+}
+
+fn identity(key: string) -> bool {
+    return key == "id" || key == "rowid" || key == "_rowid_" || key == "oid"
+}
+
+// Values in additions win. Keep exact scalar tokens, including JSON null.
+fn combine(fields: string, additions: string, copy: bool) -> Result {
+    source = dict()
+    patch = dict()
+    columns(fields, mut source)?
+    columns(additions, mut patch)?
+    pairs = stringVector()
+    for i in 0..source.len {
+        name = keyAt(source, i)
+        generated = identity(name) || name == "created_at" || name == "updated_at"
+        if !hasKey(patch, name) && !(copy && generated) {
+            start = valueAt(source, i)
+            push(mut pairs, json.quote(name) + ":" + slice(fields, start, json.next(fields, start))?)
+        }
+    }
+    for i in 0..patch.len {
+        name = keyAt(patch, i)
+        if copy && identity(name) { return failure("A replica needs a fresh ID") }
+        start = valueAt(patch, i)
+        push(mut pairs, json.quote(name) + ":" + slice(additions, start, json.next(additions, start))?)
+    }
+    if pairs.len > 64 { return failure("Too many model fields") }
+    return success("{" + joinText(pairs, ",") + "}")
+}
+
+// Public: build a draft from an authorized scalar projection without carrying
+// the source's identity or timestamps. No database write occurs here.
+fn replicate(row: string, overrides: string) -> Result {
+    return combine(row, overrides, true)
+}
+
+// Public: build scalar changes with checked Vela value types.
+fn withText(fields: string, key: string, value: string) -> Result {
+    return combine(fields, "{" + json.quote(key) + ":" + json.quote(value) + "}", false)
+}
+
+fn withInteger(fields: string, key: string, value: i64) -> Result {
+    return combine(fields, "{" + json.quote(key) + ":" + text(value) + "}", false)
+}
+
+fn withBoolean(fields: string, key: string, value: bool) -> Result {
+    token = "false"
+    if value { token = "true" }
+    return combine(fields, "{" + json.quote(key) + ":" + token + "}", false)
+}
+
+fn withNull(fields: string, key: string) -> Result {
+    return combine(fields, "{" + json.quote(key) + ":null}", false)
+}
+
+// Sample the application clock once per write. Explicit fields from
+// imports and hooks override generated values, even when nullable.
+fn prepare(model: string, fields: string, creating: bool) -> Result {
+    defaults = "{}"
+    if modelHooks.timestamps(model) {
+        now = json.quote(support.dateText(support.unixTime(), "UTC", "yyyy-MM-dd HH:mm:ss")?)
+        defaults = "{\"updated_at\":" + now + "}"
+        if creating { defaults = "{\"created_at\":" + now + ",\"updated_at\":" + now + "}" }
+    }
+    return combine(defaults, fields, false)
+}
+
+// Public: validate the caller's fields before invoking application policy.
+fn create(database: string, model: string, fields: string) -> Result {
+    names = dict()
+    columns(fields, mut names)?
+    return ormHooks.create(database, model, fields, fn[database, model](draft) {
+        return prepare(model, modelHooks.creating(database, model, draft)?, true)
+    })
+}
+
+// Public: check for changes on the locked row before running the hook.
+// An unchanged, missing or hidden model returns zero.
+fn update(scope: orm.Query, id: string, fields: string) -> Result {
+    names = dict()
+    columns(fields, mut names)?
+    database = scope.database
+    model = scope.model
+    return ormHooks.updateIfChanged(scope, id, fields, fn[database, model](row, changes) {
+        return prepare(model, modelHooks.updating(database, model, row, changes)?, false)
+    })
+}
+
+// Public: dispatch the model's deleting hook on a locked, scoped row.
+fn delete(scope: orm.Query, id: string) -> Result {
+    database = scope.database
+    model = scope.model
+    return ormHooks.delete(scope, id, fn[database, model](row) {
+        return modelHooks.deleting(database, model, row)
+    })
+}

@@ -48,9 +48,27 @@ fn checkLimit(query: orm.Query, limit: u64) -> Result {
     return success("")
 }
 
+// Compare scalar values before adding timestamps or running a model hook.
+// Decode strings so a different JSON escape does not trigger a write.
+fn changed(row: string, fields: string) -> Result<bool> {
+    names = dict()
+    json.index(fields, mut names)?
+    for i in 0..names.len {
+        key = keyAt(names, i)
+        existing = json.raw(row, key)
+        if !existing.ok { return success(true) }
+        at = valueAt(names, i)
+        if fields[at] == '"' {
+            stored = json.getString(row, key)
+            if !stored.ok || stored.value != json.stringAt(fields, at)? { return success(true) }
+        } else if existing.value != slice(fields, at, json.next(fields, at))? { return success(true) }
+    }
+    return success(false)
+}
+
 // The read fixes the set before a hook can change its order. Retain all
 // original filters on each write, even if a hook changes a row's visibility.
-fn updateRows(query: orm.Query, id: string, limit: u64, fields: string,
+fn writeRows(query: orm.Query, id: string, limit: u64, fields: string, dirtyOnly: bool,
     updating: scoped fn(string, string) -> Result) -> Result {
     draft(fields, true)?
     selection = query
@@ -66,23 +84,41 @@ fn updateRows(query: orm.Query, id: string, limit: u64, fields: string,
         orm.referenceId(row)?
         key = json.get(row, "id")?
         if id != "" && key != id { return failure("Expected one canonical model ID") }
-        prepared = updating(row, fields)?
-        changed = orm.update(orm.where(scope, "id", key), draft(prepared, true)?)?
-        if changed != "1" { return failure("Expected to update one model") }
-        count = count + 1
+        if !dirtyOnly || changed(row, fields)? {
+            prepared = updating(row, fields)?
+            saved = orm.update(orm.where(scope, "id", key), draft(prepared, true)?)?
+            if saved != "1" { return failure("Expected to update one model") }
+            count = count + 1
+        }
         i = json.skip(rows, end)
         if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
     }
     return success(text(count))
 }
 
-// Public: pass the locked row and proposed changes to updating. Only the
-// returned changes are written. A missing or out-of-scope model returns zero.
-fn update(query: orm.Query, id: string, fields: string, updating: scoped fn(string, string) -> Result) -> Result {
+fn updateRows(query: orm.Query, id: string, limit: u64, fields: string,
+    updating: scoped fn(string, string) -> Result) -> Result {
+    return writeRows(query, id, limit, fields, false, updating)
+}
+
+fn updateById(query: orm.Query, id: string, fields: string, dirtyOnly: bool,
+    updating: scoped fn(string, string) -> Result) -> Result {
     checkScope(query)?
     if id == "" { return failure("Missing model ID") }
     orm.begin(query.database)?
-    return orm.finish(query.database, updateRows(query, id, 1, fields, updating))
+    return orm.finish(query.database, writeRows(query, id, 1, fields, dirtyOnly, updating))
+}
+
+// Public: skip the hook and write if every proposed scalar is unchanged.
+fn updateIfChanged(query: orm.Query, id: string, fields: string,
+    updating: scoped fn(string, string) -> Result) -> Result {
+    return updateById(query, id, fields, true, updating)
+}
+
+// Public: pass the locked row and proposed changes to updating. Only the
+// returned changes are written. A missing or out-of-scope model returns zero.
+fn update(query: orm.Query, id: string, fields: string, updating: scoped fn(string, string) -> Result) -> Result {
+    return updateById(query, id, fields, false, updating)
 }
 
 // Public: update the first 1–100 scoped matches in the given order.

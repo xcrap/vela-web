@@ -1,3 +1,4 @@
+#import "orm_pool.h"
 #import "db_async.h"
 #include <errno.h>
 #include <time.h>
@@ -92,7 +93,7 @@ vx_result vx_ext_dbSubmit(const char *dsn, const char *sql, const char *values, 
         return vx_error("Invalid database task");
     NSArray *bindings = vwParse(@(values));
     NSString *error = nil;
-    VWDBTask *task = VWDBStatement(@(dsn), @(sql), bindings, read, &error);
+    VWDBTask *task = VWDBStatement(vwEndpoint(@(dsn), read), @(sql), bindings, read, &error);
     if (!task) return vx_error(error.UTF8String);
     return VWDBSubmit(task, ms);
 }
@@ -170,8 +171,15 @@ static uint64_t drive(uint64_t selected, uint64_t until) {
         }
         // A sibling may have spent the remainder of this step decoding rows.
         // An await must still expire and stop its target before consuming it.
-        if (ready || (!selected && now >= until)) return ready;
+        if (ready || !until || (!selected && now >= until)) return ready;
     }
+}
+
+// A targeted zero-time poll must not get stuck behind a completed sibling.
+uint64_t vx_ext_dbReady(uint64_t key) {
+    VWDBTask *task = lookup(key);
+    if (!task || task.reactor) return 0;
+    return drive(key, 0) == key;
 }
 
 vx_result vx_ext_dbStep(uint64_t ms) {

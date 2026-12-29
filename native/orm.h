@@ -33,6 +33,9 @@ VWConnection *vwConnect(NSString *database, NSString **error);
 void VWDatabaseReset(void);
 NSDictionary *VWDatabaseStats(void);
 void vwResetStats(void);
+void vwResetSearchProfiles(void);
+id vwRegisteredModel(VWConnection *db, NSString *model, NSString *op, NSString *filters,
+                     NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error);
 void vwRecordQuery(VWConnection *connection, BOOL read, BOOL failed, uint64_t elapsed,
                    NSString *model, NSString *sql);
 vx_result vwDatabaseResult(id value, NSString *error);

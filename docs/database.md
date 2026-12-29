@@ -30,6 +30,45 @@ export VELA_DATABASE_URL='postgresql://dev@127.0.0.1:5432/notebook'
 
 For a remote PostgreSQL deployment, supply `sslmode=verify-full` and the trusted CA in the libpq configuration. With `VELA_ENV=production`, the adapter forces that mode for PostgreSQL TCP connections. The MySQL adapter requires verified TLS for remote hosts. Use a separate account with schema privileges when running migrations. Keep the web account limited to the data its handlers need.
 
+### Session pools and read replicas
+
+Each synchronous worker normally keeps one database session. Configure [ormConnections](../starter/ormConnections.vel) before the first query. A small pool lets a worker keep idle sessions for named databases during this request. A route selects one of up to 16 replicas for reads. Supply only trusted connection strings with the same driver as the writer. For a network database, give the replica account read-only privileges and require verified TLS.
+
+```vela
+import orm
+import ormConnections
+
+fn published(writer: string, reader: string) -> Result {
+    ormConnections.pool(4)?
+    ormConnections.replica(writer, reader)?
+    return orm.all(orm.where(orm.table(writer, "books"), "published", "1"))
+}
+```
+
+Choose 1–16 synchronous sessions per worker, including the active writer. A replica requires at least two. Registering a route without calling `pool` selects two. Switching databases evicts the least recently used idle session when necessary. In-memory SQLite sessions are never pooled. A worker clears routes and closes idle sessions after a request. Database futures continue to own independent connections outside this limit.
+
+Transactions always use the writer. After a write attempt or batch submission, subsequent reads on the same route use the writer even if the operation failed or was cancelled. This applies to model reads and raw database futures. Finish a write before depending on its result. For a JSON array of replica URLs use `ormConnections.replicas(writer, readers, true)`. Passing false permits stale reads after writes. For a fresh visibility check, call `ormConnections.useWriter(writer)?` on a registered route first. Keep search workers, authorization decisions and read-modify-write operations on the writer. Replication itself is an operator responsibility.
+
+### Pull rows from a future
+
+[ormStream](../starter/ormStream.vel) starts a bounded keyset scan. Use an unordered, unpaged query with signed integer IDs and a page size from 1 to 1,000. Each page uses a separate database future. The boundary and all pages use the writer, pinning reads for that route for the rest of the request. The initial maximum ID excludes later appends. Pass true to scan downward from the other end. This is a bounded range, not a transaction snapshot.
+
+```vela
+import orm
+import ormStream
+
+fn titles(database: string) -> Result {
+    stream = ormStream.start(orm.table(database, "books"), 32, false, 5000)?
+    while !stream.done {
+        stream = ormStream.next(stream)?
+        if stream.row != "" { print(stream.row) }
+    }
+    return success("")
+}
+```
+
+`next` waits for one row or completion. Use `poll` to take one nonblocking step. An empty row with `done` false means the stream needs another poll. Yield to other work between polls. One deadline of 1–30,000 milliseconds covers the whole scan. Only the latest state owns the ticket. For early exit, assign `stream = ormStream.close(stream)?` to cancel any outstanding page and discard buffered rows. A failed operation consumes its ticket. The [stream tests](../test_orm_stream.py) exercise cancellation, errors, empty results and progress alongside another ready future.
+
 ## Database futures
 
 Use [db.vel](../starter/db.vel) when two queries can run independently. This controller helper starts a page and a count together. Either may finish first. The pair always returns the page on the left and the count on the right.
@@ -262,7 +301,7 @@ The first command creates a numbered migration for a table with generated IDs, t
 | Modifiers | `nullable`, `unique`, scalar `default`, string `length`, decimal `precision` and `scale`, integer bounds `min` and `max`, enum `values` |
 | Foreign keys | `references` during creation, with `on_delete` and `on_update` actions of `cascade`, `restrict`, `set null` or `no action` |
 
-Use lowercase identifiers of at most 63 characters. Match a generated `id` with `bigint` foreign keys. A composite primary key is useful on pivot tables. The ordinary model API expects an `id` column. A named index may set `unique` to true. For populated tables, choose a nullable column or a compatible default when adding a field. Both timestamps default to creation time. The application supplies later changes to `updated_at`. Schema support extends beyond the field types accepted by the JSON query builder and record generator.
+Use lowercase identifiers of at most 63 characters. Match a generated `id` with `bigint` foreign keys. A composite primary key is useful on pivot tables. The ordinary model API expects an `id` column. A named index may set `unique` to true. For populated tables, choose a nullable column or a compatible default when adding a field. Both timestamps default to creation time. The [model layer](model-lifecycle.md) manages later changes to `updated_at`. Supply them explicitly for lower-level queries. Schema support extends beyond the field types accepted by the JSON query builder and record generator.
 
 The compiled release includes the schema interpreter and the application's migration files. Run `./web db:migrate --storage /path/to/data`, `db:status`, `db:seed` or `db:rollback` with its bundled launcher. Generate code, edit migrations and preview SQL from the source app. Use `--dialect mysql` for MariaDB previews.
 
@@ -488,6 +527,8 @@ fn revise(db: string, code: string) -> Result {
 
 ### Model hooks and deleting by ID
 
+For a reusable policy with automatic timestamps, typed drafts and replication, see [model writes](model-lifecycle.md).
+
 Use [ormHooks.vel](../starter/ormHooks.vel) when a write should first pass through application code. A creating hook receives the proposed insert. An updating hook receives the locked row and the proposed changes. Each returns a JSON object containing the fields to write, or a failure to veto the write. A deleting hook receives the locked row. Return success to allow deletion.
 
 This example assumes an `articles` table with a unique primary key `id`, a `tenant` column, text columns `title` and `slug`, and an integer `locked` flag defaulting to zero.
@@ -658,6 +699,8 @@ For just the parent records call `ormSearchQuery.models(visible, "public_essays"
 Combine up to 16 filters with AND and up to eight distinct sort fields in priority order. Pass `true` to `orderBy` for descending order. Use `whereText` and `whereBoolean` with `=` or `!=`. Signed `whereInteger` also accepts `<`, `<=`, `>` and `>=`. Use `whereIn` or `whereNotIn` with a JSON array of 1–100 strings or signed integers. Text literals accept 1–512 bytes and exclude quotes, backslashes and control characters. Keep the encoded clauses within 64 KiB. Invalid options and other providers fail before a request. See the [loopback tests](../test_orm_search_query.py) for the request body and query counts.
 
 ### Synchronize models after commit
+
+To capture ordinary writes without wrapping each operation, [register a search profile](search-profiles.md).
 
 Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
 
@@ -958,7 +1001,7 @@ A missing or malformed parameter on a matched action returns 400. A noncanonical
 
 ## Transactions and workers
 
-Each worker reuses one ORM connection. Switching databases closes the previous session and is disallowed during a transaction or while committed model events are waiting. The first call of the next request checks a reused server connection. Writes are never automatically replayed. A failed commit may leave the result unknown, so reconcile the data before retrying.
+By default each worker reuses one ORM connection. Switching databases closes the previous session unless [pooling](#session-pools-and-read-replicas) is enabled. Switching is disallowed during a transaction or while committed model events are waiting. The first call of the next request checks a reused server connection. Writes are never automatically replayed. A failed commit may leave the result unknown, so reconcile the data before retrying.
 
 ```vela
 import orm

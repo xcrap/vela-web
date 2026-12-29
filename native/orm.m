@@ -247,7 +247,7 @@ vx_result vx_ext_ormRun(const char *database, const char *model, const char *op,
     @autoreleasepool {
         NSString *error;
         VWConnection *db = vwConnect(@(database), &error);
-        id value = db ? vwRunModel(db, @(model), @(op), @(filters), @(order), page, size, @(fields), &error) : nil;
+        id value = db ? vwRegisteredModel(db, @(model), @(op), @(filters), @(order), page, size, @(fields), &error) : nil;
         return vwDatabaseResult(value, error);
     }
 }

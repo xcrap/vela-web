@@ -123,6 +123,26 @@ static NSData *queryBody(NSString *value, uint64_t offset, uint64_t limit) {
     return [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
 }
 
+// Settings change only the three field lists represented by a Vela profile.
+// No other options, wildcards or nested rules can reach this endpoint.
+static NSData *settingsBody(NSString *value) {
+    NSDictionary *input = [NSJSONSerialization JSONObjectWithData:VWUTF8(value) options:0 error:NULL];
+    if (![input isKindOfClass:NSDictionary.class] || input.count != 3) return nil;
+    for (NSString *name in @[@"searchableAttributes", @"filterableAttributes", @"sortableAttributes"]) {
+        NSArray *items = input[name];
+        if (![items isKindOfClass:NSArray.class] || items.count > 64 ||
+            ([name isEqual:@"searchableAttributes"] && !items.count) ||
+            ([name isEqual:@"filterableAttributes"] && ![items containsObject:@"id"])) return nil;
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSString *field in items) {
+            if (![field isKindOfClass:NSString.class] || !VWMatch(field, @"[A-Za-z_][A-Za-z0-9_]{0,62}") ||
+                [seen containsObject:field]) return nil;
+            [seen addObject:field];
+        }
+    }
+    return [NSJSONSerialization dataWithJSONObject:input options:0 error:NULL];
+}
+
 static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_t offset, uint64_t limit) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     // Another selected provider never receives or unlocks Meilisearch credentials.
@@ -148,6 +168,11 @@ static vx_result perform(NSString *op, NSString *index, NSString *value, uint64_
                      : [NSJSONSerialization dataWithJSONObject:@{@"q":value, @"limit":@(limit), @"offset":@(offset)}
                                                        options:0 error:NULL];
         if (!body) return vx_error("Invalid search options");
+    } else if ([op isEqual:@"settings"]) {
+        url = [base stringByAppendingString:@"/settings"];
+        method = @"PATCH";
+        body = settingsBody(value);
+        if (!body) return vx_error("Invalid search index settings");
     } else if (task) {
         if (!taskId(value)) return vx_error("Invalid search task ID");
         url = [NSString stringWithFormat:@"%@/tasks/%@", origin, value];

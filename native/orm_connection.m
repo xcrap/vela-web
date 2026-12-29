@@ -1,3 +1,4 @@
+#import "orm_pool.h"
 #import "db_async.h"
 #include <time.h>
 
@@ -36,7 +37,13 @@ static uint64_t nanoseconds(void) {
     if (values.count > 128) return vwDatabaseError(error, @"Too many bound values");
     _statements++;
     uint64_t start = _typedRows ? 0 : nanoseconds();
-    id result = [self send:sql values:values read:read error:error];
+    NSString *target = _typedRows || (read && _depth) ? _database : vwEndpoint(_database, read);
+    VWConnection *session = [target isEqual:_database] ? self : vwCheckout(target, nil, error);
+    id result = [session send:sql values:values read:read error:error];
+    if (session != self) {
+        if (!result) [session close];
+        else vwPark(session);
+    }
     if (!_typedRows) vwRecordQuery(self, read, !result, nanoseconds() - start, model, sql);
     if (!result) {
         // Do not replay a failed write. Probe the session before the next
@@ -116,15 +123,8 @@ VWConnection *vwConnect(NSString *database, NSString **error) {
     if (connection.depth) return vwDatabaseError(error, @"A transaction cannot switch databases");
     if (connection.events.count || connection.reservedEvents)
         return vwDatabaseError(error, @"Drain pending model events before switching databases");
-    BOOL postgres = [database hasPrefix:@"postgresql://"] || [database hasPrefix:@"postgres://"];
-    BOOL mysql = [database hasPrefix:@"mysql://"] || [database hasPrefix:@"mariadb://"];
-    if (!database.length || (!postgres && !mysql && [database containsString:@"://"]))
-        return vwDatabaseError(error, @"Expected SQLite path, postgresql:// or mysql://");
-    [connection close];
-    connection = [VWConnection new];
-    connection.database = database;
-    connection.postgres = postgres;
-    connection.mysql = mysql;
+    connection = vwCheckout(database, connection, error);
+    if (!connection) return nil;
     worker[key] = connection;
     return connection;
 }
@@ -137,6 +137,8 @@ BOOL VWTransactionActive(void) {
 void VWDatabaseReset(void) {
     VWDBReset();
     vwResetStats();
+    vwResetSearchProfiles();
+    vwResetPool();
     NSMutableDictionary *worker = NSThread.currentThread.threadDictionary;
     VWConnection *connection = worker[key];
     if (connection.depth || connection.failed) {

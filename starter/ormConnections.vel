@@ -1,0 +1,23 @@
+// Public: Configure a request's worker-local sessions before the first query.
+// Only pass trusted connection names from deployment configuration.
+import json
+
+extern fn ormPool(size: u64) -> Result
+extern fn ormRoute(writer: string, readers: string, mode: u64) -> Result
+
+fn pool(size: u64) -> Result {
+    return ormPool(size)
+}
+
+fn replica(writer: string, reader: string) -> Result {
+    return ormRoute(writer, "[" + json.quote(reader) + "]", 1)
+}
+
+fn replicas(writer: string, readers: string, sticky: bool) -> Result {
+    if sticky { return ormRoute(writer, readers, 1) }
+    return ormRoute(writer, readers, 0)
+}
+
+fn useWriter(writer: string) -> Result {
+    return ormRoute(writer, "", 2)
+}

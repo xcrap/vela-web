@@ -1,0 +1,17 @@
+// Application-owned model policy. Dispatch on the trusted table name.
+// Each hook runs inside the write transaction. Return failure to veto.
+fn timestamps(model: string) -> bool {
+    return true
+}
+
+fn creating(database: string, model: string, fields: string) -> Result {
+    return success(fields)
+}
+
+fn updating(database: string, model: string, row: string, changes: string) -> Result {
+    return success(changes)
+}
+
+fn deleting(database: string, model: string, row: string) -> Result {
+    return success("")
+}

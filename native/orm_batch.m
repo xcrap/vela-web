@@ -1,3 +1,4 @@
+#import "orm_pool.h"
 #import "db_async.h"
 #include <stdio.h>
 #include <unistd.h>
@@ -183,6 +184,7 @@ vx_result vx_ext_modelBatch(const char *dsn, const char *commands, uint64_t sing
         owner.reservedEvents += reserve;
         task.batch = @{@"database":owner.database, @"steps":steps, @"single":@(single),
                        @"observed":owner.observed.allObjects ?: @[]};
+        vwEndpoint(owner.database, NO);
         vx_result result = VWDBSubmit(task, ms);
         if (vx_len(result.error)) [task stop];
         return result;

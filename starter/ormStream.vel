@@ -1,0 +1,123 @@
+import db
+import json
+import orm
+import ormAsync
+import scan
+
+// Public: Pull one row at a time without blocking for the next page.
+// Keep only the latest state. Each ticket has exactly one consumer.
+struct Stream {
+    spec: string
+    ticket: u64
+    deadline: u64
+    rows: string
+    position: u64
+    token: string
+    row: string
+    done: bool
+}
+
+extern fn ormStreamWriter(database: string) -> Result
+extern fn dbReady(ticket: u64) -> u64
+
+fn start(query: orm.Query, size: u64, descending: bool, ms: u64) -> Result<Stream> {
+    if size == 0 || size > 1000 || query.number != 0 || query.size != 0 || query.ordering != "" {
+        return failure("Expected an unordered, unpaged query and a page size from 1 to 1000")
+    }
+    if ms == 0 || ms > 30000 { return failure("Invalid database deadline") }
+    op = "max"
+    if descending { op = "min" }
+    spec = "{\"database\":" + json.quote(query.database) + ",\"model\":" + json.quote(query.model) +
+        ",\"filters\":" + json.quote(query.filters) + ",\"size\":" + text(size) + ",\"op\":" + json.quote(op) + "}"
+    deadline = db.dbClock() + ms
+    ormStreamWriter(query.database)?
+    task = ormAsync.execute(query, op, "id", ms)?
+    return success(Stream(spec, task.id, deadline, "", 0, "", "", false))
+}
+
+fn cancel(stream: Stream) -> Result {
+    if stream.ticket != 0 { return db.cancel(db.Future(stream.ticket)) }
+    return success("")
+}
+
+fn close(stream: Stream) -> Result<Stream> {
+    cancel(stream)?
+    return success(Stream("", 0, 0, "", 0, "", "", true))
+}
+
+fn fetch(stream: Stream, boundary: string) -> Result<Stream> {
+    spec = stream.spec
+    query = orm.table(json.getString(spec, "database")?, json.getString(spec, "model")?)
+    query.filters = json.getString(spec, "filters")?
+    descending = json.getString(spec, "op")? == "min"
+    size = scan.integer(json.get(spec, "size")?, 0)
+    if boundary != "" {
+        value = scan.integer(boundary, 0)
+        if value.end != boundary.len || text(value.value) != boundary { return failure("Expected signed integer IDs") }
+        comparison = "<="
+        if descending { comparison = ">=" }
+        query = orm.whereCompare(query, "id", comparison, boundary)
+        spec = "{\"database\":" + json.quote(query.database) + ",\"model\":" + json.quote(query.model) +
+            ",\"filters\":" + json.quote(query.filters) + ",\"size\":" + text(size.value) +
+            ",\"op\":" + json.quote(json.getString(spec, "op")?) + "}"
+    }
+    now = db.dbClock()
+    if now >= stream.deadline { return failure("Database deadline expired") }
+    ordered = orm.orderBy(query, "id", descending)
+    ticket = ormAsync.cursor(ordered, stream.token, u64(size.value), stream.deadline - now)?
+    return success(Stream(spec, ticket.id, stream.deadline, "[]", 0, "", "", false))
+}
+
+// The empty row means the driver needs another poll, unless done is set.
+fn advance(stream: Stream, wait: bool) -> Result<Stream> {
+    if stream.done { return success(stream) }
+    state = stream
+    state.row = ""
+    if db.dbClock() >= state.deadline {
+        cancel(state)?
+        return failure("Database deadline expired")
+    }
+    if state.ticket != 0 {
+        task = db.Future(state.ticket)
+        if !db.live(task) || db.watching(task) { return failure("Expected a live unwatched stream ticket") }
+        if !wait && dbReady(state.ticket) == 0 { return success(state) }
+        result = db.await(task)?
+        state.ticket = 0
+        if db.dbClock() >= state.deadline { return failure("Database deadline expired") }
+        if state.rows == "" {
+            if result == "null" {
+                state.done = true
+                return success(state)
+            }
+            return fetch(state, result)
+        }
+        state.rows = json.raw(result, "data")?
+        state.position = json.skip(state.rows, 1)
+        if json.raw(result, "next_cursor")? != "null" { state.token = json.getString(result, "next_cursor")? }
+    }
+    rows = state.rows
+    pos = state.position
+    if pos >= rows.len { return failure("Invalid stream position") }
+    if rows[pos] == ']' {
+        if state.token != "" { return fetch(state, "") }
+        state.done = true
+        return success(state)
+    }
+    end = json.next(rows, pos)
+    if rows[pos] != '{' || end == 0 { return failure("Expected a model row") }
+    state.row = slice(rows, pos, end)?
+    pos = json.skip(rows, end)
+    if pos < rows.len && rows[pos] == ',' { pos = json.skip(rows, pos + 1) }
+    state.position = pos
+    return success(state)
+}
+
+fn poll(stream: Stream) -> Result<Stream> {
+    return advance(stream, false)
+}
+
+fn next(stream: Stream) -> Result<Stream> {
+    state = advance(stream, true)?
+    while !state.done && state.row == "" { state = advance(state, true)? }
+    return success(state)
+}

@@ -1,3 +1,4 @@
+#import "orm_pool.h"
 #import "db_async.h"
 
 // The same builder validates predicates, projections, joins and row shapes for
@@ -24,6 +25,7 @@
     if (_pending || _completed.count >= 64 ||
         (_completed.count && (!read || ![_completed[0][2] boolValue])))
         return vwDatabaseError(error, @"Unexpected model statement");
+    if (!_completed.count) self.database = vwEndpoint(_owner.database, read);
     _pending = VWDBStatement(self.database, sql, values, read, error);
     _lookupModel = model;
     return nil;

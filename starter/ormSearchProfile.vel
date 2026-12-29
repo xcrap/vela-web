@@ -1,0 +1,113 @@
+import ai
+import json
+import orm
+import ormsearch
+import ormSearchQuery
+import ormSemantic
+import ormVector
+
+// A profile is application configuration. Keep all field lists and the
+// visibility query independent of request parameters.
+struct Profile {
+    index: string
+    columns: string
+    searchable: string
+    filterable: string
+    sortable: string
+}
+
+extern fn ormSearchWatch(database: string, model: string, keys: string, fields: string,
+    vectors: string, inputs: string, column: string, filtered: u64) -> Result
+
+fn list(names: string, projection: dict, includeId: bool) -> Result {
+    selected = dict()
+    ormSearchQuery.fields(names, mut selected)?
+    if includeId { selected["id"] = 1 }
+    items = stringVector()
+    for i in 0..selected.len {
+        name = keyAt(selected, i)
+        if !hasKey(projection, name) { return failure("Search settings require projected fields") }
+        push(mut items, json.quote(name))
+    }
+    return success("[" + joinText(items, ",") + "]")
+}
+
+fn settings(profile: Profile) -> Result {
+    public = dict()
+    ormSearchQuery.fields(profile.columns, mut public)?
+    if !ormsearch.searchName(profile.index) || !hasKey(public, "id") || public.len > 64 || profile.searchable == "" {
+        return failure("Expected a search index, projected id and searchable fields")
+    }
+    return success("{\"searchableAttributes\":" + list(profile.searchable, public, false)? +
+        ",\"filterableAttributes\":" + list(profile.filterable, public, true)? +
+        ",\"sortableAttributes\":" + list(profile.sortable, public, false)? + "}")
+}
+
+// Public: deploy the three Meilisearch settings and return a task receipt.
+fn configure(profile: Profile) -> Result {
+    if ormsearch.provider()? != "meilisearch" { return failure("Index settings require Meilisearch") }
+    return ormsearch.ormSearch("settings", profile.index, settings(profile)?, 0, 0)
+}
+
+fn options(profile: Profile) -> ormSearchQuery.Options {
+    return ormSearchQuery.options(profile.filterable, profile.sortable)
+}
+
+fn filtered(query: orm.Query) -> u64 {
+    if query.filters != "" { return 1 }
+    return 0
+}
+
+// Public: automatically queue ordinary single-row writes to this model.
+// The worker uses the same visibility query, index and projection.
+fn watch(query: orm.Query, profile: Profile) -> Result {
+    settings(profile)?
+    key = ormsearch.outboxKey(query, profile.index, profile.columns)?
+    return ormSearchWatch(query.database, query.model, key, profile.columns, "", "", "", filtered(query))
+}
+
+// Public: watch just the semantic index, without a keyword provider.
+fn watchEmbeddings(query: orm.Query, index: ormSemantic.Index) -> Result {
+    key = ormSemantic.destination(query, index)?
+    return ormSearchWatch(query.database, query.model, "", "", key, index.fields, index.column, filtered(query))
+}
+
+// Public: subscribe both indexes atomically. The vector itself stays private.
+fn watchBoth(query: orm.Query, profile: Profile, index: ormSemantic.Index) -> Result {
+    settings(profile)?
+    names = stringVector()
+    ormVector.columns(profile.columns, index.column, mut names)?
+    words = ormsearch.outboxKey(query, profile.index, profile.columns)?
+    vectors = ormSemantic.destination(query, index)?
+    return ormSearchWatch(query.database, query.model, words, profile.columns,
+        vectors, index.fields, index.column, filtered(query))
+}
+
+// Public: remove this request's registration. Already staged rows survive.
+fn forget(database: string, model: string) -> Result {
+    return ormSearchWatch(database, model, "", "", "", "", "", 0)
+}
+
+fn checkEncoder(provider: string, model: string) -> Result {
+    if provider != "openai" && provider != "gemini" || model == "" || model.len > 128 {
+        return failure("Expected an OpenAI or Gemini embedding model")
+    }
+    return success("")
+}
+
+// Public: run from a recurring worker with an explicitly configured AI model.
+fn refresh(query: orm.Query, index: ormSemantic.Index, limit: u64, provider: string, model: string)
+    -> Result<ormsearch.Delivery> {
+    checkEncoder(provider, model)?
+    return ormSemantic.drain(query, index, limit, fn[provider, model](content) {
+        return ai.embedWith(provider, model, content)
+    })
+}
+
+fn nearest(query: orm.Query, index: ormSemantic.Index, words: string, fields: string,
+    options: ormVector.Options, provider: string, model: string) -> Result {
+    checkEncoder(provider, model)?
+    return ormSemantic.nearest(query, index, words, fields, options, fn[provider, model](content) {
+        return ai.embedWith(provider, model, content)
+    })
+}
