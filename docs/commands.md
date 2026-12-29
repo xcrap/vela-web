@@ -108,13 +108,13 @@ The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, 
 | Task | Commands and guides |
 | --- | --- |
 | Application | [`package:new`, `package:add`, `package:discover`, `package:list` and `call`](development.md), [`tick:work`](development.md#run-a-recurring-command) |
-| Data | [`db:make`, `db:plan`, `db:migrate`, `db:status`, `db:rollback` and `db:seed`](database.md#migrations-and-seeds) |
+| Data | [`db:make`, `db:plan`, `db:migrate`, `db:status`, `db:rollback` and `db:seed`](database.md#migrations-and-seeds), [typed drafts](model-lifecycle.md#generate-typed-writes) with `db:model APP TABLE --writes` and schema verification with `db:check` |
 | Workers | [`queue:push`, `queue:work`, `queue:cancel` and `queue:retry`](services.md#start-a-worker) |
 | Batches | [`batch:start`, `batch:add`, `batch:after`, `batch:status`, `batch:retry` and `batch:cancel`](services.md#job-batches-and-chains) |
 | Schedules | [`schedule:add`, `schedule:at`, `schedule:list`, `schedule:run` and `schedule:work`](services.md#calendar-jobs) |
 | Workflows | [`workflow:start`, `workflow:resume` and `workflow:status`](services.md#durable-workflows) |
 | Packages | [`package:verify`, `package:restore` and `package:update`](providers.md) |
-| SQS | [Bulk submission](services.md#sending-several-sqs-jobs) with `queue:push-many` and [dead-letter recovery](services.md#recovering-failed-sqs-jobs) with `queue:redrive`, `queue:redrive-status` and `queue:redrive-cancel` |
+| SQS | [Bulk submission](services.md#sending-several-sqs-jobs) with `queue:push-many`, [local scheduling](services.md#schedule-long-sqs-delays) with `queue:scheduled`, `queue:unschedule` and `queue:resolve`, and [dead-letter recovery](services.md#recovering-failed-sqs-jobs) with `queue:redrive`, `queue:redrive-status` and `queue:redrive-cancel` |
 | Traces | [`traces:status`, `traces:forward` and `traces:replay`](logging.md#durable-trace-outbox) |
 | SQLite recovery | [`db:snapshot`, `db:verify` and `db:restore`](snapshots.md) |
 | Release selection | [`deploy:switch` and `deploy:rollback`](deployment.md#switch-between-running-releases) |

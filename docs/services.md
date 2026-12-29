@@ -161,7 +161,7 @@ cd "$bundle"
 "$venv/bin/python3" -BsE runtime/cli.py queue:work --storage "$storage" --watch
 ```
 
-Use `services.enqueue` for immediate jobs. Standard queues also accept `services.delayed` or `--delay` up to 900 seconds. For a queue ending in `.fifo`, set `VELA_SQS_GROUP_ID`. Use `services.unique` or `--unique` to supply a [FIFO deduplication ID](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html). The group and ID each allow 1–128 ASCII letters, digits, dots, underscores, colons or hyphens. A regular enqueue generates a new ID. FIFO deduplication lasts five minutes. FIFO queues reject per-message delay.
+Use `services.enqueue` for immediate jobs. Standard queues also accept `services.delayed` or `--delay` up to 900 seconds by default. For longer waits, enable [local scheduling](#schedule-long-sqs-delays). For a queue ending in `.fifo`, set `VELA_SQS_GROUP_ID`. Use `services.unique` or `--unique` to supply a [FIFO deduplication ID](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html). The group and ID each allow 1–128 ASCII letters, digits, dots, underscores, colons or hyphens. A regular enqueue generates a new ID. FIFO deduplication lasts five minutes. FIFO queues reject per-message delay.
 
 The worker checks the redrive policy before consuming jobs. It sets visibility to the handler timeout plus 30 seconds before running the registered handler. Success deletes that receipt. Failure sets visibility to the retry delay. A crash or uncertain acknowledgement leaves AWS to determine redelivery. Queue statistics are approximate. Use a shared idempotency store for effects across hosts.
 
@@ -177,6 +177,20 @@ jobs='[{"name":"notify","payload":"{\"recipient\":\"ana\",\"message\":\"Ready\"}
 ```
 
 The result maps zero-based input indexes to message IDs under `sent` and lists rejected indexes under `failed`. A partial failure exits with an error after printing the result. Retry only the rejected jobs. If the reply is missing or incomplete, check what the downstream handler already processed before sending again.
+
+### Schedule long SQS delays
+
+For a standard queue, set `VELA_SQS_LONG_DELAYS=1` on producers and workers and run `web migrate` on each host. Delays of 901 to 31,536,000 seconds use a [local SQLite outbox](../service/sqs_delays.py). Shorter delays still go directly to SQS. An array passed to `queue:push-many` must use one delivery method throughout. The outbox stores the entire long-delay array in one transaction. Workers submit each job separately when due.
+
+Keep the storage volume persistent and run `queue:work --watch` on every producer host with permission to send and receive. Each submission counts against the worker limit. The outbox only releases jobs for the original queue URL. Changing the URL or disabling the setting leaves pending rows in place. A successful call to `services.delayed` for a long delay confirms local storage. SQS assigns a message ID later.
+
+```sh
+export VELA_SQS_LONG_DELAYS=1
+./vela web queue:push "$app" notify '{"recipient":"ana","message":"Follow up"}' --delay 7200
+./vela web queue:scheduled "$app"
+```
+
+The list shows up to 100 local IDs, job names, due times and claim times. Cancel a pending job with `queue:unschedule APP ID`. A crash or an unconfirmed send leaves the claim in place to prevent an automatic duplicate. Check delivery before resolving it. After five minutes use `queue:resolve APP ID --accepted` to remove a confirmed submission or `--retry` to allow a new attempt after confirming non-delivery. Keep handlers idempotent. Standard SQS itself can deliver a message more than once.
 
 ### Recovering failed SQS jobs
 
@@ -239,7 +253,7 @@ A control request against the wrong state returns a failed result. For example, 
 
 ### Workflow inbox
 
-A workflow can receive a named signal before it reaches its wait step. For a SQLite run, inspect pending signals with `workflow.inbox(database, key)?`, read an individual payload with `workflow.entry(database, key, signal)?`, or inspect a wait with `workflow.suspension(database, key)?`. Use `workflow.withdraw` to remove an early signal before it wakes the run. [The inbox tests](../test_workflow_inbox.py) cover delivery and consumption.
+A workflow can receive a named signal before it reaches its wait step. For a SQLite or [Redis run](workflow-inbox.md), inspect pending signals with `workflow.inbox(database, key)?`, read an individual payload with `workflow.entry(database, key, signal)?`, or inspect a wait with `workflow.suspension(database, key)?`. Use `workflow.withdraw` to remove an early signal before it wakes the run. [The inbox tests](../test_workflow_inbox.py) cover delivery and consumption.
 
 [workflowInbox.vel](../starter/workflowInbox.vel) signs a local GET link with a fixed signal, payload and lifetime. Register a GET route for the same path and return `workflowInbox.respond(request)` in its handler.
 

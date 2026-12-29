@@ -7,13 +7,25 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from build import HERE, ROOT, SCRATCH, supports_db_reactor
+from build import compiler_environment, HERE, ROOT, SCRATCH, supports_db_reactor
 from cli import scaffold
 from integrations import search
 
 
 class GuideExamples(unittest.TestCase):
+    def test_native_driver_selection(self):
+        with patch("build.sys.platform", "linux"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(compiler_environment()["VELA_DRIVER"], "reference")
+            self.assertNotIn("VELA_DRIVER", os.environ)
+            os.environ["VELA_DRIVER"] = "default"
+            self.assertEqual(compiler_environment()["VELA_DRIVER"], "reference")
+            os.environ["VELA_DRIVER"] = "self-hosted"
+            self.assertEqual(compiler_environment()["VELA_DRIVER"], "self-hosted")
+        with patch("build.sys.platform", "darwin"), patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn("VELA_DRIVER", compiler_environment())
+
     def test_isolated_search_verifier(self):
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
         SCRATCH.mkdir(exist_ok=True)
@@ -22,7 +34,7 @@ class GuideExamples(unittest.TestCase):
             for name in search.MODULES:
                 shutil.copyfile(HERE / "starter" / (name + ".vel"), app / (name + ".vel"))
             shutil.copyfile(HERE / "integrations/search/main.vel", app / "main.vel")
-            run = subprocess.run([compiler, "check", "main.vel"], cwd=app, text=True,
+            run = subprocess.run([compiler, "check", "main.vel"], cwd=app, text=True, env=compiler_environment(),
                                  capture_output=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
@@ -37,7 +49,8 @@ class GuideExamples(unittest.TestCase):
                 shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
             for guide, modules in {
                 "model-lifecycle": {"ormModel"},
-                "search-profiles": {"ormSearchProfile"},
+                "search-profiles": {"ormSearchProfile", "ormSearchQuery"},
+                "workflow-inbox": {"workflow", "workflowInbox"},
                 "redis-data": {"redis"},
                 "slack-apps": {"slackApps"},
                 "ai-tools": {"aiDynamic", "aiHosted", "aiSimilarity"},
@@ -59,7 +72,7 @@ class GuideExamples(unittest.TestCase):
                     with self.subTest(guide=guide, line=text.count("\n", 0, block.start()) + 1):
                         source = app / "guideExample.vel"
                         source.write_text(code)
-                        result = subprocess.run([compiler, "check", source], cwd=app, text=True,
+                        result = subprocess.run([compiler, "check", source], cwd=app, text=True, env=compiler_environment(),
                                                 capture_output=True, timeout=30)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(modules <= seen, modules - seen)
