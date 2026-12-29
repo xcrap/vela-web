@@ -43,6 +43,53 @@ def signature(body, timestamp):
 
 
 class SlackProtocol(unittest.TestCase):
+    def test_worker_rechecks_rich_blocks_and_thread_options(self):
+        def plain(text):
+            return {"type": "plain_text", "text": text}
+
+        def body(block, **extra):
+            return slack.payload({"channel": "slack.v1", "body": json.dumps(
+                {"v": 1, "text": "Fallback", "blocks": [block], **extra})})
+
+        def actions(*buttons):
+            return {"type": "actions", "elements": buttons}
+
+        dialog = {"title": plain("Confirm"), "text": plain("Refund?"), "confirm": plain("Yes"),
+                  "deny": plain("No"), "style": "danger"}
+        button = {"type": "button", "action_id": "refund", "text": plain("Refund"), "value": "42",
+                  "style": "danger", "confirm": dialog}
+        url = "https://example.test/receipt%20paid?invoice=42"
+        link = {"type": "button", "action_id": "view", "url": url, "text": plain("View"), "style": "primary"}
+        image = {"type": "image", "image_url": url, "alt_text": "Receipt"}
+        section = {"type": "section", "text": plain("See receipt"), "accessory": image}
+        row = actions(button, link)
+        stamp = "1234567890.000123"
+        self.assertIs(body(row, thread_ts=stamp, reply_broadcast=True)["reply_broadcast"], True)
+        self.assertEqual(body(section)["blocks"], [section])
+        self.assertEqual(body(image)["blocks"], [image])
+        many = [dict(link, action_id=str(i)) for i in range(26)]
+        self.assertEqual(len(body(actions(*many[:25]))["blocks"][0]["elements"]), 25)
+        for bad in (actions(*many), actions(link, link), actions(image), actions(dict(link, value="42")),
+                    actions(dict(button, style="red")), actions(dict(button, confirm=dict(dialog, deny=None))),
+                    actions(dict(button, confirm=dict(dialog, text=plain("x" * 301)))),
+                    actions(dict(button, confirm=dict(dialog, deny=plain("á" * 16)))),
+                    actions(dict(button, confirm=dict(dialog, callback="private"))),
+                    dict(section, accessory=row), dict(image, alt_text=""), dict(image, alt_text="x" * 2001),
+                    dict(image, slack_file={"id": "F123"})):
+            with self.assertRaises(ValueError):
+                body(bad)
+        for invalid in ("http://example.test", "https://x.y", "https://user@example.test", "https://127.0.0.1",
+                        "https://example.test:443", "https://a..test", "https://-a.test", "https://example.test/%",
+                        "https://example.test/ bad", "https://hooks.slack.com/actions/A1/2/token",
+                        "https://example.test/" + "a" * 3000):
+            for block in (actions(dict(link, url=invalid)), dict(image, image_url=invalid)):
+                with self.assertRaises(ValueError):
+                    body(block)
+        for invalid in ({"thread_ts": 12}, {"thread_ts": "1.0x"}, {"reply_broadcast": True},
+                        {"thread_ts": stamp, "reply_broadcast": 1}, {"thread_ts": stamp, "channel": "C99"}):
+            with self.assertRaises(ValueError):
+                body(row, **invalid)
+
     def test_signature_window_at_fixed_time(self):
         # Exercise the same native helper at the exact skew boundaries without
         # changing the host clock or introducing a test clock in the server.
@@ -112,6 +159,7 @@ fn receive(request: web.Request) -> web.Response {
     if a.app != "A10" || a.team != "T10" || a.channel != "C12" || a.action != "review" {
         return web.error(403, "Not allowed")
     }
+    if a.kind == "link" && a.value == "" { return web.html(200, "") }
     queued = slack.queueAction(request.database, a, "reviewInvoice")
     if !queued.ok { return web.error(503, "Queue unavailable") }
     return web.html(200, "")
@@ -268,6 +316,14 @@ class SlackActions(AuthHarness):
             self.send(form(dict(PAYLOAD, actions=[action])))
             _, queued = self.jobs()[-1]
             self.assertEqual((queued["kind"], queued["value"]), (kind, value))
+
+    def test_link_callbacks_are_acknowledged_without_queuing_a_job(self):
+        link = dict(ACTION, url="https://example.test/42")
+        self.send(form(dict(PAYLOAD, actions=[link])), 403)
+        del link["value"]
+        self.send(form(dict(PAYLOAD, actions=[link])))
+        self.send(form(dict(PAYLOAD, actions=[dict(link, url="javascript:invalid")])), 403)
+        self.assertFalse(self.jobs())
 
     def test_raw_body_signature_timestamp_and_method(self):
         body = form(PAYLOAD)

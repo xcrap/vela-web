@@ -30,15 +30,60 @@ PROGRAM = r'''import services
 import slack
 import testing
 
+fn rejected(m: slack.Message) {
+    result = slack.envelope(m)
+    if result.ok { fail("unexpectedly accepted an invalid Slack message") }
+}
+
+fn limits() {
+    m = slack.message("Review")
+    row = slack.row()
+    b = slack.actionButton("approve", "Approve", "42")
+    rejected(slack.actions(m, row))
+    rejected(slack.actions(m, slack.append(slack.append(row, b), b)))
+    rejected(slack.actions(m, slack.append(row, slack.imageElement("https://example.test/a", "A"))))
+    rejected(slack.accessory(m, "Review", slack.confirm(b, "")))
+    rejected(slack.accessory(m, "Review", slack.danger(slack.usersMenu("assign", "Assign"))))
+    rejected(slack.image(m, "https://example.test/a", ""))
+    rejected(slack.image(m, "http://example.test/a", "A"))
+    rejected(slack.image(m, "https://127.0.0.1/a", "A"))
+    rejected(slack.image(m, "https://hooks.slack.com/services/secret", "A"))
+    rejected(slack.image(m, "https://example.test:123/a", "A"))
+    rejected(slack.image(m, "https://example.test/%", "A"))
+    rejected(slack.accessory(m, "Details", slack.linkButton("view", "Open", "https://me@example.test/a")))
+    for i in 0..25 { row = slack.append(row, slack.actionButton(text(i), "Pick", text(i))) }
+    valid = slack.envelope(slack.actions(m, row))
+    if !valid.ok { fail("rejected 25 valid controls") }
+    rejected(slack.actions(m, slack.append(row, b)))
+}
+
 fn main() {
     db = arg(1)
     op = arg(2)
+    if op == "limits" {
+        limits()
+        return
+    }
     if op == "legacy" {
         services.slack(db, arg(3))?
         return
     }
     if op == "fake" { testing.fake("notification")? }
     m = slack.message(arg(3))
+    if op == "thread" || op == "broadcast" {
+        url = "https://example.test/invoice%2042?view=yes"
+        m = slack.image(m, "https://example.test/graph.png", "Chart for invoice 42")
+        m = slack.accessory(m, "Paid", slack.imageElement("https://example.test/icon.png", "Check"))
+        row = slack.row()
+        row = slack.append(row, slack.primary(slack.linkButton("view", "View", url)))
+        b = slack.danger(slack.actionButton("refund", "Refund", "42"))
+        row = slack.append(row, slack.confirm(b, "Refund \"€30\"?"))
+        row = slack.append(row, slack.usersMenu("owner", "Assign"))
+        m = slack.actions(m, row)
+        m = slack.accessory(m, "Forward invoice", slack.conversationsMenu("forward", "Forward"))
+        slack.queueThreadOnce(db, m, arg(4), op == "broadcast", "invoice:42:" + op)?
+        return
+    }
     m = slack.header(m, "Paid")
     m = slack.section(m, arg(4))
     details = stringVector()
@@ -187,6 +232,45 @@ class SlackBot(unittest.TestCase):
         self.assertNotIn("placeholder", overflow)
         self.assertEqual([e["type"] for e in (select, overflow, users, conversations)],
                          ["static_select", "overflow", "users_select", "conversations_select"])
+
+    def test_action_rows_accessories_images_and_thread_broadcast(self):
+        self.enqueue("limits")
+        self.enqueue("broadcast", text="1234", error="timestamp")
+        self.enqueue("broadcast", text=RECEIPT["ts"])
+        self.enqueue("broadcast", text=RECEIPT["ts"])
+        self.assertEqual(self.send(), "sent")
+        self.assertIsNone(self.send())
+        (*_, raw), = self.gateway.commands
+        body = json.loads(raw)
+        self.assertEqual(body["thread_ts"], RECEIPT["ts"])
+        self.assertIs(body["reply_broadcast"], True)
+        image, section, actions, forward = body["blocks"]
+        self.assertEqual(image, {"type": "image", "image_url": "https://example.test/graph.png",
+                                 "alt_text": "Chart for invoice 42"})
+        self.assertEqual(section["accessory"]["alt_text"], "Check")
+        self.assertEqual(forward["accessory"]["type"], "conversations_select")
+        link, refund, assign = actions["elements"]
+        self.assertEqual(link["url"], "https://example.test/invoice%2042?view=yes")
+        self.assertNotIn("value", link)
+        self.assertEqual((link["style"], refund["style"]), ("primary", "danger"))
+        self.assertEqual((refund["action_id"], refund["value"]), ("refund", "42"))
+        self.assertEqual(refund["confirm"]["text"], {"type": "plain_text", "text": 'Refund "€30"?'})
+        self.assertEqual(refund["confirm"]["style"], "danger")
+        self.assertEqual(assign["type"], "users_select")
+
+    def test_webhook_thread_and_bot_only_broadcast(self):
+        self.enqueue("thread", text=RECEIPT["ts"])
+        self.enqueue("broadcast", text=RECEIPT["ts"])
+        os.environ["VELA_SLACK_PROVIDER"] = "webhook"
+        self.gateway.reply = "ok"
+        self.assertEqual(self.send(), "sent")
+        self.assertEqual(self.send(), "failed")
+        (request, headers, raw), = self.gateway.commands
+        self.assertEqual(request, "POST /hooks/private HTTP/1.1")
+        self.assertNotIn("authorization", headers)
+        body = json.loads(raw)
+        self.assertEqual(body["thread_ts"], RECEIPT["ts"])
+        self.assertNotIn("reply_broadcast", body)
 
     def test_fakes_and_builder_limits(self):
         self.enqueue("fake")

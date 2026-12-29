@@ -2,8 +2,11 @@ import json
 import services
 import sqlite
 
-// Public: Message, message, header, section, fields, context, divider, button,
-//   select, overflow, usersSelect, conversationsSelect, envelope, queue, queueOnce
+// Public: Message, message, header, section, fields, context, divider, image, accessory
+// Public: button, select, overflow, usersSelect, conversationsSelect
+// Public: Element, actionButton, linkButton, primary, danger, confirm, imageElement,
+//   selectMenu, overflowMenu, usersMenu, conversationsMenu, Row, row, append, actions
+// Public: envelope, queue, queueOnce, queueThread, queueThreadOnce
 // Public: Interaction, interaction, queueAction, reply, update, delete
 
 // Keep a plain-text fallback for notifications and assistive readers.
@@ -88,62 +91,234 @@ fn validName(name: string, limit: u64) -> bool {
     return true
 }
 
-// One control per actions block. Values travel with the message, so use public IDs.
-fn control(m: Message, name: string, kind: string, fields: string) -> Message {
-    if !validName(name, 255) { return reject(m, "invalid Slack action ID") }
-    return add(m, "{\"type\":\"actions\",\"elements\":[{\"type\":" + json.quote(kind) +
-        ",\"action_id\":" + json.quote(name) + "," + fields + "}]}")
+// Links and images are public message content. Accept a lowercase DNS host
+// and an optional escaped path. The delivery worker checks this policy again.
+fn hexDigit(c: u64) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-fn button(m: Message, name: string, label: string, value: string) -> Message {
-    if !valid(label, 75) || !valid(value, 2000) { return reject(m, "invalid Slack button label or value") }
-    return control(m, name, "button", "\"text\":" + plain(label) + ",\"value\":" + json.quote(value))
+fn publicUrl(url: string) -> bool {
+    if url.len < 12 || url.len > 3000 { return false }
+    scheme = slice(url, 0, 8)
+    if !scheme.ok || scheme.value != "https://" { return false }
+    i = 8
+    label = i
+    while i < url.len && url[i] != '/' {
+        c = url[i]
+        if c == '.' {
+            if i == label || url[i-1] == '-' { return false }
+            label = i + 1
+        } else {
+            if i - label >= 63 || (c == '-' && i == label) { return false }
+            if c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+        }
+        i = i + 1
+    }
+    if i > 261 || label == 8 || label == i || url[i-1] == '-' || url[label] < 'a' { return false }
+    host = slice(url, 8, i)
+    if !host.ok || host.value == "hooks.slack.com" || host.value == "hooks.slack-gov.com" { return false }
+    while i < url.len {
+        c = url[i]
+        if c <= 32 || c >= 127 || c == '\\' || c == '"' || c == '<' || c == '>' { return false }
+        if c == '%' {
+            if i + 2 >= url.len || !hexDigit(url[i+1]) || !hexDigit(url[i+2]) { return false }
+            i = i + 2
+        }
+        i = i + 1
+    }
+    return true
 }
 
-fn menu(m: Message, name: string, kind: string, placeholder: string, labels: stringVector, values: stringVector) -> Message {
+// Share the same typed elements across rows and section accessories.
+struct Element {
+    name: string
+    kind: string
+    fields: string
+    style: string
+    prompt: string
+    problem: string
+}
+
+fn invalidElement(reason: string) -> Element {
+    return Element("", "", "", "", "", reason)
+}
+
+fn control(name: string, kind: string, fields: string) -> Element {
+    if !validName(name, 255) { return invalidElement("invalid Slack action ID") }
+    return Element(name, kind, fields, "", "", "")
+}
+
+fn actionButton(name: string, label: string, value: string) -> Element {
+    if !valid(label, 75) || !valid(value, 2000) { return invalidElement("invalid Slack button label or value") }
+    return control(name, "button", "\"text\":" + plain(label) + ",\"value\":" + json.quote(value))
+}
+
+fn linkButton(name: string, label: string, url: string) -> Element {
+    if !valid(label, 75) || !publicUrl(url) { return invalidElement("invalid Slack button label or URL") }
+    return control(name, "button", "\"text\":" + plain(label) + ",\"url\":" + json.quote(url))
+}
+
+fn styled(e: Element, style: string) -> Element {
+    if e.problem != "" { return e }
+    if e.kind != "button" || (style != "primary" && style != "danger") {
+        return invalidElement("expected Slack button style")
+    }
+    next = e
+    next.style = style
+    return next
+}
+
+fn primary(e: Element) -> Element { return styled(e, "primary") }
+fn danger(e: Element) -> Element { return styled(e, "danger") }
+
+fn confirm(e: Element, prompt: string) -> Element {
+    if e.problem != "" { return e }
+    if e.kind != "button" || !valid(prompt, 300) { return invalidElement("invalid Slack button confirmation") }
+    next = e
+    next.prompt = prompt
+    return next
+}
+
+fn menu(name: string, kind: string, placeholder: string, labels: stringVector, values: stringVector) -> Element {
     prefix = ""
     if kind == "overflow" {
-        if labels.len > 5 { return reject(m, "Slack overflow allows up to 5 options") }
+        if labels.len > 5 { return invalidElement("Slack overflow allows up to 5 options") }
     } else {
-        if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
+        if !valid(placeholder, 150) { return invalidElement("invalid Slack placeholder") }
         prefix = "\"placeholder\":" + plain(placeholder) + ","
     }
     if labels.len == 0 || labels.len > 100 || labels.len != values.len {
-        return reject(m, "expected 1 to 100 Slack option pairs")
+        return invalidElement("expected 1 to 100 Slack option pairs")
     }
     options = stringVector()
     seen = dict()
     for i in 0..labels.len {
-        if !valid(labels[i], 75) || !valid(values[i], 150) { return reject(m, "invalid Slack option") }
-        if hasKey(seen, values[i]) { return reject(m, "Slack option values must be distinct") }
+        if !valid(labels[i], 75) || !valid(values[i], 150) { return invalidElement("invalid Slack option") }
+        if hasKey(seen, values[i]) { return invalidElement("Slack option values must be distinct") }
         seen[values[i]] = 1
         push(mut options, "{\"text\":" + plain(labels[i]) + ",\"value\":" + json.quote(values[i]) + "}")
     }
-    return control(m, name, kind, prefix + "\"options\":[" + joinText(options, ",") + "]")
+    return control(name, kind, prefix + "\"options\":[" + joinText(options, ",") + "]")
+}
+
+fn selectMenu(name: string, placeholder: string, labels: stringVector, values: stringVector) -> Element {
+    return menu(name, "static_select", placeholder, labels, values)
+}
+
+fn overflowMenu(name: string, labels: stringVector, values: stringVector) -> Element {
+    return menu(name, "overflow", "", labels, values)
+}
+
+fn usersMenu(name: string, placeholder: string) -> Element {
+    if !valid(placeholder, 150) { return invalidElement("invalid Slack placeholder") }
+    return control(name, "users_select", "\"placeholder\":" + plain(placeholder))
+}
+
+fn conversationsMenu(name: string, placeholder: string) -> Element {
+    if !valid(placeholder, 150) { return invalidElement("invalid Slack placeholder") }
+    return control(name, "conversations_select", "\"placeholder\":" + plain(placeholder))
+}
+
+fn imageElement(url: string, alt: string) -> Element {
+    if !publicUrl(url) || !valid(alt, 2000) { return invalidElement("invalid Slack image URL or alt text") }
+    return Element("", "image", "\"image_url\":" + json.quote(url) + ",\"alt_text\":" + json.quote(alt), "", "", "")
+}
+
+fn render(e: Element) -> string {
+    data = "{\"type\":" + json.quote(e.kind) + "," + e.fields
+    if e.name != "" { data = data + ",\"action_id\":" + json.quote(e.name) }
+    style = ""
+    if e.style != "" { style = ",\"style\":" + json.quote(e.style) }
+    data = data + style
+    if e.prompt != "" {
+        data = data + ",\"confirm\":{\"title\":" + plain("Are you sure?") + ",\"text\":" + plain(e.prompt) +
+            ",\"confirm\":" + plain("Confirm") + ",\"deny\":" + plain("Cancel") + style + "}"
+    }
+    return data + "}"
+}
+
+fn image(m: Message, url: string, alt: string) -> Message {
+    e = imageElement(url, alt)
+    if e.problem != "" { return reject(m, e.problem) }
+    return add(m, render(e))
+}
+
+fn accessory(m: Message, value: string, e: Element) -> Message {
+    if e.problem != "" { return reject(m, e.problem) }
+    if !valid(value, 3000) { return reject(m, "Slack section requires 1 to 3000 bytes") }
+    return add(m, "{\"type\":\"section\",\"text\":" + plain(value) + ",\"accessory\":" + render(e) + "}")
+}
+
+struct Row {
+    elements: string
+    names: string
+    count: u64
+    problem: string
+}
+
+fn row() -> Row { return Row("", "|", 0, "") }
+
+fn append(r: Row, e: Element) -> Row {
+    if r.problem != "" { return r }
+    next = r
+    if e.problem != "" { next.problem = e.problem }
+    else if e.kind == "image" { next.problem = "Slack action rows require buttons or menus" }
+    else if r.count >= 25 { next.problem = "Slack allows up to 25 controls per row" }
+    else if contains(r.names, "|" + e.name + "|") { next.problem = "Slack action IDs must be distinct per row" }
+    else {
+        data = render(e)
+        elements = r.elements
+        if elements.len + data.len > 262144 { next.problem = "Slack row exceeds 256 KiB" }
+        else {
+            if r.count > 0 { next.elements = r.elements + "," }
+            next.elements = next.elements + data
+            next.names = r.names + e.name + "|"
+            next.count = r.count + 1
+        }
+    }
+    return next
+}
+
+fn actions(m: Message, r: Row) -> Message {
+    if r.problem != "" { return reject(m, r.problem) }
+    if r.count == 0 { return reject(m, "empty Slack action row") }
+    return add(m, "{\"type\":\"actions\",\"elements\":[" + r.elements + "]}")
+}
+
+// Existing shortcuts add a single control in its own row.
+fn button(m: Message, name: string, label: string, value: string) -> Message {
+    return actions(m, append(row(), actionButton(name, label, value)))
 }
 
 fn select(m: Message, name: string, placeholder: string, labels: stringVector, values: stringVector) -> Message {
-    return menu(m, name, "static_select", placeholder, labels, values)
+    return actions(m, append(row(), selectMenu(name, placeholder, labels, values)))
 }
 
 fn overflow(m: Message, name: string, labels: stringVector, values: stringVector) -> Message {
-    return menu(m, name, "overflow", "", labels, values)
+    return actions(m, append(row(), overflowMenu(name, labels, values)))
 }
 
 fn usersSelect(m: Message, name: string, placeholder: string) -> Message {
-    if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
-    return control(m, name, "users_select", "\"placeholder\":" + plain(placeholder))
+    return actions(m, append(row(), usersMenu(name, placeholder)))
 }
 
 fn conversationsSelect(m: Message, name: string, placeholder: string) -> Message {
-    if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
-    return control(m, name, "conversations_select", "\"placeholder\":" + plain(placeholder))
+    return actions(m, append(row(), conversationsMenu(name, placeholder)))
 }
 
 fn envelope(m: Message) -> Result {
+    return encoded(m, "", false)
+}
+
+fn encoded(m: Message, timestamp: string, broadcast: bool) -> Result {
     if m.problem != "" { return failure(m.problem) }
     if !valid(m.fallback, 4000) { return failure("Slack fallback requires 1 to 4000 bytes") }
-    body = "{\"v\":1,\"text\":" + json.quote(m.fallback) + ",\"blocks\":[" + m.blocks + "]}"
+    body = "{\"v\":1,\"text\":" + json.quote(m.fallback) + ",\"blocks\":[" + m.blocks + "]"
+    if timestamp != "" {
+        body = body + ",\"thread_ts\":" + json.quote(timestamp)
+        if broadcast { body = body + ",\"reply_broadcast\":true" }
+    }
+    body = body + "}"
     if body.len > 262144 { return failure("Slack message exceeds 256 KiB") }
     return success(body)
 }
@@ -153,7 +328,19 @@ fn queue(database: string, m: Message) -> Result {
 }
 
 fn queueOnce(database: string, m: Message, operation: string) -> Result {
-    data = envelope(m)?
+    return enqueue(database, operation, envelope(m)?)
+}
+
+fn queueThread(database: string, m: Message, timestamp: string, broadcast: bool) -> Result {
+    return queueThreadOnce(database, m, timestamp, broadcast, "")
+}
+
+fn queueThreadOnce(database: string, m: Message, timestamp: string, broadcast: bool, operation: string) -> Result {
+    if !actionTime(timestamp) { return failure("invalid Slack parent timestamp") }
+    return enqueue(database, operation, encoded(m, timestamp, broadcast)?)
+}
+
+fn enqueue(database: string, operation: string, data: string) -> Result {
     if services.serviceFake("notification") == 1 {
         return services.serviceRecord("notification", "slack", "", data)
     }
@@ -164,7 +351,8 @@ fn queueOnce(database: string, m: Message, operation: string) -> Result {
 }
 
 // Only the active HTTP request is eligible. The adapter verifies its raw bytes
-// and timestamp before decoding the payload. Never persist Slack response URLs.
+// and timestamp before decoding the payload. Never persist plaintext Slack
+// response URLs. Only slackJobs can retain an encrypted path for a job.
 extern fn slackPayload() -> Result
 
 struct Interaction {
@@ -227,20 +415,34 @@ fn interaction() -> Result<Interaction> {
     name = json.getString(item, "action_id")?
     stamp = json.getString(item, "action_ts")?
     if !validName(name, 255) || !actionTime(stamp) { return failure("invalid Slack action ID or time") }
+    // Link buttons can also trigger a signed callback. Acknowledge the click
+    // without treating the destination as a job argument.
+    if kind == "button" {
+        url = json.raw(item, "url")
+        if url.ok {
+            value = json.raw(item, "value")
+            if value.ok || !publicUrl(json.getString(item, "url")?) { return failure("invalid Slack link") }
+            return success(Interaction(app, team, channel, user, "link", name, "", stamp))
+        }
+    }
     return success(Interaction(app, team, channel, user, kind, name, choice(item, kind)?, stamp))
 }
 
-// Response URLs stay inside the active worker. Bind the caller's authorized
-// action to that request again before using the private return channel.
+// Immediate responses keep the URL inside the active worker. Bind the
+// authorized action to that request before using the private return channel.
 extern fn slackRespond(body: string) -> Result
 
-fn respond(a: Interaction, operation: string, m: Message) -> Result {
+fn verifyAction(a: Interaction) -> Result {
     current = interaction()?
-    if current.app != a.app || current.team != a.team || current.channel != a.channel ||
+    if current.kind == "link" || current.app != a.app || current.team != a.team || current.channel != a.channel ||
         current.user != a.user || current.kind != a.kind || current.action != a.action ||
         current.value != a.value || current.timestamp != a.timestamp {
         return failure("Slack action does not match this request")
     }
+    return success("")
+}
+
+fn responseBody(operation: string, m: Message) -> Result {
     data = "{\"delete_original\":true}"
     if operation != "delete" {
         doc = envelope(m)?
@@ -253,6 +455,12 @@ fn respond(a: Interaction, operation: string, m: Message) -> Result {
         } else { return failure("Invalid Slack response operation") }
     }
     if data.len > 262144 { return failure("Slack response exceeds 256 KiB") }
+    return success(data)
+}
+
+fn respond(a: Interaction, operation: string, m: Message) -> Result {
+    verifyAction(a)?
+    data = responseBody(operation, m)?
     if services.serviceFake("notification") == 1 {
         return services.serviceRecord("notification", "slack." + operation, "", data)
     }
@@ -271,15 +479,24 @@ fn delete(a: Interaction) -> Result {
     return respond(a, "delete", message(""))
 }
 
-// Choose a fixed job after checking the app, team, channel and action.
-// The job must still authorize the user. Commit the receipt and job together.
-fn queueAction(database: string, a: Interaction, job: string) -> Result {
-    if !validName(job, 80) { return failure("invalid Slack job name") }
-    receipt = a.app + ":" + a.team + ":" + a.channel + ":" + a.user + ":" + a.action + ":" + a.timestamp
-    data = "{\"app\":" + json.quote(a.app) + ",\"team\":" + json.quote(a.team) +
+fn actionReceipt(a: Interaction) -> string {
+    return a.app + ":" + a.team + ":" + a.channel + ":" + a.user + ":" + a.action + ":" + a.timestamp
+}
+
+fn actionData(a: Interaction) -> string {
+    return "{\"app\":" + json.quote(a.app) + ",\"team\":" + json.quote(a.team) +
         ",\"channel\":" + json.quote(a.channel) + ",\"user\":" + json.quote(a.user) +
         ",\"kind\":" + json.quote(a.kind) + ",\"action\":" + json.quote(a.action) +
         ",\"value\":" + json.quote(a.value) + ",\"timestamp\":" + json.quote(a.timestamp) + "}"
+}
+
+// Choose a fixed job after checking the app, team, channel and action.
+// The job must still authorize the user. Commit the receipt and job together.
+fn queueAction(database: string, a: Interaction, job: string) -> Result {
+    if a.kind == "link" { return failure("Slack links have no job") }
+    if !validName(job, 80) { return failure("invalid Slack job name") }
+    receipt = actionReceipt(a)
+    data = actionData(a)
     if services.serviceFake("queue") == 1 { return services.serviceRecord("queue", job, receipt, data) }
     if services.distributed() {
         status = services.queueCall("queue:slack", receipt, job, data, "")?
