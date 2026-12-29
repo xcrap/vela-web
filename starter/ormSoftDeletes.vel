@@ -1,0 +1,53 @@
+import json
+import modelHooks
+import orm
+import ormHooks
+import ormModel
+import support
+
+// Public: retain every caller predicate and select rows with no deletion time.
+fn active(scope: orm.Query) -> orm.Query {
+    return orm.whereNull(scope, "deleted_at")
+}
+
+// Public: select only deleted rows in the caller's scope.
+fn trashed(scope: orm.Query) -> orm.Query {
+    return orm.whereNotNull(scope, "deleted_at")
+}
+
+// Run policy only after the scoped row is locked. The hook may add other
+// scalar changes, but cannot drop or reverse the requested transition.
+fn transition(scope: orm.Query, id: string, removing: bool) -> Result {
+    database = scope.database
+    model = scope.model
+    target = trashed(scope)
+    if removing { target = active(scope) }
+    return ormHooks.update(target, id, "{}", fn[database, model, removing](row, draft) {
+        if removing { modelHooks.deleting(database, model, row)? }
+        now = json.quote(support.dateText(support.unixTime(), "UTC", "yyyy-MM-dd HH:mm:ss")?)
+        marker = "null"
+        if removing { marker = now }
+        changes = modelHooks.updating(database, model, row, "{\"deleted_at\":" + marker + "}")?
+        if json.raw(changes, "deleted_at")? != marker {
+            return failure("Cannot replace the deletion time")
+        }
+        defaults = draft
+        if modelHooks.timestamps(model) { defaults = "{\"updated_at\":" + now + "}" }
+        return ormModel.combine(defaults, changes, false)
+    })
+}
+
+// Public: mark an active row as deleted. Repeating the operation returns zero.
+fn delete(scope: orm.Query, id: string) -> Result {
+    return transition(scope, id, true)
+}
+
+// Public: clear the marker on a deleted row through the model update hook.
+fn restore(scope: orm.Query, id: string) -> Result {
+    return transition(scope, id, false)
+}
+
+// Public: permanently remove a deleted row using the ordinary deletion hook.
+fn forceDelete(scope: orm.Query, id: string) -> Result {
+    return ormModel.delete(trashed(scope), id)
+}

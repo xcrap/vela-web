@@ -78,7 +78,7 @@ id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read,
             [rows addObject:row];
         }
     }
-    if (rc == SQLITE_DONE) result = read ? rows : @(sqlite3_changes64(db));
+    if (rc == SQLITE_DONE) result = (read || connection.returningIDs) ? rows : @(sqlite3_changes64(db));
     else *error = [NSString stringWithFormat:@"SQLite: %s", sqlite3_errstr(rc)];
     sqlite3_finalize(stmt);
     return result;

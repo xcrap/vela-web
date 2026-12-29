@@ -1007,6 +1007,7 @@ fn main() {
 
 `nearest` returns a JSON array with `key` and cosine `score` for the best 1–100 matches. Ties keep their input order. Supply up to 4,096 candidates with nonzero vectors of the same dimension, each containing 1–4,096 finite numbers. The example returns `north`.
 
+* [Application encoders](embedding-providers.md) support checked local callbacks and the explicitly configured OpenAI-compatible profile with tenant-aware caching.
 * `embeddings.batch(provider, model, inputs, mut output)?` submits 1–32 nonempty strings totaling at most 128 KiB to `openai` or `gemini`. Results are appended in input order after validation.
 * `embeddings.cached(database, tenant, provider, model, input, ttl)?` caches a single vector. The key hashes the tenant, provider, model and input. The vector itself is stored in plain form in the local cache. Apply the same retention and access controls as for the original data.
 

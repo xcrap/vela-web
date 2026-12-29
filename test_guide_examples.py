@@ -50,6 +50,11 @@ class GuideExamples(unittest.TestCase):
             for guide, modules in {
                 "model-lifecycle": {"ormModel"},
                 "search-bulk": {"ormSearchProfile"},
+                "search-joined": {"ormSearchProfile"},
+                "search-relations": {"ormSearchRelations"},
+                "search-setup": {"ormSearchSetup"},
+                "soft-deletes": {"ormSoftDeletes"},
+                "embedding-providers": {"embeddings"},
                 "search-futures": {"ormSearchProfile", "ormAsync"},
                 "local-search": {"ormLocalSearch"},
                 "algolia-queries": {"ormSearchQuery"},

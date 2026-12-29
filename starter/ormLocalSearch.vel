@@ -3,10 +3,11 @@ import ormSearchProfile
 import ormSearchQuery
 import strings
 
-// Public: prepare a bounded SQL query for orm.select or ormAsync.select.
-// Use profile.columns as the projection. No index or provider is involved.
-fn databaseQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
-    page: u64, size: u64) -> Result<orm.Query> {
+extern fn ormRankText(database: string, model: string, filters: string, columns: string,
+    field: string, words: string, page: u64, size: u64) -> Result
+
+fn validate(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64, mut fields: dict) -> Result {
     if scope.number != 0 || scope.size != 0 || page == 0 || size == 0 || size > 100 ||
         page - 1 > 1000000 / size {
         return failure("Expected an unpaged scope and a bounded search page")
@@ -26,14 +27,53 @@ fn databaseQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: str
             return failure("Expected a sortable search field")
         }
     }
+    return ormSearchQuery.fields(profile.searchable, mut fields)
+}
+
+fn literalQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64, start: bool) -> Result<orm.Query> {
     fields = dict()
-    ormSearchQuery.fields(profile.searchable, mut fields)?
+    validate(scope, profile, words, page, size, mut fields)?
+    comparison = "contains"
+    if start { comparison = "prefix" }
     // Keep all OR terms inside one group, so no match can bypass the scope.
     matches = orm.table(scope.database, scope.model)
     for i in 0..fields.len {
-        matches = orm.search(matches, keyAt(fields, i), words)
+        matches = orm.filter(matches, orm.compare(keyAt(fields, i), comparison, words))
     }
     return success(orm.page(orm.group(scope, "any", matches), page, size))
+}
+
+// Public: prepare a bounded SQL query for orm.select or ormAsync.select.
+// Use profile.columns as the projection. No index or provider is involved.
+fn databaseQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64) -> Result<orm.Query> {
+    return literalQuery(scope, profile, words, page, size, false)
+}
+
+// Public: match a literal at the beginning of any searchable field.
+fn prefixQuery(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64) -> Result<orm.Query> {
+    return literalQuery(scope, profile, words, page, size, true)
+}
+
+fn prefix(scope: orm.Query, profile: ormSearchProfile.Profile, words: string,
+    page: u64, size: u64) -> Result {
+    query = prefixQuery(scope, profile, words, page, size)?
+    return orm.select(query, profile.columns)
+}
+
+// Public: rank scoped models using one fulltext migration. The driver
+// applies visibility before paging and breaks equal scores by ascending ID.
+fn fullText(scope: orm.Query, profile: ormSearchProfile.Profile, field: string,
+    words: string, page: u64, size: u64) -> Result {
+    fields = dict()
+    validate(scope, profile, words, page, size, mut fields)?
+    if scope.ordering != "" || !hasKey(fields, field) || words.len > 512 {
+        return failure("Expected an unordered scope, a searchable field and up to 512 bytes of terms")
+    }
+    return ormRankText(scope.database, scope.model, "[" + scope.filters + "]", profile.columns,
+        field, words, page, size)
 }
 
 // Public: read only the fields in the profile. Discard performs no I/O.

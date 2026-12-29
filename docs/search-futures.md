@@ -24,7 +24,7 @@ fn retitle(database: string, owner: string, id: string) -> Result {
 
 The worker receives the destination fingerprints, field names and capture rules. Calling `forget` after submission affects subsequent tickets. Registration in a different request or process has no effect on a running ticket. Use the same profile and visibility query when delivering updates.
 
-Single inserts, related inserts, updates, increments and deletes use the same capture rules as synchronous writes. For `firstOrCreate` and `updateOrCreate`, only writes queue work. Use an explicit `id` equality on updates and deletes, or enable [bulk capture](search-bulk.md) before submitting the ticket. Bulk capture locks up to 100 matching rows per statement. Joined updates, `insertMany`, upserts, pivot edits and raw SQL still need [explicit repairs](database.md#repair-and-backfill-the-search-index).
+Single inserts, related inserts, updates, increments and deletes use the same capture rules as synchronous writes. For `firstOrCreate` and `updateOrCreate`, only writes queue work. Use an explicit `id` equality on updates and deletes, or enable [bulk capture](search-bulk.md) before submitting the ticket. Bulk capture covers up to 100 rows per statement, including [joined updates](search-joined.md), `insertMany`, related inserts and upserts. Pivot edits and raw SQL still need [explicit repairs](database.md#repair-and-backfill-the-search-index).
 
 ## Submit several changes together
 

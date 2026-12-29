@@ -210,8 +210,7 @@ vx_result vx_ext_modelSubmit(const char *dsn, const char *table, const char *fil
         // Watched writes need the outbox and the model on one connection.
         // Validate the statement as usual, then use a dedicated worker.
         // No driver has advanced yet, so the planned write cannot run twice.
-        if ([@[@"insert", @"insertRelated", @"update", @"increment", @"delete"] containsObject:op] &&
-            vwSearchProfile(owner, task.model)) {
+        if (vwWatchesWrite(owner, task.model, op)) {
             NSArray *step = @[task.model, op, task.filters, task.ordering, @(page), @(size), task.fields];
             return VWSubmitModelBatch(owner, @[step], YES, ms);
         }

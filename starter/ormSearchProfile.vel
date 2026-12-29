@@ -85,8 +85,8 @@ fn watchBoth(query: orm.Query, profile: Profile, index: ormSemantic.Index) -> Re
         vectors, index.fields, index.column, filtered(query))
 }
 
-// Public: after registering the model, capture up to 100 matches per
-// filtered update, increment or delete. A larger match rolls the write back.
+// Public: after registration, capture up to 100 rows per bulk insert,
+// upsert, joined update, filtered update, increment or delete.
 fn watchBulk(database: string, model: string) -> Result {
     return ormSearchWatchBulk(database, model)
 }

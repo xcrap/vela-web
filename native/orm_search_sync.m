@@ -185,7 +185,7 @@ static BOOL stage(VWConnection *db, NSString *scope, NSArray *keys, NSString **e
             NSData *body = [NSJSONSerialization dataWithJSONObject:rows options:0 error:NULL];
             if (!vwUpsert(db, vwIdentifier(@"_vx_search_outbox", db.mysql),
                           @[VWDecode(body), @"scope_key,id", @"revision,task_uid,failures,available_at,defer_until"],
-                          error)) return NO;
+                          NO, error)) return NO;
             [rows removeAllObjects];
         }
     }
@@ -215,8 +215,7 @@ static BOOL canonical(VWConnection *db, NSString *model, NSString *filters, NSSt
 
 // Read one extra ID to detect overflow before the write. SQLite already
 // holds the writer lock. PostgreSQL and MySQL lock the rows in key order.
-static NSArray *lockedKeys(VWConnection *db, NSString *model, NSString *filters, NSString **error) {
-    NSArray *rows = vwRunModel(db, model, @"forUpdate", filters, @"", 1, 101, @"id", error);
+static NSArray *keysForRows(NSArray *rows, NSString **error) {
     if (!rows) return nil;
     if (rows.count > 100) return vwDatabaseError(error, @"Bulk search accepts at most 100 matching rows");
     NSMutableArray *keys = [NSMutableArray array];
@@ -237,19 +236,36 @@ static NSArray *lockedKeys(VWConnection *db, NSString *model, NSString *filters,
     return keys;
 }
 
+static NSArray *lockedKeys(VWConnection *db, NSString *model, NSString *filters, NSString **error) {
+    return keysForRows(vwRunModel(db, model, @"forUpdate", filters, @"", 1, 101, @"id", error), error);
+}
+
 static NSString *encoded(NSArray *items) {
     return VWDecode([NSJSONSerialization dataWithJSONObject:items options:0 error:NULL]);
 }
 
 static id capture(VWConnection *db, NSDictionary *profile, NSString *model, NSString *op, NSString *filters,
                   NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
+    // A child creation needs its real primary key to verify the stored
+    // foreign key, including any coercion or trigger change. Keep the
+    // ordinary insert event and any child profile in the same savepoint.
+    BOOL identify = [op isEqual:@"insertAndIdentify"];
+    if (identify) op = @"insert";
     NSArray *prior = nil, *keys = nil;
     NSString *identity = nil;
-    if ([profile[@"bulk"] boolValue] && ![op hasPrefix:@"insert"]) {
+    BOOL inserting = [op hasPrefix:@"insert"] || [op isEqual:@"upsert"];
+    BOOL collect = [profile[@"bulk"] boolValue] && inserting && ![op isEqual:@"insert"];
+    NSSet *changed = nil;
+    if ([profile[@"bulk"] boolValue] && !inserting) {
         NSArray *pairs = vwParse(filters);
         if (![pairs isKindOfClass:NSArray.class] || !pairs.count || order.length || page || size)
             return vwDatabaseError(error, @"Bulk search requires a filtered, unordered, unpaged write");
-        keys = lockedKeys(db, model, filters, error);
+        if ([op hasPrefix:@"updateFrom"]) {
+            NSArray *matched = vwLockJoinedRows(db, model, pairs, vwParse(fields), op, &changed, error);
+            keys = keysForRows(matched, error);
+        } else {
+            keys = lockedKeys(db, model, filters, error);
+        }
         if (!keys) return nil;
         // An explicit equality retains the single-write canonical ID check.
         for (NSArray *pair in pairs) {
@@ -278,11 +294,22 @@ static id capture(VWConnection *db, NSDictionary *profile, NSString *model, NSSt
     db.searchModel = model;
     db.searchKeys = [NSMutableArray array];
     id value = vwRunModel(db, model, op, filters, order, page, size, fields, error);
-    NSString *key = db.searchKeys.firstObject;
+    NSArray *captured = db.searchKeys;
     db.searchModel = nil;
     db.searchKeys = nil;
     if (!value) return nil;
-    if (keys) {
+    if (collect) {
+        if (!captured.count || captured.count != [value unsignedLongLongValue])
+            return vwDatabaseError(error, @"Expected every searchable insert to return an ID");
+        // RETURNING order is unspecified. Recheck all stored keys under
+        // the writer lock, also catching skipped and renamed identities.
+        NSArray *stored = lockedKeys(db, model, encoded(@[@[@"id", @"IN", encoded(captured)]]), error);
+        if (!stored) return nil;
+        if (stored.count != captured.count ||
+            ![[NSSet setWithArray:stored] isEqual:[NSSet setWithArray:captured]])
+            return vwDatabaseError(error, @"Bulk insert changed the saved identity set");
+        keys = stored;
+    } else if (keys) {
         if ([value unsignedLongLongValue] != keys.count)
             return vwDatabaseError(error, @"Bulk write did not affect every locked row");
         if (!keys.count) return value;
@@ -293,7 +320,8 @@ static id capture(VWConnection *db, NSDictionary *profile, NSString *model, NSSt
         if ([op isEqual:@"delete"] ? remaining.count != 0 : ![remaining isEqual:keys])
             return vwDatabaseError(error, @"Bulk write changed the locked identity set");
     } else {
-        if (!key) return value;
+        NSString *key = captured.firstObject;
+        if (!key) return identify ? vwDatabaseError(error, @"Expected one saved child ID") : value;
         if (!VWSearchName(key)) return vwDatabaseError(error, @"Invalid search document ID");
         if ([op isEqual:@"delete"]) {
             if (prior.count != 1 || ![[prior.firstObject[@"id"] description] isEqual:key])
@@ -304,7 +332,6 @@ static id capture(VWConnection *db, NSDictionary *profile, NSString *model, NSSt
         }
         keys = @[key];
     }
-    NSSet *changed = nil;
     if ([op isEqual:@"update"]) {
         NSMutableSet *columns = [NSMutableSet set];
         for (NSString *name in vwParse(fields)) [columns addObject:name.lowercaseString];
@@ -313,17 +340,24 @@ static id capture(VWConnection *db, NSDictionary *profile, NSString *model, NSSt
     if ([op isEqual:@"increment"]) changed = [NSSet setWithObject:[vwParse(fields)[0] lowercaseString]];
     if (needsSync(profile, profile[@"fields"], changed) && !stage(db, profile[@"keywords"], keys, error)) return nil;
     if (needsSync(profile, profile[@"inputs"], changed) && !stage(db, profile[@"vectors"], keys, error)) return nil;
-    return value;
+    return identify ? @{@"id":keys.firstObject} : value;
+}
+
+BOOL vwWatchesWrite(VWConnection *db, NSString *model, NSString *op) {
+    NSDictionary *profile = vwSearchProfile(db, model);
+    if (!profile) return NO;
+    if ([@[@"insert", @"insertRelated", @"update", @"increment", @"delete"] containsObject:op]) return YES;
+    return [profile[@"bulk"] boolValue] &&
+        [@[@"insertMany", @"upsert", @"updateFrom", @"updateFromLatest", @"updateFromSum"] containsObject:op];
 }
 
 id vwRegisteredModel(VWConnection *db, NSString *model, NSString *op, NSString *filters,
                      NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
-    NSDictionary *profile = vwSearchProfile(db, model);
-    if (!profile || ![@[@"insert", @"insertRelated", @"update", @"increment", @"delete"] containsObject:op])
+    if (![op isEqual:@"insertAndIdentify"] && !vwWatchesWrite(db, model, op))
         return vwRunModel(db, model, op, filters, order, page, size, fields, error);
     if (db.searchModel) return vwDatabaseError(error, @"Cannot combine automatic and explicit search transactions");
     if (![db transaction:@"begin" error:error]) return nil;
-    id result = capture(db, profile, model, op, filters, order, page, size, fields, error);
+    id result = capture(db, vwSearchProfile(db, model), model, op, filters, order, page, size, fields, error);
     if (![db transaction:result ? @"commit" : @"rollback" error:error]) return nil;
     return result;
 }

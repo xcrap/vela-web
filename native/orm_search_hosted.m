@@ -1,4 +1,4 @@
-#import "transport.h"
+#import "cors.h"
 
 // Hosted search adapters. ormsearch.vel maps records and reads replies.
 // This file owns origins, keys, index prefixes and the write guards.
@@ -265,8 +265,67 @@ static NSDictionary *typedQuery(NSDictionary *input, BOOL turbo, NSString *targe
     return @{@"searches":@[request]};
 }
 
-// Each provider reads only its own variables. Searches use the search key and
-// everything else uses the write key, with no fallback between the two.
+// Setup calls never accept a URL, a physical collection name, a wildcard,
+// or an arbitrary settings object. Check even direct calls to the native API.
+static NSDictionary *setupRequest(NSString *value, BOOL algolia, NSString *target) {
+    NSData *data = VWUTF8(value);
+    if (!VWValidJSONObject(data)) return nil;
+    NSDictionary *input = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (algolia) {
+        if (input.count != 2) return nil;
+        for (NSString *key in @[@"searchableAttributes", @"attributesForFaceting"]) {
+            BOOL search = [key isEqual:@"searchableAttributes"];
+            NSArray *names = input[key];
+            if (![names isKindOfClass:NSArray.class] || names.count > 64 || (search && !names.count) ||
+                [NSSet setWithArray:names].count != names.count) return nil;
+            for (NSString *name in names) {
+                if (![name isKindOfClass:NSString.class]) return nil;
+                if (search ? !fieldName(name) || [name isEqual:@"objectID"] :
+                    !VWMatch(name, @"filterOnly\\([a-zA-Z_][a-zA-Z0-9_]{0,62}\\)") ||
+                    [name isEqual:@"filterOnly(objectID)"]) return nil;
+            }
+        }
+        return input;
+    }
+    NSArray *fields = input[@"fields"];
+    if (input.count != 1 || ![fields isKindOfClass:NSArray.class] || !fields.count || fields.count > 63) return nil;
+    NSMutableSet *seen = [NSMutableSet set];
+    BOOL searchable = NO;
+    for (NSDictionary *field in fields) {
+        if (![field isKindOfClass:NSDictionary.class] || field.count != 6) return nil;
+        NSString *name = field[@"name"];
+        if (!fieldName(name) || [name isEqual:@"id"] || [seen containsObject:name] ||
+            ![@[@"string", @"int64", @"bool"] containsObject:field[@"type"]]) return nil;
+        [seen addObject:name];
+        for (NSString *key in @[@"index", @"facet", @"sort", @"optional"]) {
+            id flag = field[key];
+            if (!flag || CFGetTypeID((__bridge CFTypeRef)flag) != CFBooleanGetTypeID()) return nil;
+        }
+        if (![field[@"optional"] boolValue]) return nil;
+        if ([field[@"index"] boolValue]) {
+            if ([field[@"type"] isEqual:@"string"]) searchable = YES;
+        } else if ([field[@"facet"] boolValue] || [field[@"sort"] boolValue]) return nil;
+    }
+    return searchable ? @{@"name":target, @"fields":fields} : nil;
+}
+
+// The server may apply defaults and reorder fields. Require the exact
+// collection and field types before reporting a successful creation.
+static BOOL createdCollection(NSDictionary *request, NSDictionary *reply) {
+    NSArray *fields = reply[@"fields"];
+    if (![request[@"name"] isEqual:reply[@"name"]] || ![fields isKindOfClass:NSArray.class] ||
+        fields.count != [request[@"fields"] count]) return NO;
+    NSMutableDictionary *expected = [NSMutableDictionary dictionary];
+    for (NSDictionary *field in request[@"fields"]) expected[field[@"name"]] = field[@"type"];
+    for (NSDictionary *field in fields) {
+        if (![field isKindOfClass:NSDictionary.class] || !fieldName(field[@"name"]) ||
+            ![expected[field[@"name"]] isEqual:field[@"type"]]) return NO;
+        [expected removeObjectForKey:field[@"name"]];
+    }
+    return !expected.count;
+}
+
+// The selected provider must have a separate key for the requested role.
 static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSString *value, uint64_t offset,
                         uint64_t limit) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
@@ -276,14 +335,20 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     if (!(turbo || algolia || [provider isEqual:@"typesense"]) || ![env[@"VELA_SEARCH_PROVIDER"] isEqual:provider])
         return vx_error("Invalid VELA_SEARCH_PROVIDER");
     NSString *prefix = algolia ? @"VELA_ALGOLIA_" : turbo ? @"VELA_TURBOPUFFER_" : @"VELA_TYPESENSE_";
-    NSString *role = search ? @"SEARCH_KEY" : @"WRITE_KEY";
+    BOOL setup = [op isEqual:@"setup"];
+    if (setup && (turbo || VWCurrent() || offset || limit)) return vx_error("Invalid search setup operation");
+    NSString *role = setup ? @"SETUP_KEY" : search ? @"SEARCH_KEY" : @"WRITE_KEY";
     NSString *key = env[[prefix stringByAppendingString:role]];
-    NSString *other = env[[prefix stringByAppendingString:search ? @"WRITE_KEY" : @"SEARCH_KEY"]];
+
     NSString *ca = env[[prefix stringByAppendingString:@"CA"]];
     NSString *scope = env[[prefix stringByAppendingString:@"INDEX_PREFIX"]] ?: @"";
     NSString *origin = env[[prefix stringByAppendingString:@"ENDPOINT"]];
     NSString *app = env[@"VELA_ALGOLIA_APP_ID"], *problem = nil;
-    if (!VWMatch(key, @"[!-~]{1,4096}") || [key isEqual:other]) problem = role;
+    for (NSString *other in @[@"SEARCH_KEY", @"WRITE_KEY", @"SETUP_KEY"]) {
+        if (![role isEqual:other] && [key isEqual:env[[prefix stringByAppendingString:other]]])
+            return vx_error([NSString stringWithFormat:@"Invalid %@%@", prefix, role].UTF8String);
+    }
+    if (!VWMatch(key, @"[!-~]{1,4096}")) problem = role;
     else if (ca.length && !ca.isAbsolutePath) problem = @"CA";
     else if (scope.length && !VWMatch(scope, @"[A-Za-z0-9_-]{1,64}")) problem = @"INDEX_PREFIX";
     else if (algolia && !VWMatch(app, @"[A-Za-z0-9]{1,32}")) problem = @"APP_ID";
@@ -311,7 +376,17 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     NSString *url, *method = @"POST", *type = @"application/json";
     NSData *body = nil;
     BOOL merge = [op isEqual:@"update"];
-    if (turbo) {
+    NSDictionary *plan = nil;
+    if (setup) {
+        plan = setupRequest(value, algolia, target);
+        if (!plan) return vx_error("Invalid search setup settings");
+        if (algolia) {
+            url = [base stringByAppendingString:@"/settings"];
+            method = @"PUT";
+        } else url = [origin stringByAppendingString:@"/collections"];
+        body = [NSJSONSerialization dataWithJSONObject:plan options:0 error:NULL];
+        if (!body) return vx_error("Invalid search setup settings");
+    } else if (turbo) {
         NSString *field = env[@"VELA_TURBOPUFFER_QUERY_BY"];
         if (![op isEqual:@"delete"] && (!VWMatch(field, @"[a-zA-Z_][a-zA-Z0-9_]{0,63}") || [field isEqual:@"id"]))
             return vx_error("Invalid VELA_TURBOPUFFER_QUERY_BY");
@@ -373,7 +448,20 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
     NSMutableData *data = [NSMutableData data];
     long code = VWSearchTransfer(url, headers, ca, method, body, data);
     if (!code) return vx_error("Search transport failed or response exceeded 1 MiB");
-    if (code != 200) return vx_error([NSString stringWithFormat:@"Search service returned HTTP %ld", code].UTF8String);
+    if (code != (setup && !algolia ? 201 : 200))
+        return vx_error([NSString stringWithFormat:@"Search service returned HTTP %ld", code].UTF8String);
+    if (setup) {
+        if (!VWValidJSONObject(data)) return vx_error("Invalid search setup response");
+        NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (reply[@"error"]) return vx_error("Invalid search setup response");
+        if (!algolia) {
+            if (!createdCollection(plan, reply)) return vx_error("Unexpected Typesense collection");
+            return vx_ok("", 0);
+        }
+        if (!VWSearchInteger(reply[@"taskID"])) return vx_error("Invalid search setup task");
+        NSData *task = [NSJSONSerialization dataWithJSONObject:@{@"taskID":reply[@"taskID"]} options:0 error:NULL];
+        return vx_ok(task.bytes, task.length);
+    }
     if (!data.length || !VWDecode(data)) return vx_error("Expected UTF-8 search response");
     return vx_ok(data.bytes, data.length);
 }
@@ -381,6 +469,8 @@ static vx_result hosted(NSString *provider, NSString *op, NSString *index, NSStr
 vx_result vx_ext_ormSearchHosted(const char *provider, const char *op, const char *index, const char *value,
                                  uint64_t offset, uint64_t limit) {
     @autoreleasepool {
+        if (vx_len(provider) != strlen(provider) || vx_len(op) != strlen(op) || vx_len(index) != strlen(index))
+            return vx_error("Invalid hosted search operation");
         if (vx_len(value) > hostedBody) return vx_error("Search body exceeds 512 KiB");
         NSString *text = vx_len(value) == strlen(value) ? @(value) : nil;
         if (!text) return vx_error("Expected UTF-8 search input");

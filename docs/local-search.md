@@ -37,4 +37,39 @@ fn findBooks(visible: orm.Query, profile: ormSearchProfile.Profile, words: strin
 }
 ```
 
-[SQLite tests](../test_local_search.py) cover visibility, projections, literal matches, paging, current data and discarded reads.
+## Match a prefix or rank full-text results
+
+`ormLocalSearch.prefix` uses the same visibility, projection, order and page controls as `database`. It matches the literal beginning of any searchable field. For example, `Red` matches `Red Island` and skips `The Red Island`. Use `prefixQuery` in place of `databaseQuery` to prepare an asynchronous read.
+
+For relevance ordering, create a `fulltext` index on one searchable column using a [schema migration](database.md). An existing `books` table with a text `title` column can use this migration.
+
+```json
+{"schema":[{"alter":"books","fulltext":["title"]}]}
+```
+
+```vela
+import orm
+import ormLocalSearch
+import ormSearchProfile
+
+fn bookMatches(database: string, tenant: string, words: string, ranked: bool) -> Result {
+    visible = orm.where(orm.table(database, "books"), "tenant", tenant)
+    profile = ormSearchProfile.Profile("books", "id, title, summary", "title, summary", "", "title")
+    if ranked {
+        return ormLocalSearch.fullText(visible, profile, "title", words, 1, 20)
+    }
+    return ormLocalSearch.prefix(visible, profile, words, 1, 20)
+}
+```
+
+`fullText` runs one synchronous statement. Supply an unordered, unpaged scope, an indexed field declared searchable, and 1–512 bytes of nonblank plain text. The database applies visibility and matching before pagination. It returns projected rows in relevance order with ascending ID as the tie-breaker. Scores stay in the database. Some engines calculate relevance using statistics for the entire index.
+
+| Driver | Matching and ordering |
+| --- | --- |
+| SQLite | FTS5 joins the migration's `books_title_search` index by row ID to the integer primary key `books.id`. Whitespace-separated terms are quoted and joined with `AND`. Smaller `bm25` values rank first. Migration triggers maintain the index. |
+| PostgreSQL | The GIN index uses `to_tsvector('simple', coalesce(title, ''))`. The query binds terms through `plainto_tsquery` with the simple dictionary. Larger `ts_rank` values rank first. |
+| MySQL and MariaDB | A single-column FULLTEXT index supports `MATCH(title) AGAINST (? IN NATURAL LANGUAGE MODE)`. Larger scores rank first. Minimum token lengths and stop words depend on server settings. |
+
+Term parsing and scoring vary across engines. Use the literal readers for punctuation-sensitive matches. Use `orm.fullText` with the ordinary query builder to control order independently of relevance.
+
+[SQLite tests](../test_local_search.py) cover visibility, projections, literal matches, prefixes, ranking, paging, index maintenance and discarded reads.

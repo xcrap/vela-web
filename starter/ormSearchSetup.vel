@@ -1,0 +1,78 @@
+import json
+import ormsearch
+import ormSearchProfile
+import ormSearchQuery
+
+// Public: deploy an Algolia profile from a trusted command. The primary
+// index keeps its existing ranking and replica configuration.
+fn algolia(profile: ormSearchProfile.Profile) -> Result {
+    if ormsearch.provider()? != "algolia" { return failure("Expected the Algolia provider") }
+    settings = ormSearchProfile.settings(profile)?
+    columns = dict()
+    ormSearchQuery.fields(profile.columns, mut columns)?
+    if hasKey(columns, "objectID") { return failure("Algolia reserves objectID") }
+    filters = dict()
+    ormSearchQuery.fields(profile.filterable, mut filters)?
+    facets = stringVector()
+    for i in 0..filters.len {
+        name = keyAt(filters, i)
+        // The adapter uses objectID for ID filters. Algolia enables it by default.
+        if name != "id" { push(mut facets, json.quote("filterOnly(" + name + ")")) }
+    }
+    body = "{\"searchableAttributes\":" + json.raw(settings, "searchableAttributes")? +
+        ",\"attributesForFaceting\":[" + joinText(facets, ",") + "]}"
+    result = ormsearch.ormSearchHosted("algolia", "setup", profile.index, body, 0, 0)?
+    return ormsearch.receipt(profile.index, result)
+}
+
+fn flag(value: bool) -> string {
+    if value { return "true" }
+    return "false"
+}
+
+// Public: create a fresh collection. Typesense supplies its own string id.
+// Choose int64 or bool for named columns. Other columns use string.
+fn createTypesense(profile: ormSearchProfile.Profile, integers: string, flags: string) -> Result {
+    if ormsearch.provider()? != "typesense" { return failure("Expected the Typesense provider") }
+    ormSearchProfile.settings(profile)?
+    columns = dict()
+    terms = dict()
+    filters = dict()
+    sorts = dict()
+    number = dict()
+    boolean = dict()
+    ormSearchQuery.fields(profile.columns, mut columns)?
+    ormSearchQuery.fields(profile.searchable, mut terms)?
+    ormSearchQuery.fields(profile.filterable, mut filters)?
+    ormSearchQuery.fields(profile.sortable, mut sorts)?
+    ormSearchQuery.fields(integers, mut number)?
+    ormSearchQuery.fields(flags, mut boolean)?
+    if terms.len > 16 || hasKey(terms, "id") || hasKey(sorts, "id") {
+        return failure("Expected up to 16 Typesense search fields and no search or sort on id")
+    }
+    fields = stringVector()
+    used = 0
+    for i in 0..columns.len {
+        name = keyAt(columns, i)
+        if name == "id" { continue }
+        kind = "string"
+        if hasKey(number, name) {
+            kind = "int64"
+            used = used + 1
+        } else if hasKey(boolean, name) {
+            kind = "bool"
+            used = used + 1
+        }
+        searchable = hasKey(terms, name)
+        if searchable && kind != "string" { return failure("Typesense needs text search fields") }
+        facet = hasKey(filters, name)
+        sort = hasKey(sorts, name)
+        push(mut fields, "{\"name\":" + json.quote(name) + ",\"type\":" + json.quote(kind) +
+            ",\"index\":" + flag(searchable || facet || sort) + ",\"facet\":" + flag(facet) +
+            ",\"sort\":" + flag(sort) + ",\"optional\":true}")
+    }
+    if used != number.len + boolean.len { return failure("Expected distinct projected Typesense columns other than id") }
+    body = "{\"fields\":[" + joinText(fields, ",") + "]}"
+    ormsearch.ormSearchHosted("typesense", "setup", profile.index, body, 0, 0)?
+    return success(ormsearch.finished(profile.index))
+}

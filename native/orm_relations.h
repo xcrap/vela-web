@@ -17,6 +17,7 @@
 
 VWRelation *vwPlanRelation(NSString *name, NSArray *definition);
 NSMutableArray *vwPredicates(VWConnection *db, NSString *model, NSArray *pairs, NSMutableArray *values, BOOL *bulk);
+NSString *vwFTS5Terms(NSString *words, NSMutableArray *values);
 NSString *vwJoinCondition(VWConnection *db, id definition, NSString *left, NSString *right);
 NSString *vwJSONCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);
 NSString *vwDateCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);

@@ -1,0 +1,142 @@
+import json
+import modelHooks
+import orm
+import ormHooks
+import ormModel
+import ormsearch
+import ormSearchProfile
+import ormSearchQuery
+import ormSemantic
+import ormVector
+
+// A relation describes one foreign key and the search destinations of its
+// owner. Workers will recheck the parent's visibility after commit.
+struct Owner {
+    database: string
+    model: string
+    foreignKey: string
+    keywords: string
+    vectors: string
+}
+
+fn target(parents: orm.Query, key: string, keywords: string, vectors: string) -> Result<Owner> {
+    fields = dict()
+    ormSearchQuery.fields(key, mut fields)?
+    if fields.len != 1 || !hasKey(fields, key) || ormModel.identity(key) {
+        return failure("Expected one foreign key")
+    }
+    return success(Owner(parents.database, parents.model, key, keywords, vectors))
+}
+
+// Public: refresh parent documents when their children change.
+fn keywords(parents: orm.Query, key: string, profile: ormSearchProfile.Profile) -> Result<Owner> {
+    ormSearchProfile.settings(profile)?
+    scope = ormsearch.outboxKey(parents, profile.index, profile.columns)?
+    return target(parents, key, scope, "")
+}
+
+fn embeddings(parents: orm.Query, key: string, index: ormSemantic.Index) -> Result<Owner> {
+    return target(parents, key, "", ormSemantic.destination(parents, index)?)
+}
+
+fn both(parents: orm.Query, key: string, profile: ormSearchProfile.Profile, index: ormSemantic.Index) -> Result<Owner> {
+    names = stringVector()
+    ormVector.columns(profile.columns, index.column, mut names)?
+    owner = keywords(parents, key, profile)?
+    owner.vectors = ormSemantic.destination(parents, index)?
+    return success(owner)
+}
+
+fn ownerId(row: string, owner: Owner) -> Result {
+    raw = json.raw(row, owner.foreignKey)?
+    if raw == "null" { return success("") }
+    ormsearch.keysArray("[" + raw + "]")?
+    return json.get(row, owner.foreignKey)
+}
+
+// Reject aliases such as a text FK "02" referencing numeric ID 2.
+fn checkParent(owner: Owner, parent: string) -> Result {
+    if parent != "" {
+        parents = orm.table(owner.database, owner.model)
+        matched = orm.page(orm.where(parents, "id", parent), 1, 2)
+        rows = orm.execute(matched, "forUpdate", "id")?
+        extra = json.at(rows, 1)
+        if extra.ok || json.get(json.at(rows, 0)?, "id")? != parent {
+            return failure("Expected one canonical parent ID")
+        }
+    }
+    return success("")
+}
+
+fn stage(owner: Owner, before: string, after: string) -> Result {
+    checkParent(owner, before)?
+    if after != before { checkParent(owner, after)? }
+    ids = stringVector()
+    if before != "" { push(mut ids, json.quote(before)) }
+    if after != "" && before != after { push(mut ids, json.quote(after)) }
+    if ids.len > 0 {
+        list = "[" + joinText(ids, ",") + "]"
+        if owner.keywords != "" { ormsearch.stageList(owner.database, owner.keywords, list)? }
+        if owner.vectors != "" { ormsearch.stageList(owner.database, owner.vectors, list)? }
+    }
+    return success("1")
+}
+
+fn insertRow(owner: Owner, model: string, fields: string) -> Result {
+    names = dict()
+    ormModel.columns(fields, mut names)?
+    approved = modelHooks.creating(owner.database, model, fields)?
+    prepared = ormModel.prepare(model, approved, true)?
+    parent = ownerId(prepared, owner)?
+    children = orm.table(owner.database, model)
+    saved = orm.execute(children, "insertAndIdentify", prepared)?
+    stored = lockedRow(children, json.getString(saved, "id")?, owner.foreignKey)?
+    if ownerId(stored, owner)? != parent { return failure("Changed parent ID on insert") }
+    return stage(owner, "", parent)
+}
+
+// Public: insert through the same creating policy and timestamp rules as
+// ormModel.create. Read the foreign key after the hook has prepared it.
+fn create(owner: Owner, model: string, fields: string) -> Result {
+    orm.begin(owner.database)?
+    return orm.finish(owner.database, insertRow(owner, model, fields))
+}
+
+fn lockedRow(scope: orm.Query, id: string, key: string) -> Result {
+    selected = orm.page(orm.where(scope, "id", id), 1, 2)
+    rows = orm.execute(selected, "forUpdate", "id," + key)?
+    if rows == "[]" { return success("") }
+    row = json.at(rows, 0)?
+    extra = json.at(rows, 1)
+    if extra.ok || json.get(row, "id")? != id { return failure("Expected one canonical child ID") }
+    return success(row)
+}
+
+fn changeRow(owner: Owner, scope: orm.Query, id: string, fields: string, removing: bool) -> Result {
+    ormHooks.checkScope(scope)?
+    if owner.database != scope.database || id == "" { return failure("Expected a child in the same database") }
+    row = lockedRow(scope, id, owner.foreignKey)?
+    if row == "" { return success("0") }
+    before = ownerId(row, owner)?
+    if removing {
+        if ormModel.delete(scope, id)? != "1" { return failure("Expected one deleted child") }
+        return stage(owner, before, "")
+    }
+    if ormModel.update(scope, id, fields)? == "0" { return success("0") }
+    // The authorized write may have moved the child outside the old scope.
+    // Read only its locked identity and foreign key, never return this row.
+    stored = lockedRow(orm.table(scope.database, scope.model), id, owner.foreignKey)?
+    return stage(owner, before, ownerId(stored, owner)?)
+}
+
+// Public: reindex both owners on reassignment and skip unchanged models.
+fn update(owner: Owner, scope: orm.Query, id: string, fields: string) -> Result {
+    orm.begin(scope.database)?
+    return orm.finish(scope.database, changeRow(owner, scope, id, fields, false))
+}
+
+// Public: stage the former parent before committing the child deletion.
+fn delete(owner: Owner, scope: orm.Query, id: string) -> Result {
+    orm.begin(scope.database)?
+    return orm.finish(scope.database, changeRow(owner, scope, id, "", true))
+}

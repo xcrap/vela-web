@@ -16,9 +16,9 @@ jobs:
       matrix:
         include:
           - channel: main
-            parent: 0a8fb6abec1553265bfa10bdff75aba7734549e9
+            parent: d1d6b31aeadb13279157801d36f99645a7274938
           - channel: dev/0.8
-            parent: dee9b8f0025317ed64ad71d1bdb129cadc5ad669
+            parent: 19b8e7292876415348aa59be2de1236ba7ab325b
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     steps:

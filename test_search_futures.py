@@ -41,6 +41,19 @@ fn run(path: string, action: string) -> Result {
         ormSearchProfile.watchBulk(path, "books")?
         return db.await(ormAsync.increment(orm.where(books, "visible", "1"), "size", i64(1), 10000)?)
     }
+    if action == "many" || action == "merge" || action == "undo" {
+        ormSearchProfile.watchBulk(path, "books")?
+        if action == "many" {
+            return db.await(ormAsync.insertMany(path, "books", "[{\"title\":\"Next\"},{\"title\":\"Last\"}]", 10000)?)
+        }
+        rows = "[{\"id\":12,\"title\":\"First\",\"size\":7},{\"id\":13,\"title\":\"Latest\",\"size\":3}]"
+        if action == "merge" { return db.await(ormAsync.upsert(path, "books", rows, "title", "size", 10000)?) }
+        pending = ormBatch.upsert(ormBatch.start(path), "books", rows, "title", "size")?
+        pending = ormBatch.insertMany(pending, "books", "[{\"title\":\"New\"},{\"title\":\"First\"}]")?
+        result = db.await(ormAsync.transaction(pending, 10000)?)
+        if result.ok { return failure("Expected duplicate title to fail") }
+        return success("null")
+    }
     if action == "related" {
         return db.await(ormAsync.createRelated(path, "books", "size", "{\"id\":4}", "{\"title\":\"Child\"}", 10000)?)
     }
@@ -176,3 +189,17 @@ class SearchFutures(unittest.TestCase):
         self.assertEqual(self.call("reject"), [None, []])
         self.assertEqual(self.pending(), [])
         self.assertEqual(self.db.execute("SELECT title FROM books").fetchall(), [("First",)])
+
+    def test_insert_many_and_upsert_use_stored_keys_in_the_worker(self):
+        changes, events = self.call("many")
+        self.assertEqual((changes, [e["event"] for e in events]), (2, ["created"]))
+        self.assertEqual(self.pending(), ["2", "2", "3", "3"])
+        changes, events = self.call("merge")
+        self.assertEqual((changes, [e["event"] for e in events]), (2, ["upserted"]))
+        self.assertEqual(self.pending(), ["1", "1", "13", "13", "2", "2", "3", "3"])
+        self.assertEqual(self.db.execute("SELECT size FROM books WHERE id=1").fetchone(), (7,))
+
+    def test_batch_conflict_rolls_back_upsert_and_all_staged_ids(self):
+        self.assertEqual(self.call("undo"), [None, []])
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.db.execute("SELECT id, title, size FROM books").fetchall(), [(1, "First", 0)])

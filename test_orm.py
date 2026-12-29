@@ -16,6 +16,8 @@ from urllib.parse import quote
 
 from build import compile_app
 from checks import request
+from dbschema import Blueprint
+from dbtools import session
 from transport import local_server
 from test_orm_schema import verify_tools
 from test_orm_relations import verify_relations
@@ -37,6 +39,7 @@ TITLE = "Café '\"; DROP TABLE notes; -- 🐋 " * 18
 FIXTURE = r'''import db
 import orm
 import ormAsync
+import ormLocalSearch
 import ormsearch
 import ormSearchProfile
 import web
@@ -137,6 +140,51 @@ fn searchWrites(database: string) -> Result {
     return success("")
 }
 
+fn catalog(database: string) -> Result {
+    ormsearch.install(database)?
+    books = orm.table(database, "search_catalog")
+    selected = orm.where(books, "tenant", "7")
+    profile = ormSearchProfile.Profile("catalog", "id, title", "title", "", "")
+    ormSearchProfile.watch(selected, profile)?
+    ormSearchProfile.watchBulk(database, "search_catalog")?
+    key = ormsearch.outboxKey(selected, profile.index, profile.columns)?
+    queue = orm.where(orm.table(database, "_vx_search_outbox"), "scope_key", key)
+    pending = orm.orderBy(queue, "doc_id", false)
+
+    print(orm.insertMany(database, "search_catalog", arg(2))?)
+    print(orm.pluck(pending, "doc_id")?)
+    orm.delete(queue)?
+    print(orm.upsert(database, "search_catalog", arg(3), "tenant,code", "title")?)
+    print(orm.select(books, profile.columns)?)
+    print(orm.pluck(pending, "doc_id")?)
+    orm.delete(queue)?
+
+    orm.insertMany(database, "search_edits", arg(4))?
+    edits = orm.where(orm.table(database, "search_edits"), "enabled", "1")
+    match = orm.andOn(orm.on("tenant", "=", "tenant"), orm.on("code", "=", "code"))
+    print(orm.updateFromLatest(selected, edits, match, "headline AS title")?)
+    print(orm.pluck(pending, "doc_id")?)
+    print(orm.select(books, profile.columns)?)
+    if arg(6) != "[]" {
+        orm.begin(database)?
+        orm.delete(queue)?
+        print(orm.insertMany(database, "search_catalog", arg(6))?)
+        print(orm.pluck(orm.where(books, "tenant", "9"), "id")?)
+        print(orm.pluck(pending, "doc_id")?)
+        orm.rollback(database)?
+    }
+    ormSearchProfile.forget(database, "search_catalog")?
+
+    orm.insertMany(database, "search_catalog", arg(5))?
+    print(ormLocalSearch.prefix(selected, profile, "IsLa", 1, 10)?)
+    print(ormLocalSearch.fullText(selected, profile, "title", "island", 1, 10)?)
+    for page in 1..4 {
+        print(ormLocalSearch.fullText(selected, profile, "title", "island", page, 1)?)
+    }
+    print(ormLocalSearch.fullText(selected, profile, "title", "cedar", 1, 10)?)
+    return success("")
+}
+
 fn handle(req: web.Request) -> Result {
     db = req.database
     if req.path == "/stats" { return orm.stats() }
@@ -183,6 +231,10 @@ fn main() {
     req = web.request()
     if req.method == "GET" {
         web.send(web.data(200, handle(req)?))
+        return
+    }
+    if arg(1) == "--catalog" {
+        catalog(orm.connection(""))?
         return
     }
     if arg(1) == "--setup-db" {
@@ -286,12 +338,12 @@ class Models(unittest.TestCase):
                    "LC_ALL": "C.UTF-8" if LINUX else "C"}
         for module in ("orm.vel", "schema.vel", "web.vel", "validate.vel",
                        "accept.vel", "input.vel", "strings.vel", "support.vel",
-                       "db.vel", "ormAsync.vel", "ormBatch.vel", "ormsearch.vel", "searchOutbox.vel",
+                       "db.vel", "ormAsync.vel", "ormBatch.vel", "ormsearch.vel", "searchOutbox.vel", "ormLocalSearch.vel",
                        "ormSearchProfile.vel", "ormSearchQuery.vel", "ormSemantic.vel", "ormVector.vel",
                        "embeddings.vel", "ai.vel", "aiProviders.vel", "services.vel", "httpClient.vel"):
             shutil.copyfile(HERE / "starter" / module, cls.base / module)
         (cls.base / "main.vel").write_text(FIXTURE)
-        cls.exe = cls.base / "models"
+        cls.exe = cls.base / "server"
         compile_app(cls.base, cls.exe)
 
     def verify_database(self, database):
@@ -311,6 +363,7 @@ class Models(unittest.TestCase):
                                   one, [{"id": 1, "points": 1.5}], 1, 2,
                                   2, ["1", "2"], 0, 2, ["Published", "Published", "Private"], ["1", "2"]])
 
+        self.verify_catalog(env)
         verify_relations(self, env)
         verify_graph(self, env)
         verify_callbacks(self, env)
@@ -321,6 +374,58 @@ class Models(unittest.TestCase):
         verify_tools(self, database)
         if server:
             self.verify_notebook(database)
+
+    def verify_catalog(self, env):
+        # Use the same identity columns and full-text indexes as an app migration.
+        with patch.dict(os.environ, env, clear=True), session(self.base, "invalid://fallback", bundled=True) as db:
+            plan = Blueprint(db.dialect).build([
+                {"create": "search_catalog", "columns": {
+                    "id": "id", "tenant": "integer", "code": "string", "title": "text"},
+                 "indexes": [{"name": "catalog_key", "columns": ["tenant", "code"], "unique": True}],
+                 "fulltext": ["title"]},
+                {"create": "search_edits", "columns": {
+                    "id": "id", "tenant": "integer", "code": "string", "enabled": "integer", "headline": "text"}},
+            ])
+            for statement in plan["up"]:
+                db.sql(statement)
+
+        initial = [{"tenant": 7, "code": "a", "title": "Draft"},
+                   {"tenant": 7, "code": "b", "title": "Island island island"}]
+        # The existing tuple keeps ID 1, even though the input uses ID 51.
+        merged = [{"id": 51, "tenant": 7, "code": "a", "title": "First"},
+                  {"id": 52, "tenant": 8, "code": "a", "title": "Island island island island"}]
+        edits = [{"id": 1, "tenant": 7, "code": "a", "enabled": 1, "headline": "Old"},
+                 {"id": 2, "tenant": 7, "code": "a", "enabled": 1, "headline": "North island"},
+                 {"id": 3, "tenant": 7, "code": "b", "enabled": 0, "headline": "Disabled"},
+                 {"id": 4, "tenant": 8, "code": "a", "enabled": 1, "headline": "Other tenant"}]
+        # Keep each query term rare for natural-language search.
+        extra = [{"id": i, "tenant": 7, "code": str(i), "title": "Cedar grove" if i <= 62 else "Bay"}
+                 for i in range(61, 69)]
+        # MySQL permits NULL and explicit values in one AUTO_INCREMENT column.
+        mixed = [{"id": None, "tenant": 9, "code": "x", "title": "New"},
+                 {"id": 59, "tenant": 9, "code": "y", "title": "Known"}] if db.dialect == "mysql" else []
+        args = [json.dumps(rows) for rows in (initial, merged, edits, extra, mixed)]
+        output = subprocess.run([self.exe, "--catalog", *args], cwd=self.base, env=env,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        results = [json.loads(line) for line in output.stdout.splitlines()]
+        one = {"id": 1, "title": "North island"}
+        two = {"id": 2, "title": initial[1]["title"]}
+        other = {"id": 52, "title": merged[1]["title"]}
+        self.assertEqual(results[:2], [2, ["1", "2"]])
+        self.assertEqual(results[2:5], [2, [dict(one, title="First"), two, other], ["1", "52"]])
+        self.assertEqual(results[5:8], [1, ["1"], [one, two, other]])
+        if mixed:
+            count, stored, pending = results[8:11]
+            self.assertEqual(count, 2)
+            self.assertEqual(len(stored), 2)
+            self.assertIn(59, stored)
+            self.assertCountEqual(pending, list(map(str, stored)))
+        prefix, ranked, first, second, past, tied = results[11 if mixed else 8:]
+        self.assertEqual(prefix, [two])
+        self.assertCountEqual(ranked, [one, two])
+        self.assertEqual((first, second, past), (ranked[:1], ranked[1:], []))
+        self.assertEqual(tied, [{"id": 61, "title": "Cedar grove"}, {"id": 62, "title": "Cedar grove"}])
 
     def verify_notebook(self, database):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("VELA_", "PG", "MYSQL"))}

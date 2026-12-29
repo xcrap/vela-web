@@ -148,7 +148,7 @@ The response is a pair such as `[[{"id":1,"title":"Pico"}],1]`. The two reads ca
 | --- | --- |
 | `all`, `select`, `firstOrFail`, `pluck`, `find`, `exists`, aggregates and grouped queries | The ordinary query builder validates the model and binds its filters. A missing required row fails at completion. |
 | Joins, unions, cursor pages, `eager`, `eagerOne`, `eagerCursor`, `eagerPaginate`, `eagerSimplePaginate` and `load` | The ticket advances through the required statements. Each completed query supplies rows to the next step. |
-| `insert`, `insertMany`, `upsert`, `update`, `updateFrom`, `increment`, `delete` and related inserts | One statement per ticket. Observe a model before submission and drain its events after completion. |
+| `insert`, `insertMany`, `upsert`, `update`, `updateFrom`, `increment`, `delete` and related inserts | One operation per ticket. [Search capture](search-futures.md) can add statements in the same transaction. Observe a model before submission and drain its events after completion. |
 | `firstOrCreate`, `updateOrCreate`, pivot operations and transaction batches | One isolated worker keeps the connection and any locks for the life of the transaction. |
 
 For a relationship, pass the same descriptor you would pass to `orm.eager`.
@@ -367,7 +367,7 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | `count(q)`, `exists(q)` | Matching row count or JSON Boolean, ignoring pagination. |
 | `min(q, key)`, `max(q, key)`, `sum(q, key)`, `avg(q, key)` | JSON scalar over all matching rows. Empty groups return `null`. Exact decimals may be strings. |
 | `insert(db, table, fields)`, `update(q, fields)`, `delete(q)` | Affected row count. Updates and deletes require filters and reject ordering or pagination. |
-| `insertMany(db, table, rows)` | One statement for a JSON array of records with identical field names. Statements accept up to 128 bindings. |
+| `insertMany(db, table, rows)` | Insert a JSON array of records with identical field names. [Search capture](search-bulk.md) can require additional statements. Statements accept up to 128 bindings. |
 | `increment(q, key, delta)` | Add a signed integer to a column in one UPDATE statement. Requires a filter. |
 | `forUpdate(q)` | Read a page inside a transaction with FOR UPDATE on PostgreSQL, MySQL and MariaDB. SQLite locks writes at BEGIN IMMEDIATE. |
 | `schema(db, ddl)` | One trusted `CREATE TABLE` statement. |
@@ -505,7 +505,7 @@ fn applyPrices(db: string, tenant: string) -> Result {
 
 For a per-target total, call `orm.updateFromSum(products, returns, link, "stock", "+", "quantity")?`. Use `+` to add the sum, `-` to subtract it or `=` to replace the target value. A target with no non-null source amounts is left alone. Applying a delta twice changes the value twice. Track which batch you applied in the same transaction.
 
-These updates require distinct tables in one database, an explicit target filter, and no ordering or pagination on either query. Use model tables with a non-null primary key named `id`. The mapping cannot overwrite that ID. Each operation runs as one statement, returns the affected count and emits one event for an observed table if any rows matched. SQLite and the MySQL drivers bind source filters twice within the 128-value statement limit. See the [cross-driver cases](../test_orm_joins.py) for nulls, rollback, event counts and rejected inputs.
+These updates require distinct tables in one database, an explicit target filter, and no ordering or pagination on either query. Use model tables with a non-null primary key named `id`. The mapping cannot overwrite that ID. Each operation uses one mutation statement, returns the affected count and emits one event for an observed table if any rows matched. [Joined search capture](search-joined.md) adds locking reads and outbox writes. SQLite and the MySQL drivers bind source filters twice within the 128-value statement limit. See the [cross-driver cases](../test_orm_joins.py) for nulls, rollback, event counts and rejected inputs.
 
 ### Find or write one record
 
@@ -584,7 +584,7 @@ Hooks apply only to calls through this module. Direct ORM calls and asynchronous
 
 ### Atomic upserts
 
-Use `orm.upsert(db, table, rows, identity, changes)` for a single bound statement that inserts missing rows and updates only the listed columns on a matching identity. The example requires a composite unique index on `(area, code)`.
+Use `orm.upsert(db, table, rows, identity, changes)` for a single bound statement that inserts missing rows and updates only the listed columns on a matching identity. The example requires a composite unique index on `(area, code)`. Enable [bulk capture](search-bulk.md) to queue the stored IDs for search.
 
 ```vela
 import orm
@@ -674,7 +674,7 @@ Use `ormsearch.keys(visible, "public_essays", words, 0, 20)?` for current IDs al
 
 ### Filter, sort and load related search results
 
-Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for filters and sorting before pagination on Meilisearch, [Algolia](algolia-queries.md), Typesense and Turbopuffer. To query SQL directly, use [local search](local-search.md). Review [engine limits](search-profiles.md#filter-and-order-across-engines) before selecting fields. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
+Use [ormSearchQuery.vel](../starter/ormSearchQuery.vel) for filters and sorting before pagination on Meilisearch, [Algolia](algolia-queries.md), Typesense and Turbopuffer. For literal prefix matching or full-text ranking, use [local search](local-search.md). See [hosted index setup](search-setup.md) for Algolia and Typesense. Review [engine limits](search-profiles.md#filter-and-order-across-engines) before selecting fields. Configure the index's filterable and sortable attributes first. Pass the corresponding comma-separated public field lists to `options` in application code. The primary key `id` is always allowed as a filter by the helper. Meilisearch still needs that attribute configured for filtering when you use it.
 
 ```vela
 import orm
@@ -700,7 +700,7 @@ Combine up to 16 filters with AND and up to eight distinct sort fields in priori
 
 ### Synchronize models after commit
 
-To capture ordinary writes without wrapping each operation, [register a search profile](search-profiles.md). The same registration covers [model futures and batches](search-futures.md). To capture a filtered update, increment or delete without listing IDs, enable [bulk capture](search-bulk.md).
+To capture ordinary writes without wrapping each operation, [register a search profile](search-profiles.md). The same registration covers [model futures and batches](search-futures.md). Enable [bulk capture](search-bulk.md) for imports, upserts, joined updates and filtered mutations. Use [child writes](search-relations.md) to refresh a parent or [soft deletes](soft-deletes.md) to restore a hidden row.
 
 Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
 

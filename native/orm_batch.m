@@ -51,7 +51,8 @@ static id runStep(VWConnection *db, NSArray *step, NSString **error) {
         return args ? vwRunLink(db, model, args[0], args[1], op, args[2], error) : nil;
     }
     if (![@[@"all", @"first", @"firstOrFail", @"count", @"forUpdate", @"insert", @"insertRelated", @"insertMany",
-            @"upsert", @"increment", @"update", @"delete"] containsObject:op]) return nil;
+            @"upsert", @"increment", @"update", @"delete", @"updateFrom", @"updateFromLatest",
+            @"updateFromSum"] containsObject:op]) return nil;
     BOOL require = [op isEqual:@"firstOrFail"];
     id row = vwRegisteredModel(db, model, require ? @"first" : op, step[2], step[3],
                         [step[4] unsignedLongLongValue], [step[5] unsignedLongLongValue], fields, error);
@@ -224,6 +225,7 @@ vx_result VWSubmitModelBatch(VWConnection *owner, NSArray *steps, BOOL single, u
             }
         } else if ([owner.observed containsObject:step[0]] &&
                    [@[@"insert", @"insertRelated", @"insertMany", @"upsert", @"increment", @"update", @"delete",
+                      @"updateFrom", @"updateFromLatest", @"updateFromSum",
                       @"firstOrCreate", @"updateOrCreate"] containsObject:step[1]]) reserve++;
     }
     if (owner.events.count + owner.reservedEvents + reserve > 1024)

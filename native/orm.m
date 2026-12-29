@@ -92,8 +92,9 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
     if (insert) {
         id data = vwParse(fields);
         if (!data) return vwDatabaseError(error, @"Expected valid JSON");
+        BOOL watchedBulk = tracked && [vwSearchProfile(connection, model)[@"bulk"] boolValue];
         if (upsert) {
-            id result = vwUpsert(connection, table, data, error);
+            id result = vwUpsert(connection, table, data, watchedBulk, error);
             return observed ? vwMutation(connection, op, model, nil, pairs, result) : result;
         }
         if ([op isEqual:@"insertRelated"]) {
@@ -119,8 +120,10 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
         }
         NSArray *rows = [op isEqual:@"insert"] ? @[data] : data;
         BOOL single = tracked && ![op isEqual:@"insertMany"] && [rows count] == 1;
-        id result = single ? vwSearchInsert(connection, table, rows.firstObject, error)
-                           : vwInsertRows(connection, table, rows, error);
+        id result = watchedBulk && ![op isEqual:@"insert"]
+            ? vwSearchInsertMany(connection, table, rows, error)
+            : single ? vwSearchInsert(connection, table, rows.firstObject, error)
+                     : vwInsertRows(connection, table, rows, error);
         if (observed && [op isEqual:@"insertRelated"] && [data count] == 1) data = [data firstObject];
         return observed ? vwMutation(connection, op, model, data, pairs, result) : result;
     } else if (increment) {

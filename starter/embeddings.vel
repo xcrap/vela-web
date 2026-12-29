@@ -86,6 +86,94 @@ fn nearest(query: string, keys: stringVector, vectors: stringVector, limit: u64)
     return success("[" + joinText(rows, ",") + "]")
 }
 
+// Public: identity and expected dimensions of an application encoder.
+// The deployment name isolates cache entries. It never selects a URL or key.
+struct Encoder {
+    deployment: string
+    model: string
+    dimensions: u64
+}
+
+fn checkEncoder(encoder: Encoder) -> Result {
+    name = encoder.deployment
+    model = encoder.model
+    if name == "" || name.len > 128 ||
+        model == "" || model.len > 128 ||
+        encoder.dimensions == 0 || encoder.dimensions > 4096 {
+        return failure("invalid embedding encoder")
+    }
+    return success("")
+}
+
+fn checkInputs(inputs: stringVector) -> Result {
+    if inputs.len == 0 || inputs.len > 32 { return failure("expected 1 to 32 embedding inputs") }
+    total = 0
+    for input in inputs {
+        if input == "" || input.len > 131072 { return failure("invalid embedding input") }
+        total = total + input.len
+        if total > 131072 { return failure("embedding batch too large") }
+    }
+    return success("")
+}
+
+// Public: one synchronous call for all inputs. The callback writes in input
+// order to a private vector. No item escapes on cancellation or bad output.
+fn batchWith(encoder: Encoder, inputs: stringVector, mut output: stringVector,
+    run: scoped fn(string, stringVector, mut stringVector) -> Result<u64>) -> Result<u64> {
+    checkEncoder(encoder)?
+    checkInputs(inputs)?
+    pending = stringVector()
+    count = run(encoder.model, inputs, mut pending)?
+    if count != inputs.len || pending.len != inputs.len { return failure("unexpected embedding count") }
+    scratch = array(4096)
+    for values in pending {
+        if read(values, mut scratch)? != encoder.dimensions { return failure("embedding dimension mismatch") }
+    }
+    for values in pending { push(mut output, values) }
+    return success(count)
+}
+
+// Public: use the same encoder for documents and queries.
+fn encodeWith(encoder: Encoder, input: string,
+    run: scoped fn(string, stringVector, mut stringVector) -> Result<u64>) -> Result {
+    inputs = stringVector()
+    push(mut inputs, input)
+    output = stringVector()
+    batchWith(encoder, inputs, mut output, run)?
+    return success(output[0])
+}
+
+// Public: opt into the existing VELA_AI_* deployment and its /embeddings
+// contract. This never borrows a named chat profile's credentials.
+fn compatible(model: string, inputs: stringVector, mut output: stringVector) -> Result<u64> {
+    return batch("openai", model, inputs, mut output)
+}
+
+fn checkedHit(encoder: Encoder, values: string) -> Result {
+    scratch = array(4096)
+    if read(values, mut scratch)? != encoder.dimensions { return failure("embedding dimension mismatch") }
+    return success(values)
+}
+
+// Public: use an application encoder on a cache miss. Like services.remember,
+// load outside the transaction and respect a concurrent writer's result.
+fn cachedWith(database: string, tenant: string, encoder: Encoder, input: string, ttl: u64,
+    run: scoped fn(string, stringVector, mut stringVector) -> Result<u64>) -> Result {
+    checkEncoder(encoder)?
+    if tenant == "" || tenant.len > 128 || input == "" || input.len > 131072 {
+        return failure("invalid embedding context")
+    }
+    if ttl == 0 || ttl > 31_536_000 { return failure("invalid cache TTL") }
+    key = "encoder:" + embeddingKey("[" + json.quote(tenant) + "," + json.quote(encoder.deployment) +
+        "," + json.quote(encoder.model) + "," + text(encoder.dimensions) + "," + json.quote(input) + "]")
+    hit = services.get(database, key)
+    if hit.ok { return checkedHit(encoder, hit.value) }
+    if hit.error != "cache miss" { return hit }
+    value = encodeWith(encoder, input, run)?
+    if services.add(database, key, value, ttl)? == "true" { return success(value) }
+    return checkedHit(encoder, services.get(database, key)?)
+}
+
 // One request per batch. A provider can return rows out of input order.
 // Validate the whole reply before exposing any item to the caller.
 fn batch(provider: string, model: string, inputs: stringVector, mut output: stringVector) -> Result<u64> {
@@ -93,14 +181,10 @@ fn batch(provider: string, model: string, inputs: stringVector, mut output: stri
     if (!gemini && provider != "openai") || !aiProviders.valid(provider, model) {
         return failure("invalid embedding provider or model")
     }
-    if inputs.len == 0 || inputs.len > 32 { return failure("expected 1 to 32 embedding inputs") }
+    checkInputs(inputs)?
     rows = stringVector()
     vectors = stringVector()
-    total = 0
     for input in inputs {
-        if input == "" || input.len > 131072 { return failure("invalid embedding input") }
-        total = total + input.len
-        if total > 131072 { return failure("embedding batch too large") }
         item = json.quote(input)
         if gemini {
             item = "{\"model\":" + json.quote("models/" + model) +
@@ -120,12 +204,12 @@ fn batch(provider: string, model: string, inputs: stringVector, mut output: stri
     }
     response = aiProviders.send(provider, route, payload, false)?
     data = json.raw(httpClient.requireSuccess(response)?, field)?
-    extra = json.at(data, inputs.len)
+    extra = json.select(data, "", inputs.len, false, false, true)
     if extra.ok { return failure("unexpected embedding count") }
     scratch = array(4096)
     dimension = 0
     for i in 0..inputs.len {
-        row = json.at(data, i)?
+        row = json.select(data, "", i, false, false, true)?
         slot = i
         values = ""
         if gemini {

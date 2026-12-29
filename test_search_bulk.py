@@ -37,6 +37,19 @@ fn run(database: string, op: string) -> Result {
     ormSearchProfile.watchBulk(database, "books")?
     ormSearchProfile.watchBulk(database, "books")?
     ormSearchProfile.watchBoth(visible, keywords, semantic)?
+    if op == "insertMany" { return orm.insertMany(database, "books", arg(3)) }
+    if op == "related" {
+        return orm.createRelated(database, "books", "size", "{\"id\":12}", arg(3))
+    }
+    if op == "merge" { return orm.upsert(database, "books", arg(3), "tenant,title", "size") }
+    if op == "rekey" { return orm.upsert(database, "books", arg(3), "tenant,title", "id") }
+    if op == "upsert" { return orm.upsert(database, "books", arg(3), "id", "title") }
+    if op == "discard" {
+        orm.begin(database)?
+        orm.insertMany(database, "books", arg(3))?
+        orm.upsert(database, "books", arg(3), "id", "title")?
+        return orm.rollback(database)
+    }
     if op == "forget" {
         ormSearchProfile.forget(database, "books")?
         ormSearchProfile.watchBoth(visible, keywords, semantic)?
@@ -237,3 +250,67 @@ class BulkSearch(unittest.TestCase):
         self.db.execute("DELETE FROM books WHERE id='bad key'")
         self.assertEqual(self.invoke("delete")[0], 2)
         self.assertEqual(self.queued(), [("01", 2), ("1", 2)])
+
+    def test_bulk_insert_uses_database_generated_ids_and_one_event(self):
+        rows = [{"title": "New"}, {"title": "More"}]
+        self.assertEqual(self.invoke("insertMany", rows), (2, [("insertMany", 2, None)]))
+        self.assertEqual(self.queued(), [("4", 2), ("5", 2)])
+        self.assertEqual(self.invoke("related", rows), (2, [("insertRelated", 2, None)]))
+        self.assertEqual(self.books()[-2:], [(6, "New", 12), (7, "More", 12)])
+        self.assertEqual(self.queued(), [(str(i), 2) for i in range(4, 8)])
+
+    def test_merged_rows_use_stored_primary_key_and_skip_unrelated_records(self):
+        self.db.execute("CREATE UNIQUE INDEX identity_key ON books(tenant,title)")
+        rows = [{"id": 41, "tenant": "red", "title": "One", "size": 8},
+                {"id": 42, "tenant": "red", "title": "New", "size": 9}]
+        self.assertEqual(self.invoke("merge", rows), (2, [("upsert", 2, None)]))
+        self.assertEqual(self.queued(), [("1", 2), ("42", 2)])
+        self.assertEqual(self.books(), [(1, "One", 8), (2, "Two", 0), (3, "Other", 0), (42, "New", 9)])
+        self.error("rekey", rows)
+        self.assertEqual(self.books()[0], (1, "One", 8))
+
+    def test_upsert_and_insert_events_follow_outer_transaction(self):
+        before = self.books()
+        rows = [{"id": 8, "title": "Next"}, {"id": 9, "title": "Last"}]
+        self.assertEqual(self.invoke("discard", rows), (0, []))
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.books(), before)
+        self.assertEqual(self.invoke("upsert", rows), (2, [("upsert", 2, None)]))
+        self.assertEqual(self.invoke("upsert", rows), (2, [("upsert", 2, None)]))
+        self.assertEqual(self.queued(), [("8", 2), ("9", 2)])
+
+    def test_skipped_renamed_and_invalid_inserted_keys_roll_back_every_row(self):
+        before = self.books()
+        self.db.executescript("""
+            CREATE TRIGGER skip BEFORE INSERT ON books WHEN NEW.id=8 BEGIN SELECT RAISE(IGNORE); END;
+            CREATE TRIGGER rename AFTER INSERT ON books WHEN NEW.id=9 BEGIN UPDATE books SET id=11 WHERE id=9; END;
+        """)
+        for op in ("insertMany", "upsert"):
+            for key in (8, 9, -1):
+                self.error(op, [{"id": 7, "title": "Next"}, {"id": key, "title": "Bad"}])
+                self.assertEqual(self.books(), before)
+                self.assertEqual(self.queued(), [])
+
+    def test_duplicate_stored_key_and_failed_outbox_abort_upserts(self):
+        before = self.books()
+        self.db.execute("CREATE UNIQUE INDEX identity_key ON books(tenant,title)")
+        self.error("merge", [{"tenant": "red", "title": "One", "size": x} for x in (4, 5)])
+        self.db.execute("""CREATE TRIGGER reject BEFORE INSERT ON _vx_search_outbox
+                         WHEN NEW.doc_id='8' BEGIN SELECT RAISE(ABORT,'no room'); END""")
+        self.error("upsert", [{"id": 1, "title": "Changed"}, {"id": 8, "title": "Last"}])
+        self.assertEqual(self.books(), before)
+        self.assertEqual(self.queued(), [])
+
+    def test_one_hundred_generated_keys_reach_both_destinations(self):
+        rows = [{"title": str(i)} for i in range(100)]
+        self.assertEqual(self.invoke("insertMany", rows), (100, [("insertMany", 100, None)]))
+        self.assertCountEqual(self.queued(), [(str(i), 2) for i in range(4, 104)])
+
+    def test_insert_limit_and_distinct_text_keys(self):
+        self.error("insertMany", [{"title": str(i)} for i in range(101)])
+        self.assertEqual(len(self.books()), 3)
+        self.db.executescript("DROP TABLE books; CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT)")
+        self.assertEqual(self.invoke("insertMany", [{"id": "01"}, {"id": "1"}])[0], 2)
+        self.assertEqual(self.queued(), [("01", 2), ("1", 2)])
+        self.error("insertMany", [{"id": "keep"}, {"id": "bad key"}])
+        self.assertEqual(self.db.execute("SELECT id FROM books ORDER BY id").fetchall(), [("01",), ("1",)])

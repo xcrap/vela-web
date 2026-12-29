@@ -15,6 +15,8 @@
 @property BOOL postgres, mysql, fresh, failed;
 // Private Postgres callers can bind binary values and receive ordered columns.
 @property BOOL typedRows;
+// SQLite INSERT ... RETURNING yields rows while retaining write semantics.
+@property BOOL returningIDs;
 @property unsigned depth;
 @property uint64_t statements;
 @property NSUInteger reservedEvents;
@@ -34,8 +36,11 @@ void VWDatabaseReset(void);
 NSDictionary *VWDatabaseStats(void);
 void vwResetStats(void);
 void vwResetSearchProfiles(void);
+BOOL vwWatchesWrite(VWConnection *db, NSString *model, NSString *op);
 NSDictionary *vwSearchProfile(VWConnection *db, NSString *model);
 BOOL vwRestoreSearchProfile(VWConnection *db, NSString *model, NSDictionary *profile);
+NSArray *vwLockJoinedRows(VWConnection *db, NSString *model, NSArray *pairs, NSArray *args, NSString *op,
+                          NSSet **changed, NSString **error);
 id vwRegisteredModel(VWConnection *db, NSString *model, NSString *op, NSString *filters,
                      NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error);
 void vwRecordQuery(VWConnection *connection, BOOL read, BOOL failed, uint64_t elapsed,
@@ -72,7 +77,8 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
               NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error);
 id vwInsertRows(VWConnection *connection, NSString *table, NSArray *rows, NSString **error);
 id vwSearchInsert(VWConnection *db, NSString *table, NSDictionary *row, NSString **error);
-id vwUpsert(VWConnection *connection, NSString *table, NSArray *args, NSString **error);
+id vwSearchInsertMany(VWConnection *db, NSString *table, NSArray *rows, NSString **error);
+id vwUpsert(VWConnection *connection, NSString *table, NSArray *args, BOOL capture, NSString **error);
 id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutableArray *clauses,
             NSMutableArray *values, NSString *token, uint64_t size, NSString **error);
 id vwWatch(VWConnection *connection, NSString *op, NSString *model, NSString **error);

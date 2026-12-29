@@ -8,6 +8,18 @@ static NSString *columnName(NSString *model, NSString *field, BOOL mysql) {
     return [NSString stringWithFormat:@"%@.%@", vwIdentifier(model, mysql), column];
 }
 
+// Quote each term for both ordinary and ranked searches. Request punctuation
+// must never become an operator in the FTS5 query language.
+NSString *vwFTS5Terms(NSString *words, NSMutableArray *values) {
+    NSMutableArray *terms = [NSMutableArray array];
+    for (NSString *term in [words componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (!term.length) continue;
+        NSString *escaped = [term stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""];
+        [terms addObject:[NSString stringWithFormat:@"\"%@\"", escaped]];
+    }
+    return vwBind(values, [terms componentsJoinedByString:@" AND "], NO);
+}
+
 static NSString *fullText(NSString *model, NSString *field, NSString *column, NSString *words,
                           VWConnection *db, NSMutableArray *values) {
     if (![words isKindOfClass:NSString.class] || words.length > 512) return nil;
@@ -20,16 +32,9 @@ static NSString *fullText(NSString *model, NSString *field, NSString *column, NS
             @"to_tsvector('simple', coalesce(%@, '')) @@ plainto_tsquery('simple', %@)", column, mark];
         return [NSString stringWithFormat:@"MATCH(%@) AGAINST (%@ IN NATURAL LANGUAGE MODE)", column, mark];
     }
-    // Bind quoted terms to FTS5 so request punctuation cannot become operators.
     NSString *index = vwIdentifier([NSString stringWithFormat:@"%@_%@_search", model, field], NO);
     if (!index) return nil;
-    NSMutableArray *terms = [NSMutableArray array];
-    for (NSString *term in [words componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
-        if (!term.length) continue;
-        NSString *escaped = [term stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""];
-        [terms addObject:[NSString stringWithFormat:@"\"%@\"", escaped]];
-    }
-    NSString *mark = vwBind(values, [terms componentsJoinedByString:@" AND "], NO);
+    NSString *mark = vwFTS5Terms(words, values);
     return mark ? [NSString stringWithFormat:@"%@.id IN (SELECT rowid FROM %@ WHERE %@ MATCH %@)",
                    vwIdentifier(model, NO), index, index, mark] : nil;
 }
@@ -119,11 +124,12 @@ static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connect
         }
         return [NSString stringWithFormat:@"%@ %@ (%@)", column, pair[1], [marks componentsJoinedByString:@", "]];
     }
-    if ([pair[1] isEqual:@"contains"] && [pair[2] isKindOfClass:NSString.class]) {
+    BOOL prefix = [pair[1] isEqual:@"prefix"];
+    if ((prefix || [pair[1] isEqual:@"contains"]) && [pair[2] isKindOfClass:NSString.class]) {
         NSString *needle = [pair[2] stringByReplacingOccurrencesOfString:@"!" withString:@"!!"];
         needle = [needle stringByReplacingOccurrencesOfString:@"%" withString:@"!%"];
         needle = [needle stringByReplacingOccurrencesOfString:@"_" withString:@"!_"];
-        NSString *pattern = [NSString stringWithFormat:@"%%%@%%", needle];
+        NSString *pattern = [NSString stringWithFormat:prefix ? @"%@%%" : @"%%%@%%", needle];
         NSString *mark = vwBind(values, pattern, connection.postgres);
         return mark ? [NSString stringWithFormat:@"LOWER(%@) LIKE LOWER(%@) ESCAPE '!'", column, mark] : nil;
     }
