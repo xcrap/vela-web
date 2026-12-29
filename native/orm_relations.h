@@ -17,6 +17,13 @@
 
 VWRelation *vwPlanRelation(NSString *name, NSArray *definition);
 NSMutableArray *vwPredicates(VWConnection *db, NSString *model, NSArray *pairs, NSMutableArray *values, BOOL *bulk);
+NSString *vwJoinCondition(VWConnection *db, id definition, NSString *left, NSString *right);
+NSString *vwJSONCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);
+NSString *vwDateCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);
+NSString *vwSameValue(VWConnection *db, NSString *a, NSString *b);
+NSArray *vwProjection(VWConnection *db, NSString *fields, BOOL aliases, NSMutableArray *names);
+NSString *vwFilteredTable(VWConnection *db, NSString *model, NSArray *pairs, NSMutableArray *values);
+id vwUpdateFrom(VWConnection *db, NSString *model, NSArray *pairs, NSArray *args, NSString *op, NSString **error);
 NSArray *vwSetQuery(VWConnection *db, NSString *model, NSArray *pairs, NSString *op, NSArray *args,
                     NSString *order, uint64_t page, uint64_t size, NSString **error);
 NSString *vwRelatedCondition(VWConnection *db, NSString *outer, NSArray *spec, NSMutableArray *values);

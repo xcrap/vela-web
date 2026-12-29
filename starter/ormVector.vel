@@ -1,0 +1,92 @@
+import embeddings
+import json
+import orm
+import strings
+
+struct Options {
+    limit: u64
+    candidates: u64
+    minimum: f64
+}
+
+// The ORM validates SQL identifiers. Keep the embedding private even on
+// databases with case-insensitive identifiers.
+fn columns(fields: string, column: string, mut names: stringVector) -> Result {
+    if fields.len > 4096 || column.len > 63 { return failure("Invalid vector columns") }
+    reserved = strings.lower(column)?
+    start = 0
+    while start <= fields.len {
+        end = start
+        while end < fields.len && fields[end] != ',' { end = end + 1 }
+        name = strings.trim(slice(fields, start, end)?)?
+        if name == "" || strings.lower(name)? == reserved { return failure("Invalid vector projection") }
+        push(mut names, name)
+        start = end + 1
+    }
+    return success(joinText(names, ",") + "," + column)
+}
+
+fn project(row: string, names: stringVector) -> Result {
+    values = stringVector()
+    for name in names {
+        push(mut values, json.quote(name) + ":" + json.raw(row, name)?)
+    }
+    return success("{" + joinText(values, ",") + "}")
+}
+
+// Query one extra row to detect incomplete scans. The default ORM order
+// is ascending id, preserved by strict comparisons for equal scores.
+fn nearest(query: orm.Query, column: string, vector: string, fields: string, options: Options) -> Result {
+    limit = options.limit
+    if limit == 0 || limit > 100 || limit > options.candidates || options.candidates > 999 ||
+        !(options.minimum >= -1.0 && options.minimum <= 1.0) {
+        return failure("Invalid vector search options")
+    }
+    if query.ordering != "" || query.number != 0 || query.size != 0 {
+        return failure("Vector search requires an unordered, unpaged query")
+    }
+    target = array(4096)
+    size = embeddings.read(vector, mut target)?
+    names = stringVector()
+    selection = columns(fields, column, mut names)?
+    scope = orm.whereNotNull(query, column)
+    rows = orm.select(orm.page(scope, 1, options.candidates + 1), selection)?
+    candidates = stringVector()
+    scores = array(limit)
+    indices = array(limit)
+    words = array(4096)
+    count = 0
+    i = json.skip(rows, 1)
+    while i < rows.len && rows[i] != ']' {
+        if candidates.len == options.candidates { return failure("Vector candidate budget exceeded") }
+        end = json.next(rows, i)
+        row = slice(rows, i, end)?
+        stored = json.getString(row, column)?
+        if embeddings.read(stored, mut words)? != size { return failure("Embedding dimension mismatch") }
+        score = embeddings.cosine(target, words, size)
+        if score >= options.minimum {
+            pos = count
+            while pos > 0 && score > fromBits(scores[pos - 1]) {
+                if pos < limit {
+                    indices[pos] = indices[pos - 1]
+                    scores[pos] = scores[pos - 1]
+                }
+                pos = pos - 1
+            }
+            if pos < limit {
+                indices[pos] = candidates.len
+                scores[pos] = floatBits(score)
+                if count < limit { count = count + 1 }
+            }
+        }
+        push(mut candidates, row)
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    hits = stringVector()
+    for rank in 0..count {
+        data = project(candidates[indices[rank]], names)?
+        push(mut hits, "{\"score\":" + embeddings.embeddingScore(scores[rank]) + ",\"row\":" + data + "}")
+    }
+    return success("[" + joinText(hits, ",") + "]")
+}

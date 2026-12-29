@@ -115,6 +115,10 @@ class BlueprintTests(unittest.TestCase):
             base = Path(work)
             app, bundle, storage = base / "source", base / "bundle", base / "data"
             env = {"HOME": work, "TMPDIR": work, "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+            # Keep the compiler target stable while isolating the application's home.
+            for key in ("SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
 
             def invoke(*args):
                 result = subprocess.run(args, cwd=base, text=True, capture_output=True, env=env, timeout=90)

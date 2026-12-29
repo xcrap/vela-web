@@ -1,4 +1,4 @@
-#import "orm.h"
+#import "db_async.h"
 #include <math.h>
 #include <sqlite3.h>
 
@@ -16,6 +16,7 @@ static id column(sqlite3_stmt *stmt, int index) {
 }
 
 id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read, NSString **error) {
+    BOOL bounded = getenv("VELA_SQLITE_TASK") != NULL;
     sqlite3 *db = connection.handle;
     if (db && !connection.depth) {
         int moved = 0;
@@ -34,6 +35,7 @@ id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read,
         // filter. SQLite's legacy double-quoted strings can match every row.
         if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, NULL);
         if (rc == SQLITE_OK) {
+            if (bounded) sqlite3_limit(db, SQLITE_LIMIT_LENGTH, VWDBBytes);
             sqlite3_busy_timeout(db, 2000);
             rc = sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
         }
@@ -57,13 +59,19 @@ id vwSQLite(VWConnection *connection, NSString *sql, NSArray *values, BOOL read,
              : sqlite3_bind_text(stmt, (int)i+1, [value UTF8String], -1, SQLITE_TRANSIENT);
     }
     NSMutableArray *rows = [NSMutableArray array];
+    size_t volume = 0;
     if (rc == SQLITE_OK) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (bounded && rows.count >= VWDBRows) { rc = SQLITE_TOOBIG; break; }
             NSMutableDictionary *row = [NSMutableDictionary dictionary];
             for (int i = 0; i < sqlite3_column_count(stmt); i++) {
                 id value = column(stmt, i);
                 const char *name = sqlite3_column_name(stmt, i);
                 if (!value || !name) { rc = SQLITE_MISMATCH; break; }
+                if (bounded) {
+                    volume += strlen(name) + sqlite3_column_bytes(stmt, i) + 4;
+                    if (volume > VWDBBytes) { rc = SQLITE_TOOBIG; break; }
+                }
                 row[@(name)] = value;
             }
             if (rc != SQLITE_ROW) break;

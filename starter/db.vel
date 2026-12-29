@@ -1,0 +1,128 @@
+import scan
+
+// One independent connection per outstanding operation. A result belongs to
+// this request until exactly one await or cancel consumes its ticket.
+struct Future {
+    id: u64
+}
+
+extern fn dbSubmit(database: string, sql: string, values: string, read: u64, milliseconds: u64) -> Result
+extern fn dbStep(milliseconds: u64) -> Result
+extern fn dbTake(id: u64) -> Result
+extern fn dbDrop(id: u64) -> Result
+extern fn dbPending() -> u64
+extern fn dbLive(id: u64) -> u64
+extern fn dbClock() -> u64
+
+fn ticket(token: string) -> Result<Future> {
+    n = scan.integer(token, 0)
+    if n.end != token.len || n.value < 0 { return failure("Invalid database ticket") }
+    return success(Future(u64(n.value)))
+}
+
+fn query(database: string, sql: string, values: string, milliseconds: u64) -> Result<Future> {
+    return ticket(dbSubmit(database, sql, values, 1, milliseconds)?)
+}
+
+fn execute(database: string, sql: string, values: string, milliseconds: u64) -> Result<Future> {
+    return ticket(dbSubmit(database, sql, values, 0, milliseconds)?)
+}
+
+// Progress every connection. A zero ticket means the step budget expired.
+// A finished ticket stays ready until the caller consumes it.
+fn step(milliseconds: u64) -> Result<Future> {
+    return ticket(dbStep(milliseconds)?)
+}
+
+fn next() -> Result<Future> {
+    if dbPending() == 0 { return failure("No outstanding database tasks") }
+    return step(30000)
+}
+
+fn pending() -> u64 {
+    return dbPending()
+}
+
+fn live(task: Future) -> bool {
+    return dbLive(task.id) != 0
+}
+
+fn watching(task: Future) -> bool {
+    return dbLive(task.id) == 2
+}
+
+fn await(task: Future) -> Result {
+    return dbTake(task.id)
+}
+
+fn cancel(task: Future) -> Result {
+    return dbDrop(task.id)
+}
+
+struct Pair {
+    left: string
+    right: string
+}
+
+// Fail fast in completion order and return results in submission order.
+fn both(left: Future, right: Future) -> Result<Pair> {
+    if left.id == right.id || pending() != 2 { return failure("Expected two independent database tasks") }
+    if dbLive(left.id) != 1 || dbLive(right.id) != 1 { return failure("Expected two live, unwatched tickets") }
+    first = next()?
+    if first.id != left.id && first.id != right.id { return failure("Unexpected database ticket") }
+    last = right
+    if first.id == right.id { last = left }
+    one = await(first)
+    if !one.ok {
+        cancel(last)?
+        return failure(one.error)
+    }
+    two = await(last)?
+    if first.id == right.id { return success(Pair(two, one.value)) }
+    return success(Pair(one.value, two))
+}
+
+fn abortMap(ids: vector, message: string) -> Result<u64> {
+    for id in ids {
+        if dbLive(id) == 1 { dbDrop(id)? }
+    }
+    return failure(message)
+}
+
+// Run one read for each set of bindings. Refill slots in completion order
+// while keeping the result vector in input order. One budget covers all waves.
+fn map(database: string, sql: string, bindings: stringVector, mut output: stringVector, parallel: u64, milliseconds: u64) -> Result<u64> {
+    if parallel == 0 || parallel > 8 || bindings.len > 64 || milliseconds == 0 || milliseconds > 30000 {
+        return failure("Invalid database batch")
+    }
+    if pending() != 0 { return failure("Settle pending database tasks before a batch") }
+    end = dbClock() + milliseconds
+    ids = vector()
+    rows = stringVector()
+    size = 0
+    while ids.len < bindings.len || pending() > 0 {
+        while ids.len < bindings.len && pending() < parallel {
+            now = dbClock()
+            if now >= end { return abortMap(ids, "Database deadline expired") }
+            task = query(database, sql, bindings[ids.len], end - now)
+            if !task.ok { return abortMap(ids, task.error) }
+            submitted = task.value
+            push(mut ids, submitted.id)
+            push(mut rows, "")
+        }
+        done = next()
+        if !done.ok { return abortMap(ids, done.error) }
+        finished = done.value
+        reply = await(finished)
+        if !reply.ok { return abortMap(ids, reply.error) }
+        if dbClock() >= end { return abortMap(ids, "Database deadline expired") }
+        body = reply.value
+        size = size + body.len
+        if size > 4194304 { return abortMap(ids, "Database batch too large") }
+        for i in 0..ids.len {
+            if ids[i] == finished.id { rows[i] = body }
+        }
+    }
+    for row in rows { push(mut output, row) }
+    return success(rows.len)
+}

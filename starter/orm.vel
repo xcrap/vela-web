@@ -62,6 +62,38 @@ fn whereNotBetween(query: Query, key: string, low: string, high: string) -> Quer
     return rangeFilter(query, key, "NOT BETWEEN", low, high)
 }
 
+// Paths use dotted keys and zero-based [indices]. A JSON scalar preserves
+// the distinction between an integer, a quoted string and a JSON null.
+fn whereJson(query: Query, key: string, path: string, scalar: string) -> Query {
+    return rangeFilter(query, key, "jsonEqual", path, scalar)
+}
+
+fn whereJsonContains(query: Query, key: string, path: string, scalar: string) -> Query {
+    return rangeFilter(query, key, "jsonContains", path, scalar)
+}
+
+fn whereJsonHasKey(query: Query, key: string, path: string) -> Query {
+    return rangeFilter(query, key, "jsonHas", path, "")
+}
+
+fn whereJsonLength(query: Query, key: string, path: string, op: string, size: u64) -> Query {
+    return filter(query, "[" + json.quote(key) + ",\"jsonLength\",[" + json.quote(path) + "," +
+        json.quote(op) + "," + text(size) + "]]")
+}
+
+fn whereDate(query: Query, key: string, op: string, day: string) -> Query {
+    return rangeFilter(query, key, "date", op, day)
+}
+
+fn whereTime(query: Query, key: string, op: string, clock: string) -> Query {
+    return rangeFilter(query, key, "time", op, clock)
+}
+
+fn whereDatePart(query: Query, key: string, part: string, op: string, value: u64) -> Query {
+    return filter(query, "[" + json.quote(key) + ",\"datePart\",[" + json.quote(part) + "," +
+        json.quote(op) + "," + text(value) + "]]")
+}
+
 // The callback starts with a fresh query. Its conditions can never remove
 // an authorization predicate, page or order already applied by the caller.
 fn group(query: Query, op: string, inner: Query) -> Query {
@@ -149,6 +181,10 @@ fn all(query: Query) -> Result {
 
 fn select(query: Query, columns: string) -> Result {
     return execute(query, "select", columns)
+}
+
+fn distinct(query: Query, columns: string) -> Result {
+    return execute(query, "distinct", "[" + json.quote(columns) + "]")
 }
 
 fn value(query: Query, column: string) -> Result {
@@ -256,12 +292,96 @@ fn leftJoin(query: Query, other: Query, key: string, otherKey: string, columns: 
     return combine(query, other, "leftJoin", key, otherKey, columns, otherColumns)
 }
 
+// A leaf compares one column on each side. Combining leaves preserves the
+// caller's parentheses. Each input keeps its own bound row filters.
+struct Join {
+    expression: string
+}
+
+fn on(left: string, op: string, right: string) -> Join {
+    return Join(compare(left, op, right))
+}
+
+fn onNullSafe(left: string, right: string) -> Join {
+    return on(left, "same", right)
+}
+
+fn andOn(a: Join, b: Join) -> Join {
+    return Join("[" + a.expression + ",\"and\"," + b.expression + "]")
+}
+
+fn orOn(a: Join, b: Join) -> Join {
+    return Join("[" + a.expression + ",\"or\"," + b.expression + "]")
+}
+
+fn joinOn(query: Query, other: Query, condition: Join, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "joinOn", condition.expression, "", columns, otherColumns)
+}
+
+fn leftJoinOn(query: Query, other: Query, condition: Join, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "leftJoinOn", condition.expression, "", columns, otherColumns)
+}
+
+fn rightJoinOn(query: Query, other: Query, condition: Join, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "rightJoinOn", condition.expression, "", columns, otherColumns)
+}
+
+fn fullJoinOn(query: Query, other: Query, condition: Join, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "fullJoinOn", condition.expression, "", columns, otherColumns)
+}
+
+fn crossJoin(query: Query, other: Query, columns: string, otherColumns: string) -> Result {
+    return combine(query, other, "crossJoin", "", "", columns, otherColumns)
+}
+
+// Keep an existence check as a condition, so it composes with counts,
+// pagination, eager loading and filtered writes without duplicating rows.
+fn existence(query: Query, other: Query, condition: Join, op: string) -> Query {
+    if query.database != other.database || other.ordering != "" || other.number != 0 || other.size != 0 {
+        return filter(query, "null")
+    }
+    return filter(query, "[null," + json.quote(op) + ",[" + json.quote(other.model) + ",[" +
+        other.filters + "]," + json.quote(condition.expression) + "]]")
+}
+
+fn whereExists(query: Query, other: Query, condition: Join) -> Query {
+    return existence(query, other, condition, "exists")
+}
+
+fn whereNotExists(query: Query, other: Query, condition: Join) -> Query {
+    return existence(query, other, condition, "absent")
+}
+
+// Map source columns into a filtered target in one statement. When more
+// than one source matches, every copied field comes from the same row.
+fn updateFrom(target: Query, source: Query, condition: Join, columns: string) -> Result {
+    return combine(target, source, "updateFrom", condition.expression, "", columns, "")
+}
+
+fn updateFromLatest(target: Query, source: Query, condition: Join, columns: string) -> Result {
+    return combine(target, source, "updateFromLatest", condition.expression, "", columns, "")
+}
+
+// Apply a total to each matched target. Source rows are filtered before
+// aggregation, and a missing total leaves the target unchanged.
+fn updateFromSum(target: Query, source: Query, condition: Join, field: string, op: string, amount: string) -> Result {
+    return combine(target, source, "updateFromSum", condition.expression, field, op, amount)
+}
+
 fn union(query: Query, other: Query, columns: string) -> Result {
     return combine(query, other, "union", "", "", columns, "")
 }
 
 fn unionAll(query: Query, other: Query, columns: string) -> Result {
     return combine(query, other, "unionAll", "", "", columns, "")
+}
+
+fn intersect(query: Query, other: Query, columns: string) -> Result {
+    return combine(query, other, "intersect", "", "", columns, "")
+}
+
+fn except(query: Query, other: Query, columns: string) -> Result {
+    return combine(query, other, "except", "", "", columns, "")
 }
 
 fn forUpdate(query: Query) -> Result {

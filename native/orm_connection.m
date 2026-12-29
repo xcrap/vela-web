@@ -1,4 +1,4 @@
-#import "orm.h"
+#import "db_async.h"
 #include <time.h>
 
 static NSString *const key = @"vela.orm.connection";
@@ -60,6 +60,10 @@ static uint64_t nanoseconds(void) {
 
 - (BOOL)transaction:(NSString *)operation error:(NSString **)error {
     if ([operation isEqual:@"begin"]) {
+        if (vx_ext_dbPending()) {
+            *error = @"Settle independent database tasks before starting a transaction";
+            return NO;
+        }
         if (_failed || _depth >= 32) {
             *error = @"Cannot nest a failed transaction or exceed 32 levels";
             return NO;
@@ -114,7 +118,13 @@ VWConnection *vwConnect(NSString *database, NSString **error) {
     return connection;
 }
 
+BOOL VWTransactionActive(void) {
+    VWConnection *connection = NSThread.currentThread.threadDictionary[key];
+    return connection.depth != 0;
+}
+
 void VWDatabaseReset(void) {
+    VWDBReset();
     vwResetStats();
     NSMutableDictionary *worker = NSThread.currentThread.threadDictionary;
     VWConnection *connection = worker[key];

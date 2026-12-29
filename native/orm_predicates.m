@@ -1,10 +1,10 @@
 #import "orm_relations.h"
 
-// Unqualified names inside a subquery can silently resolve to an outer
-// column. Qualify every nested reference so a missing inner field fails.
-static NSString *columnName(NSString *model, NSString *field, BOOL mysql, unsigned depth) {
+// A joined write can have the same column on both sides. A missing inner
+// field in a correlated query must never resolve to the outer column.
+static NSString *columnName(NSString *model, NSString *field, BOOL mysql) {
     NSString *column = vwIdentifier(field, mysql);
-    if (!column || !depth) return column;
+    if (!column) return nil;
     return [NSString stringWithFormat:@"%@.%@", vwIdentifier(model, mysql), column];
 }
 
@@ -48,6 +48,21 @@ static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connect
     if (![pair isKindOfClass:NSArray.class] || pair.count != 3) return nil;
     if (pair[0] == NSNull.null && [pair[1] isEqual:@"has"])
         return vwRelatedCondition(connection, model, pair[2], values);
+    if (pair[0] == NSNull.null && [@[@"exists", @"absent"] containsObject:pair[1]]) {
+        NSArray *query = pair[2];
+        if (![query isKindOfClass:NSArray.class] || query.count != 3) return nil;
+        NSString *table = vwIdentifier(query[0], connection.mysql);
+        if (!table) return nil;
+        NSArray *inner = clauses(connection, query[0], query[1], values, bulk, depth + 1, remaining);
+        if (!inner) return nil;
+        NSString *where = inner.count ? [@" WHERE " stringByAppendingString:[inner componentsJoinedByString:@" AND "]] : @"";
+        NSString *alias = [model.lowercaseString isEqual:@"b"] ? @"b2" : @"b";
+        NSString *on = vwJoinCondition(connection, query[2], vwIdentifier(model, connection.mysql), alias);
+        if (!on) return nil;
+        *bulk = YES;
+        return [NSString stringWithFormat:@"%@EXISTS (SELECT 1 FROM (SELECT * FROM %@%@) %@ WHERE %@)",
+                [pair[1] isEqual:@"absent"] ? @"NOT " : @"", table, where, alias, on];
+    }
     if (pair[0] == NSNull.null && [@[@"all", @"any", @"not"] containsObject:pair[1]]) {
         NSArray *group = clauses(connection, model, pair[2], values, bulk, depth + 1, remaining);
         if (!group.count) return nil;
@@ -55,8 +70,12 @@ static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connect
         return [NSString stringWithFormat:@"%@(%@)", [pair[1] isEqual:@"not"] ? @"NOT " : @"",
                 [group componentsJoinedByString:join]];
     }
-    NSString *column = columnName(model, pair[0], connection.mysql, depth);
+    NSString *column = columnName(model, pair[0], connection.mysql);
     if (!column) return nil;
+    if ([@[@"jsonHas", @"jsonEqual", @"jsonContains", @"jsonLength"] containsObject:pair[1]])
+        return vwJSONCondition(connection, column, pair[1], pair[2], values);
+    if ([@[@"date", @"time", @"datePart"] containsObject:pair[1]])
+        return vwDateCondition(connection, column, pair[1], pair[2], values);
     if (pair[2] == NSNull.null) {
         if (pair[1] == NSNull.null) return [column stringByAppendingString:@" IS NULL"];
         if ([pair[1] isEqual:@"IS NOT NULL"]) return [column stringByAppendingString:@" IS NOT NULL"];
@@ -77,7 +96,7 @@ static NSString *predicate(NSString *model, NSArray *pair, VWConnection *connect
     if ([pair[1] isEqual:@"column"]) {
         NSArray *args = pair[2];
         if (![args isKindOfClass:NSArray.class] || args.count != 2 || !comparison(args[0])) return nil;
-        NSString *other = columnName(model, args[1], connection.mysql, depth);
+        NSString *other = columnName(model, args[1], connection.mysql);
         return other ? [NSString stringWithFormat:@"%@ %@ %@", column, args[0], other] : nil;
     }
     if ([pair[1] isEqual:@"BETWEEN"] || [pair[1] isEqual:@"NOT BETWEEN"]) {

@@ -1,4 +1,5 @@
 #import "broker.h"
+#import "db_async.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -15,8 +16,32 @@ static int stopPipe[2];
 static int owner = -1;
 static ino_t boundInode;
 
+// The private listener and its worker processes inherit the same exact
+// origins. No user-supplied string becomes a URL base without a match.
+static NSArray *otherOrigins(void) {
+    static NSArray *origins;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *list = getenv("VELA_WEB_ORIGINS");
+        if (list && *list) origins = [@(list) componentsSeparatedByString:@","];
+    });
+    return origins;
+}
+
 NSString *VWOrigin(void) {
-    return getenv("VELA_ORIGIN") ? @(getenv("VELA_ORIGIN")) : nil;
+    const char *primary = getenv("VELA_ORIGIN");
+    if (!primary) return nil;
+    if (otherOrigins().count) {
+        NSString *host = VWHeader(@"host").lowercaseString;
+        for (NSString *origin in otherOrigins())
+            if ([origin hasPrefix:@"https://"] && [host isEqual:[origin substringFromIndex:8]]) return origin;
+    }
+    return @(primary);
+}
+
+static BOOL validOrigin(NSString *origin) {
+    return VWMatch(origin, @"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9][0-9]{0,4})?") &&
+        ![origin containsString:@".."] && [NSURL URLWithString:origin].port.integerValue <= 65535;
 }
 
 static void stop(int unused) {
@@ -34,10 +59,17 @@ static BOOL privatePath(NSString *path, BOOL directory) {
 }
 
 static BOOL production(NSString *path, NSString *database, NSString *origin) {
-    if (!VWMatch(origin, @"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9][0-9]{0,4})?") ||
-        [origin containsString:@".."] || [NSURL URLWithString:origin].port.integerValue > 65535) {
+    if (!validOrigin(origin)) {
         fputs("Expected a lowercase HTTPS origin without a trailing slash\n", stderr);
         return NO;
+    }
+    NSMutableSet *seen = [NSMutableSet setWithObject:origin];
+    for (NSString *other in otherOrigins()) {
+        if (seen.count > 32 || !validOrigin(other) || [seen containsObject:other]) {
+            fputs("Expected at most 32 distinct extra HTTPS origins in VELA_WEB_ORIGINS\n", stderr);
+            return NO;
+        }
+        [seen addObject:other];
     }
     const char *key = getenv("VELA_APP_KEY");
     if (!key || [[NSData alloc] initWithBase64EncodedString:@(key) options:0].length != 32) {
@@ -165,10 +197,20 @@ static int serve(NSString *database, int port, NSString *path) {
     return result;
 }
 
+static int runApplication(void) {
+    @try { return VelaMain(); }
+    @finally { VWDBReset(); }
+}
+
 int vw_server_main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc == 3 && !strcmp(argv[1], "--database-console")) {
-            const char *url = getenv("VELA_DATABASE_URL");
+        if (argc == 3 && (!strcmp(argv[1], "--database-console") || !strcmp(argv[1], "--sqlite-task"))) {
+            if (!strcmp(argv[1], "--sqlite-task")) {
+                if (strstr(argv[2], "://")) return 2;
+                signal(SIGALRM, SIG_DFL);
+                alarm(31);
+            }
+            const char *url = !strcmp(argv[1], "--sqlite-task") ? NULL : getenv("VELA_DATABASE_URL");
             vx_result result = vx_ext_ormConsole(url && *url ? url : argv[2]);
             BOOL failed = vx_len(result.error) != 0;
             vx_release(result.value);
@@ -179,14 +221,14 @@ int vw_server_main(int argc, char **argv) {
         if (argc == 5 && !strcmp(argv[1], "--handler-stdin")) {
             if (!VWMatch(@(argv[3]), @"[0-9]{1,2}") || atoi(argv[3]) < 1 || atoi(argv[3]) > 32) return 2;
             VWEnterResponseHandler((unsigned int)atoi(argv[3]));
-            return VelaMain();
+            return runApplication();
         }
         if (argc == 2 && !strcmp(argv[1], "--web-worker")) return VWWorkerMain();
         if (argc > 1 && !strcmp(argv[1], "--production")) {
             if (argc != 5 || !production(@(argv[2]), @(argv[3]), @(argv[4]))) return 2;
             return serve(@(argv[3]), 0, @(argv[2]));
         }
-        if (argc < 2 || strcmp(argv[1], "--serve")) return VelaMain();
+        if (argc < 2 || strcmp(argv[1], "--serve")) return runApplication();
         if (argc != 4 || !VWMatch(@(argv[2]), @"[0-9]{1,5}") || atoi(argv[2]) > 65535) {
             fputs("usage: app --serve PORT DATABASE\n", stderr);
             return 2;

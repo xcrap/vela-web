@@ -1,0 +1,63 @@
+import db
+import net
+
+// Optional Vela 0.8 adapter. The driver owns the socket. Each registration
+// borrows a readiness-only duplicate until a single reactor notification.
+extern fn dbWatch(mut slot: Socket, id: u64) -> Result<u64>
+extern fn dbInterest(id: u64) -> u64
+extern fn dbWait(id: u64) -> u64
+extern fn dbAdvance(id: u64)
+extern fn dbArm(id: u64, armed: u64)
+
+fn event(mut q: Reactor, mut s: Socket, mut data: u8[], mut state: u64[], key: u64, kind: u64) -> u64 {
+    dbAdvance(key)
+    return net.done()
+}
+
+fn ready(task: db.Future) -> bool {
+    return dbInterest(task.id) == 1
+}
+
+// Re-arm after an event. A connection handshake can change the descriptor
+// or switch from a write to a read during one round trip.
+fn watch(mut q: Reactor, task: db.Future) -> Result<u64> {
+    interest = dbInterest(task.id)
+    if interest == 0 { return failure("Unknown database ticket") }
+    end = net.now() + dbWait(task.id)
+    if interest <= 2 {
+        net.at(mut q, task.id, end, event)?
+        dbArm(task.id, 1)
+        return success(task.id)
+    }
+    socket = net.socket()
+    dbWatch(mut socket, task.id)?
+    net.schedule(mut q, mut socket, task.id, interest == 4, end, 0, event)?
+    dbArm(task.id, 1)
+    return success(task.id)
+}
+
+fn cancel(mut q: Reactor, task: db.Future) -> Result {
+    if db.watching(task) {
+        net.abort(mut q, task.id)?
+        dbArm(task.id, 0)
+    }
+    return db.cancel(task)
+}
+
+fn await(task: db.Future) -> Result {
+    q = net.reactor()
+    while !ready(task) {
+        registered = watch(mut q, task)
+        if !registered.ok {
+            if db.live(task) && !db.watching(task) { db.cancel(task)? }
+            return failure(registered.error)
+        }
+        woke = net.step(mut q, net.now() + 31000)
+        if !woke.ok {
+            dbArm(task.id, 0)
+            db.cancel(task)?
+            return failure(woke.error)
+        }
+    }
+    return db.await(task)
+}

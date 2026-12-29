@@ -47,12 +47,14 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     NSArray *pairs = vwParse(filters);
     if (!table || ![pairs isKindOfClass:NSArray.class] || pairs.count > 64)
         return vwDatabaseError(error, @"Invalid model name or filters");
-    if ([@[@"grouped", @"join", @"leftJoin", @"union", @"unionAll"] containsObject:op])
+    if ([@[@"grouped", @"distinct", @"join", @"leftJoin", @"joinOn", @"leftJoinOn", @"rightJoinOn", @"fullJoinOn",
+           @"crossJoin", @"union", @"unionAll", @"intersect", @"except"] containsObject:op])
         return vwSetQuery(connection, model, pairs, op, vwParse(fields), order, page, size, error);
 
     BOOL upsert = [op isEqual:@"upsert"];
     BOOL insert = upsert || [op isEqual:@"insert"] || [op isEqual:@"insertMany"] || [op isEqual:@"insertRelated"];
-    BOOL update = [op isEqual:@"update"], remove = [op isEqual:@"delete"], increment = [op isEqual:@"increment"];
+    BOOL joined = [@[@"updateFrom", @"updateFromLatest", @"updateFromSum"] containsObject:op];
+    BOOL update = joined || [op isEqual:@"update"], remove = [op isEqual:@"delete"], increment = [op isEqual:@"increment"];
     BOOL scalar = [op isEqual:@"value"], pluck = [op isEqual:@"pluck"];
     BOOL first = scalar || [op isEqual:@"first"], exists = [op isEqual:@"exists"];
     BOOL simple = [op isEqual:@"simplePaginate"], paginate = simple || [op isEqual:@"paginate"];
@@ -68,6 +70,10 @@ static id execute(NSString *database, NSString *model, NSString *op, NSString *f
     BOOL observed = !read && [connection.observed containsObject:model];
     if (observed && connection.events.count >= 1024)
         return vwDatabaseError(error, @"Drain pending model events before writing");
+    if (joined) {
+        id result = vwUpdateFrom(connection, model, pairs, vwParse(fields), op, error);
+        return observed ? vwMutation(connection, op, model, nil, pairs, result) : result;
+    }
 
     NSMutableString *sql = [NSMutableString string];
     NSMutableArray *values = [NSMutableArray array];
