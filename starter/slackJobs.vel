@@ -1,0 +1,32 @@
+import slack
+
+// Public: queue, reply, update, delete
+
+// Queue one authorized action with a private return channel. Only the
+// matching local worker can use it. Authorize the user again in that job.
+extern fn slackQueueReply(database: string, receipt: string, job: string, data: string) -> Result
+extern fn slackJobRespond(database: string, job: string, body: string) -> Result
+
+fn queue(database: string, a: slack.Interaction, job: string) -> Result {
+    if !slack.validName(job, 80) { return failure("invalid Slack job name") }
+    slack.verifyAction(a)?
+    return slackQueueReply(database, slack.actionReceipt(a), job, slack.actionData(a))
+}
+
+// One committed claim per action, including unconfirmed deliveries.
+fn respond(database: string, operation: string, m: slack.Message) -> Result {
+    if arg(1) != "--job-stdin" || arg(4) != database { return failure("Slack job unavailable") }
+    return slackJobRespond(database, arg(2), slack.responseBody(operation, m)?)
+}
+
+fn reply(database: string, m: slack.Message) -> Result {
+    return respond(database, "reply", m)
+}
+
+fn update(database: string, m: slack.Message) -> Result {
+    return respond(database, "update", m)
+}
+
+fn delete(database: string) -> Result {
+    return respond(database, "delete", slack.message(""))
+}

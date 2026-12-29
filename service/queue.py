@@ -1,6 +1,7 @@
 """SQLite reservations, bounded child processes and the shared worker loop."""
 
 from collections import namedtuple
+from hashlib import sha256
 import os
 import selectors
 import signal
@@ -126,7 +127,7 @@ def step_output(command, app, env, payload, timeout, capture, current):
 
 
 def execute(app, database, program, name, payload, timeout, *, result=False, token=None, current=None,
-            attempt=1, private=False):
+            attempt=1, private=False, reply_lease=None):
     """Run the registered handler. Production and workflow payloads travel on stdin."""
     env = os.environ.copy()
     if private:
@@ -134,7 +135,10 @@ def execute(app, database, program, name, payload, timeout, *, result=False, tok
         env = {k: v for k, v in env.items() if not k.startswith(("AWS_", "VELA_SQS_"))}
     env["VELA_JOB_ATTEMPT"] = str(attempt)
     env["VELA_JOB_ID"] = token or ""
-    use_pipe = private or result or env.get("VELA_ENV") == "production"
+    env.pop("VELA_SLACK_JOB_LEASE", None)
+    if reply_lease:
+        env["VELA_SLACK_JOB_LEASE"] = reply_lease
+    use_pipe = private or result or bool(reply_lease) or env.get("VELA_ENV") == "production"
     command = [program, "--job-stdin" if use_pipe else "--job", name, "" if use_pipe else payload, database]
     try:
         data = payload.encode() if use_pipe else b""
@@ -143,6 +147,23 @@ def execute(app, database, program, name, payload, timeout, *, result=False, tok
         return "", "handler timed out"
     except (OSError, ValueError):
         return "", "handler execution failed"
+
+
+def _slack_lease(db, job):
+    """Bind this child to one current SQLite reservation. Keep only the digest on disk."""
+    if os.getenv("VELA_SLACK_JOB_RESPONSES") != "1":
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_vx_slack_replies'").fetchone():
+        return
+    lease = f"{job.generation}:{os.getpid()}:{os.urandom(32).hex()}"
+    with db:
+        if db.execute("""UPDATE _vx_slack_replies SET lease=? WHERE job_id=? AND lease IS NULL AND expires_at>unixepoch()
+                AND EXISTS (SELECT 1 FROM _vx_jobs WHERE id=job_id AND generation=? AND attempts=?
+                    AND name=? AND payload=? AND failed_at IS NULL AND error IS NULL
+                    AND available_at>unixepoch()+30)""",
+                (sha256(lease.encode()).digest(), job.number, job.generation, job.attempt,
+                 job.name, job.payload)).rowcount:
+            return lease
 
 
 def local_attempt(db, app, database, program, prefer_flow):
@@ -160,7 +181,8 @@ def local_attempt(db, app, database, program, prefer_flow):
                           (job.number, job.generation)).fetchone()
 
     _, error = execute(app, database, program, job.name, job.payload, job.timeout,
-                       token=f"job:{job.number}", current=current, attempt=job.attempt)
+                       token=f"job:{job.number}", current=current, attempt=job.attempt,
+                       reply_lease=_slack_lease(db, job))
     try:
         finish(db, job, error)
     except ValueError:

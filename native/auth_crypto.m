@@ -187,3 +187,7 @@ vx_result vx_ext_authCipher(const char *input, const char *purpose, uint64_t dec
 vx_result VACookieCipher(const char *input, const char *name, BOOL decrypt) {
     return cipher(input, name, decrypt, @"vela-web/private-cookie/v1");
 }
+
+vx_result VASlackCipher(const char *input, const char *job, BOOL decrypt) {
+    return cipher(input, job, decrypt, @"vela-web/slack-response/v1");
+}
