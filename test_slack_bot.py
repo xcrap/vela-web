@@ -50,6 +50,23 @@ fn main() {
     m = slack.fields(m, details)
     m = slack.divider(m)
     m = slack.context(m, "Faturas")
+    if op == "actions" || op == "duplicate" || op == "too-many" {
+        m = slack.button(m, "invoice.paid", arg(4), "42")
+        options = stringVector()
+        push(mut options, "low")
+        if op == "duplicate" { push(mut options, "low") }
+        else { push(mut options, "high") }
+        if op == "too-many" {
+            for i in 0..4 {
+                push(mut options, text(i))
+                push(mut details, text(i))
+            }
+        }
+        m = slack.select(m, "priority", "Priority", details, options)
+        m = slack.overflow(m, "manage", details, options)
+        m = slack.usersSelect(m, "assignee", "Assign")
+        m = slack.conversationsSelect(m, "destination", "Forward")
+    }
     if op == "limit" {
         for i in 0..46 { m = slack.divider(m) }
     }
@@ -151,6 +168,25 @@ class SlackBot(unittest.TestCase):
         self.assertEqual(first["text"], text)
         self.assertNotIn("blocks", first)
         self.assertEqual(len(second["blocks"]), 5)
+
+    def test_interactive_blocks_and_limits(self):
+        self.enqueue("duplicate", error="distinct")
+        self.enqueue("too-many", error="5 options")
+        self.enqueue("actions", text="á" * 38, error="button")
+        self.enqueue("actions", text='Paid "€30"')
+        self.assertEqual(self.send(), "sent")
+        (*_, raw), = self.gateway.commands
+        blocks = json.loads(raw)["blocks"][5:]
+        self.assertTrue(all(b["type"] == "actions" and len(b["elements"]) == 1 for b in blocks))
+        button, select, overflow, users, conversations = [b["elements"][0] for b in blocks]
+        self.assertEqual(button, {"type": "button", "action_id": "invoice.paid", "value": "42",
+                                  "text": {"type": "plain_text", "text": 'Paid "€30"'}})
+        self.assertEqual(select["placeholder"]["text"], "Priority")
+        self.assertEqual([v["value"] for v in select["options"]], ["low", "high"])
+        self.assertEqual(overflow["options"], select["options"])
+        self.assertNotIn("placeholder", overflow)
+        self.assertEqual([e["type"] for e in (select, overflow, users, conversations)],
+                         ["static_select", "overflow", "users_select", "conversations_select"])
 
     def test_fakes_and_builder_limits(self):
         self.enqueue("fake")

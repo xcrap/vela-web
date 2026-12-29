@@ -2,6 +2,10 @@ import json
 import services
 import sqlite
 
+// Public: Message, message, header, section, fields, context, divider, button,
+//   select, overflow, usersSelect, conversationsSelect, envelope, queue, queueOnce
+// Public: Interaction, interaction, queueAction
+
 // Keep a plain-text fallback for notifications and assistive readers.
 // The worker owns the destination, credentials and delivery policy.
 struct Message {
@@ -75,6 +79,67 @@ fn divider(m: Message) -> Message {
     return add(m, "{\"type\":\"divider\"}")
 }
 
+fn validName(name: string, limit: u64) -> bool {
+    if name == "" || name.len > limit { return false }
+    for c in name {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '.' || c == '_' || c == '-') { return false }
+    }
+    return true
+}
+
+// One control per actions block. Values travel with the message, so use public IDs.
+fn control(m: Message, name: string, kind: string, fields: string) -> Message {
+    if !validName(name, 255) { return reject(m, "invalid Slack action ID") }
+    return add(m, "{\"type\":\"actions\",\"elements\":[{\"type\":" + json.quote(kind) +
+        ",\"action_id\":" + json.quote(name) + "," + fields + "}]}")
+}
+
+fn button(m: Message, name: string, label: string, value: string) -> Message {
+    if !valid(label, 75) || !valid(value, 2000) { return reject(m, "invalid Slack button label or value") }
+    return control(m, name, "button", "\"text\":" + plain(label) + ",\"value\":" + json.quote(value))
+}
+
+fn menu(m: Message, name: string, kind: string, placeholder: string, labels: stringVector, values: stringVector) -> Message {
+    prefix = ""
+    if kind == "overflow" {
+        if labels.len > 5 { return reject(m, "Slack overflow allows up to 5 options") }
+    } else {
+        if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
+        prefix = "\"placeholder\":" + plain(placeholder) + ","
+    }
+    if labels.len == 0 || labels.len > 100 || labels.len != values.len {
+        return reject(m, "expected 1 to 100 Slack option pairs")
+    }
+    options = stringVector()
+    seen = dict()
+    for i in 0..labels.len {
+        if !valid(labels[i], 75) || !valid(values[i], 150) { return reject(m, "invalid Slack option") }
+        if hasKey(seen, values[i]) { return reject(m, "Slack option values must be distinct") }
+        seen[values[i]] = 1
+        push(mut options, "{\"text\":" + plain(labels[i]) + ",\"value\":" + json.quote(values[i]) + "}")
+    }
+    return control(m, name, kind, prefix + "\"options\":[" + joinText(options, ",") + "]")
+}
+
+fn select(m: Message, name: string, placeholder: string, labels: stringVector, values: stringVector) -> Message {
+    return menu(m, name, "static_select", placeholder, labels, values)
+}
+
+fn overflow(m: Message, name: string, labels: stringVector, values: stringVector) -> Message {
+    return menu(m, name, "overflow", "", labels, values)
+}
+
+fn usersSelect(m: Message, name: string, placeholder: string) -> Message {
+    if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
+    return control(m, name, "users_select", "\"placeholder\":" + plain(placeholder))
+}
+
+fn conversationsSelect(m: Message, name: string, placeholder: string) -> Message {
+    if !valid(placeholder, 150) { return reject(m, "invalid Slack placeholder") }
+    return control(m, name, "conversations_select", "\"placeholder\":" + plain(placeholder))
+}
+
 fn envelope(m: Message) -> Result {
     if m.problem != "" { return failure(m.problem) }
     if !valid(m.fallback, 4000) { return failure("Slack fallback requires 1 to 4000 bytes") }
@@ -96,4 +161,93 @@ fn queueOnce(database: string, m: Message, operation: string) -> Result {
         "INSERT INTO _vx_mail(channel,recipient,subject,body,operation) " +
         "VALUES ('slack.v1','configured Slack','Slack',?,NULLIF(?,'')) ON CONFLICT(operation) DO NOTHING",
         data, operation)
+}
+
+// Only the active HTTP request is eligible. The adapter verifies its raw bytes
+// and timestamp before decoding the payload. Never persist Slack response URLs.
+extern fn slackPayload() -> Result
+
+struct Interaction {
+    app: string
+    team: string
+    channel: string
+    user: string
+    kind: string
+    action: string
+    value: string
+    timestamp: string
+}
+
+fn slackId(value: string, prefixes: string) -> Result {
+    if value.len < 2 || value.len > 64 || !contains(prefixes, slice(value, 0, 1)?) {
+        return failure("invalid Slack ID")
+    }
+    for c in value {
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return failure("invalid Slack ID") }
+    }
+    return success(value)
+}
+
+fn actionTime(value: string) -> bool {
+    dot = 0
+    for i in 0..value.len {
+        if value[i] == '.' && dot == 0 && i > 0 { dot = i }
+        else if value[i] < '0' || value[i] > '9' { return false }
+    }
+    return dot > 0 && dot <= 20 && value.len > dot + 1 && value.len <= dot + 10
+}
+
+fn choice(item: string, kind: string) -> Result {
+    if kind == "button" {
+        value = json.getString(item, "value")?
+        if valid(value, 2000) { return success(value) }
+    } else if kind == "static_select" || kind == "overflow" {
+        option = json.getString(json.raw(item, "selected_option")?, "value")?
+        if valid(option, 150) { return success(option) }
+    } else if kind == "users_select" {
+        return slackId(json.getString(item, "selected_user")?, "UW")
+    } else if kind == "conversations_select" {
+        return slackId(json.getString(item, "selected_conversation")?, "CGD")
+    }
+    return failure("invalid Slack action")
+}
+
+fn interaction() -> Result<Interaction> {
+    doc = slackPayload()?
+    if json.getString(doc, "type")? != "block_actions" { return failure("expected Slack block_actions") }
+    app = slackId(json.getString(doc, "api_app_id")?, "A")?
+    team = slackId(json.getString(json.raw(doc, "team")?, "id")?, "T")?
+    channel = slackId(json.getString(json.raw(doc, "channel")?, "id")?, "CGD")?
+    user = slackId(json.getString(json.raw(doc, "user")?, "id")?, "UW")?
+    actions = json.raw(doc, "actions")?
+    item = json.at(actions, 0)?
+    extra = json.at(actions, 1)
+    if extra.ok { return failure("expected a single Slack action") }
+    kind = json.getString(item, "type")?
+    name = json.getString(item, "action_id")?
+    stamp = json.getString(item, "action_ts")?
+    if !validName(name, 255) || !actionTime(stamp) { return failure("invalid Slack action ID or time") }
+    return success(Interaction(app, team, channel, user, kind, name, choice(item, kind)?, stamp))
+}
+
+// Choose a fixed job after checking the app, team, channel and action.
+// The job must still authorize the user. Commit the receipt and job together.
+fn queueAction(database: string, a: Interaction, job: string) -> Result {
+    if !validName(job, 80) { return failure("invalid Slack job name") }
+    receipt = a.app + ":" + a.team + ":" + a.channel + ":" + a.user + ":" + a.action + ":" + a.timestamp
+    data = "{\"app\":" + json.quote(a.app) + ",\"team\":" + json.quote(a.team) +
+        ",\"channel\":" + json.quote(a.channel) + ",\"user\":" + json.quote(a.user) +
+        ",\"kind\":" + json.quote(a.kind) + ",\"action\":" + json.quote(a.action) +
+        ",\"value\":" + json.quote(a.value) + ",\"timestamp\":" + json.quote(a.timestamp) + "}"
+    if services.serviceFake("queue") == 1 { return services.serviceRecord("queue", job, receipt, data) }
+    if services.distributed() { return failure("Slack actions require the local SQLite queue") }
+    // Cover the entire ±300 second signature window even for a fast worker.
+    return sqlite.batch(database,
+        "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS _vx_slack_actions(" +
+        "receipt TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID; " +
+        "CREATE INDEX IF NOT EXISTS _vx_slack_expiry ON _vx_slack_actions(expires_at); " +
+        "DELETE FROM _vx_slack_actions WHERE expires_at<=unixepoch(); " +
+        "INSERT INTO _vx_slack_actions VALUES(?,unixepoch()+601) ON CONFLICT(receipt) DO NOTHING; " +
+        "INSERT INTO _vx_jobs(name,payload) SELECT ?,? WHERE changes()=1; COMMIT",
+        receipt, job, data)
 }

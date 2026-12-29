@@ -486,6 +486,88 @@ ambiguous responses with Slack before using `mail:retry --confirmed`.
 The operation key deduplicates local writes. Slack may receive a duplicate if
 you retry a message it already accepted.
 
+### Slack interactions
+
+Add a [button or menu](https://laravel.com/rust/docs/slack#buttons-and-menus)
+to a [Slack notification](#slack-notifications). The action ID identifies
+the operation. Put a public record ID in the value.
+Anyone who can see the message can click it.
+
+```vela
+import slack
+import web
+
+fn requestReview(database: string) -> Result {
+    m = slack.message("Invoice 42 needs review")
+    m = slack.section(m, "Invoice 42 needs review")
+    m = slack.button(m, "review", "Review invoice", "42")
+    return slack.queueOnce(database, m, "billing:42:review")
+}
+
+fn receive(request: web.Request) -> web.Response {
+    found = slack.interaction()
+    if !found.ok { return web.error(403, "Invalid interaction") }
+    a = found.value
+    if a.app != "A10" || a.team != "T10" || a.channel != "C12" ||
+        a.action != "review" || a.kind != "button" {
+        return web.error(403, "Not allowed")
+    }
+    queued = slack.queueAction(request.database, a, "reviewInvoice")
+    if !queued.ok { return web.error(503, "Queue unavailable") }
+    return web.html(200, "")
+}
+```
+
+Replace the example IDs with the Slack app, workspace and conversation IDs
+you trust. Register a POST route such as `/api/slack/interactions` that calls
+`receive` in the starter's `dispatch`. Set its public HTTPS URL under
+**Interactivity & Shortcuts** in the Slack app and turn off Socket Mode.
+Provide `VELA_SLACK_SIGNING_SECRET` from **Basic Information** to the HTTP
+worker (16–256 printable ASCII bytes without spaces). Keep the bot token or
+webhook URL in the delivery worker. The starter provides no default callback
+route or signing secret.
+
+`slack.interaction()` checks the [Slack request signature](https://docs.slack.dev/authentication/verifying-requests-from-slack/)
+over the exact URL-encoded POST bytes and accepts timestamps within five
+minutes of the server clock. Keep the clock synchronized. Send one `payload`
+form field containing a `block_actions` object with one action. The 16 KiB
+form limit includes percent encoding and Slack's copy of the message. Keep
+interactive messages small. Malformed, unsigned and stale requests fail.
+
+Each builder adds one actions block. Action IDs accept 1–255 ASCII letters,
+digits, periods, underscores or hyphens. Limits below count UTF-8 bytes.
+
+| Builder | Control and returned `value` |
+| --- | --- |
+| `slack.button(m, id, label, value)` | Button with a label up to 75 bytes and a value up to 2,000 |
+| `slack.select(m, id, placeholder, labels, values)` | Static menu with 1–100 options. Returns the selected option's value |
+| `slack.overflow(m, id, labels, values)` | Overflow menu with 1–5 options. Returns the selected option's value |
+| `slack.usersSelect(m, id, placeholder)` | User picker. Returns the selected user ID |
+| `slack.conversationsSelect(m, id, placeholder)` | Conversation picker. Returns the selected conversation ID |
+
+Supply matching `stringVector` lists of labels (up to 75 bytes) and distinct
+values (up to 150 bytes). Placeholders accept up to 150 bytes. Labels,
+values and placeholders must be nonempty.
+
+Slack expects an acknowledgment within three seconds. Queue the work before
+returning an empty 200. Register the fixed `reviewInvoice` job in `jobs.run`
+and start `./vela web queue:work APP --watch`. The job receives a JSON object
+with string fields `app`, `team`, `channel`, `user`, `kind`, `action`, `value`
+and `timestamp` (Slack's `action_ts`). The queue omits tokens, the response
+URL and the original message. Map `team` and `user` to a local account, load
+the record, then check current permissions before acting. Choose the job
+name in application code. Treat selections as input.
+
+`queueAction` uses the local SQLite queue. It rejects distributed drivers.
+The receipt and job commit together. For 601 seconds the same app, team,
+channel, user, action ID and action timestamp enqueue only once, even after
+the worker finishes. The next submission clears expired receipts. Jobs
+remain at-least-once, so make effects idempotent. The queue fake records
+attempts without storing receipts. [Loopback tests](../test_slack_actions.py)
+cover verification, menu choices, replay, worker dispatch and rollback.
+Workspace installation via OAuth and replies through response URLs are
+outside this helper.
+
 ### Telnyx SMS
 
 With `VELA_SMS_PROVIDER=telnyx` the SMS worker posts JSON fields `from`, `to` and `text` to `https://api.telnyx.com/v2/messages`, or to `VELA_TELNYX_URL`. Set `VELA_TELNYX_API_KEY` in the worker environment only and `VELA_SMS_FROM` to the sending number in international form. Optional `VELA_TELNYX_PROFILE` adds a messaging profile ID. Configuration is checked before any item is claimed, and a recipient that is not an international number or equals the sender fails without a request. Only a 2xx reply carrying a Telnyx message ID marks an item `sent`. A 429 retries. Other 4xx replies fail, except 408 and 409. A 5xx reply, a 2xx reply without an ID or a lost connection after submission leaves the item `uncertain`, because a resubmission could deliver a second message. The key never appears in the outbox, the worker output or an error.

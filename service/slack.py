@@ -20,6 +20,37 @@ def plain(item, limit):
             and item["type"] == "plain_text" and valid(item["text"], limit))
 
 
+def action(item):
+    if (not isinstance(item, dict) or not isinstance(item.get("action_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,255}", item["action_id"])):
+        return False
+    kind = item.get("type")
+    keys = {"type", "action_id"}
+    if kind == "button":
+        return (item.keys() == keys | {"text", "value"} and plain(item["text"], 75)
+                and valid(item["value"], 2000))
+    if kind != "overflow":
+        if not plain(item.get("placeholder"), 150):
+            return False
+        keys.add("placeholder")
+    if kind in ("users_select", "conversations_select"):
+        return item.keys() == keys
+    if kind not in ("static_select", "overflow") or item.keys() != keys | {"options"}:
+        return False
+    options = item["options"]
+    limit = 5 if kind == "overflow" else 100
+    if not isinstance(options, list) or not 1 <= len(options) <= limit:
+        return False
+    seen = set()
+    for option in options:
+        if (not isinstance(option, dict) or option.keys() != {"text", "value"}
+                or not plain(option["text"], 75) or not valid(option["value"], 150)
+                or option["value"] in seen):
+            return False
+        seen.add(option["value"])
+    return True
+
+
 def block(item):
     if not isinstance(item, dict):
         return False
@@ -32,6 +63,9 @@ def block(item):
     if kind == "context" and item.keys() == {"type", "elements"}:
         elements = item["elements"]
         return isinstance(elements, list) and len(elements) == 1 and plain(elements[0], 3000)
+    if kind == "actions" and item.keys() == {"type", "elements"}:
+        elements = item["elements"]
+        return isinstance(elements, list) and len(elements) == 1 and action(elements[0])
     return (kind in ("header", "section") and item.keys() == {"type", "text"}
             and plain(item["text"], 150 if kind == "header" else 3000))
 
