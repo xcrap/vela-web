@@ -30,6 +30,97 @@ export VELA_DATABASE_URL='postgresql://dev@127.0.0.1:5432/notebook'
 
 For a remote PostgreSQL deployment, supply `sslmode=verify-full` and the trusted CA in the libpq configuration. With `VELA_ENV=production`, the adapter forces that mode for PostgreSQL TCP connections. The MySQL adapter requires verified TLS for remote hosts. Use a separate account with schema privileges when running migrations. Keep the web account limited to the data its handlers need.
 
+## Database futures
+
+Use [db.vel](../starter/db.vel) when two queries can run independently. This controller helper starts a page and a count together. Either may finish first. The pair always returns the page on the left and the count on the right.
+
+```vela
+import db
+
+fn summary(database: string) -> Result {
+    page = db.query(database, "SELECT id, title FROM notes ORDER BY id LIMIT 5", "[]", 1500)?
+    total = db.query(database, "SELECT count(*) AS n FROM notes", "[]", 1500)?
+    result = db.both(page, total)?
+    return success("{\"notes\":" + result.left + ",\"totals\":" + result.right + "}")
+}
+```
+
+Pass a SQLite file path, a PostgreSQL URL or a MySQL or MariaDB URL. Use a constant SQL statement and a JSON array with up to 128 text or null bindings. Bind PostgreSQL values as `$1`, `$2` and so on. SQLite and MySQL use `?`. Take the connection string from trusted configuration. Never use a request field as the connection string or statement.
+
+```vela
+import db
+import json
+
+fn renameNote(database: string, id: string, title: string) -> Result {
+    args = "[" + json.quote(title) + "," + json.quote(id) + "]"
+    write = db.execute(database, "UPDATE notes SET title=? WHERE id=?", args, 1500)?
+    return db.await(write)
+}
+```
+
+| Call | Behavior |
+| --- | --- |
+| `db.query` and `db.execute` | Start a statement. Await a JSON row array for a query or a decimal affected-row count for a write. |
+| `db.next()?` | Wait for any task. The result is a ticket. |
+| `db.step(0)?` | Poll once. A ticket with ID zero means nothing is ready. Pass a positive number of milliseconds for a bounded wait. |
+| `db.await(task)?` | Advance outstanding connections until this task completes, then consume its result or error. |
+| `db.both(a, b)?` | Wait for exactly two live tickets. A failed operation cancels the other one. |
+| `db.map(database, sql, bindings, mut rows, parallel, milliseconds)?` | Run a read for each set of bindings. Append complete results in input order. |
+| `db.pending()` and `db.live(task)` | Count outstanding tickets, including completed results, or check a single ticket. |
+| `db.cancel(task)?` | Discard the result, stop local work and close the connection. A committed write may already have taken effect. |
+
+Each operation owns a separate session. Two reads can see different snapshots. Use a regular ORM transaction for changes that must commit together. Settle all futures before opening a transaction. The framework rejects futures inside a transaction.
+
+Use trusted read statements with `db.query` and `db.map`. SQLite checks the prepared statement. PostgreSQL, MySQL and MariaDB start read sessions with read-only transactions by default. Keep normal database permissions in place. Use `db.execute` for changes.
+
+Each request can hold eight tickets. Each statement accepts a deadline of 1–30,000 milliseconds. The request deadline still applies. Results are limited to 10,000 rows and 4 MiB. Consume or cancel every ticket. Outstanding work is discarded on exit, including when a worker handles another request. A timeout never triggers an automatic retry.
+
+PostgreSQL uses [libpq asynchronous commands](https://www.postgresql.org/docs/17/libpq-async.html). MySQL and MariaDB use Connector/C prepared statements with start and continue calls. Use a local socket or configure name resolution separately if DNS latency matters. SQLite runs a single statement in an isolated process and reports through a nonblocking socket. It requires a file database. The regular ORM continues to use its existing synchronous connections. [Driver tests](../test_database_futures.py) exercise cancellation, deadlines, nulls, concurrent requests and recovery.
+
+### Run a bounded set of reads
+
+Use one statement for up to 64 sets of bindings. Each item in the input vector holds a JSON array. This SQLite example processes at most two queries at once under one 1.5 second deadline. It returns an array of three result sets in the order requested.
+
+```vela
+import db
+
+fn notesById(database: string) -> Result {
+    keys = stringVector()
+    push(mut keys, "[\"7\"]")
+    push(mut keys, "[\"1\"]")
+    push(mut keys, "[\"4\"]")
+    rows = stringVector()
+    db.map(database, "SELECT title FROM notes WHERE id=?", keys, mut rows, 2, 1500)?
+    return success("[" + rows[0] + "," + rows[1] + "," + rows[2] + "]")
+}
+```
+
+Settle pending tickets first. Choose a concurrency limit from 1 to 8. A failed submission, query error, timeout or combined result over 4 MiB cancels the remaining work and leaves the output vector unchanged. Use a single query with an `IN` clause when you only need one combined result.
+
+### Use the Vela reactor
+
+This optional integration needs a compiler and runtime with `VX_NET_WATCH_FD`, including the Vela 0.8 development revision `2642339`. Copy [dbReactor.vel](../reactor/dbReactor.vel) alongside `db.vel` in the app. The Vela 0.7 starter uses the database API above without this module.
+
+```vela
+import db
+import dbReactor
+import net
+
+fn loadNotes(database: string) -> Result {
+    q = net.reactor()
+    task = db.query(database, "SELECT id, title FROM notes LIMIT 20", "[]", 1500)?
+    while !dbReactor.ready(task) {
+        dbReactor.watch(mut q, task)?
+        net.step(mut q, net.now() + 2000)?
+    }
+    return db.await(task)
+}
+```
+
+A watch registers a readiness-only duplicate of the driver socket for one event. The driver owns all I/O. It uses the ticket ID as the reactor key. Reserve keys at or above 2⁴⁸ for the database across all reactors in the request. After each event for that key, check readiness and register again if necessary. The connector may have changed sockets. The same reactor can also process timers or independent tasks.
+
+Use `dbReactor.cancel(mut q, task)?` with the **original reactor** before dropping an active watch. The runtime identifies a registration by its key within a reactor. It cannot verify that you passed the original reactor. Reusing the same key on a second reactor could cancel the wrong registration. With no other work to schedule, `dbReactor.await(task)?` runs the watch loop for you. These APIs use ordinary Vela functions. They do not require new language keywords.
+
 ## Migrations and seeds
 
 These commands use `VELA_DATABASE_URL` when configured and otherwise target the app's `storage/app.sqlite3`. The `--storage DIRECTORY` option changes the location of that local file. Run them against a development database to try the scaffold's tags table and two sample rows.
@@ -144,10 +235,12 @@ Model tables use an `id` primary key. Identifiers accept ASCII letters, digits a
 | `whereIn(q, key, "[1,2]")` | Bind each item in a JSON array of non-null scalars. An empty array matches no rows. |
 | `whereNotIn(q, key, "[1,2]")` | Exclude a nonempty array. An empty exclusion list fails to avoid an accidental unfiltered write. |
 | `whereInQuery(q, key, inner, column)` | Match against a single column of an unordered, unpaged query on the same connection. |
+| `whereExists(q, inner, on)`, `whereNotExists(q, inner, on)` | Keep each outer row once when [the join condition](#match-on-several-columns) finds at least one match or no matches. |
 | `search(q, key, text)` | Literal substring search with escaped LIKE wildcards. |
 | `fullText(q, key, words)` | Database-native token search on a column with a `fulltext` migration. |
 | `orderBy(q, key, descending)`, `page(q, number, size)` | Default order is ascending ID. Pages start at 1 and default to 100 rows, maximum 1,000. |
 | `all(q)`, `select(q, "id, title")` | JSON array of records, with all columns or a chosen subset. |
+| `distinct(q, "city, country")` | One row per distinct tuple. Order by a selected field. Selected fields break ties. |
 | `first(q)`, `find(db, table, id)` | One JSON record or the literal `null` on a miss. |
 | `firstOrFail(q)`, `findOrFail(db, table, id)` | Return a failed result on a miss. |
 | `value(q, column)`, `pluck(q, column)` | One JSON scalar from the first match, or an ordered JSON array for the selected page. A missing scalar returns `null`. |
@@ -185,6 +278,36 @@ Each group callback starts with a fresh query for the same model. Return at leas
 
 To select teams that have a winning entry, pass `orm.scope(orm.table(db, "entries"), winning)` as the inner query to `orm.whereInQuery(teams, "id", inner, "team_id")`. This compiles to a single SQL statement with bound values. Groups and subqueries share a budget of eight levels, 64 conditions including group nodes and 128 bound values per statement. Apply authorization filters to each query in your application.
 
+### Filter JSON and dates
+
+Find profiles whose preferred languages include Portuguese and whose renewal falls in February.
+
+```vela
+import json
+import orm
+
+fn februaryRenewals(db: string) -> Result {
+    profiles = orm.table(db, "profiles")
+    local = orm.whereJsonContains(profiles, "prefs", "config.languages", json.quote("pt"))
+    due = orm.whereDatePart(local, "renewal_at", "month", "=", 2)
+    return orm.pluck(due, "id")
+}
+```
+
+Store valid JSON in a text or JSON column. Paths use simple identifier keys and zero-based array positions such as `config.languages[0]`. The empty path selects the document root. Each path accepts up to 16 components. Supply a JSON scalar for comparisons. For example, `"3"` compares a number and `json.quote("3")` compares a string.
+
+| Condition | How it matches |
+| --- | --- |
+| `whereJson(q, key, path, scalar)` | Compare a scalar at the selected path. Use `"null"` for JSON null. |
+| `whereJsonHasKey(q, key, path)` | The path exists, including a key set to JSON null. |
+| `whereJsonContains(q, key, path, scalar)` | Look for a scalar in a JSON array. |
+| `whereJsonLength(q, key, path, op, size)` | Compare the length of an array. A scalar does not qualify as an array. |
+| `whereDate(q, key, op, "2024-02-29")` | Compare the calendar day. |
+| `whereTime(q, key, op, "12:00:00")` | Compare the clock time. |
+| `whereDatePart(q, key, part, op, value)` | Compare a numeric `year`, `month`, `day`, `hour`, `minute` or `second`. |
+
+Use `=`, `<>`, `<`, `<=`, `>` or `>=` for comparisons. Use valid whole-second timestamps in a consistent time zone across sessions. The database handles timestamp conversion and JSON numeric precision. A missing path and an SQL NULL column both fail a positive equality test.
+
 ### Group and filter totals
 
 Use `groupBy` for one or more comma-separated columns. Each result contains those keys and an `aggregate` field. The following returns up to 25 teams with at least three scored entries, highest count first.
@@ -220,9 +343,49 @@ fn teamsWithBlueEntries(db: string) -> Result {
 
 `join` has the same signature and returns matching pairs only. Both forms use an equality join on the specified keys. List columns for each input separately. Use `column AS name` to avoid duplicate output fields. The two tables' IDs determine the default ordering and break ties.
 
-`orm.union(first, second, "id, kind")?` selects the named columns from each query and removes duplicate rows. Use `unionAll` to preserve duplicates. Supply the same column names with compatible types on both tables. Selected columns determine the default ordering.
+`orm.union(first, second, "id, kind")?` selects the named columns from each query and removes duplicate rows. Use `unionAll` to preserve duplicates. Use `intersect` to keep only tuples present in both inputs or `except` to keep only those absent from the second input. Both remove duplicates and treat two nulls in the same position as equal. Supply the same column names with compatible types on both tables. Selected columns determine the default ordering.
 
 Apply `orderBy` and `page` to the first query to order and page the combined result. Choose a selected output name for ordering. Both inputs must use the same database. All these grouped and combined queries accept up to 64 distinct output names and 128 bindings. Pages default to 100 rows and allow at most 1,000.
+
+### Match on several columns
+
+Keep the tenant boundary inside the match. The following anti-join returns stock items with no live price in the caller's tenant.
+
+```vela
+import orm
+
+fn missingPrices(db: string, tenant: string) -> Result {
+    cards = orm.where(orm.table(db, "stock_cards"), "tenant", tenant)
+    live = orm.where(orm.table(db, "price_events"), "state", "live")
+    account = orm.on("tenant", "=", "tenant")
+    product = orm.on("sku", "=", "sku")
+    keys = orm.andOn(account, product)
+    return orm.pluck(orm.whereNotExists(cards, live, keys), "id")
+}
+```
+
+`on(left, op, right)` compares a column from each input with a `whereCompare` operator. `onNullSafe(left, right)` also treats a pair of nulls as equal. `andOn(a, b)` and `orOn(a, b)` group conditions in the order you combine them. An expression accepts up to 32 comparisons and 16 nested groups. The driver validates every arm.
+
+To return pairs, call `orm.joinOn(cards, live, keys, "id", "id AS event_id, price")?`. Use `leftJoinOn`, `rightJoinOn` or `fullJoinOn` with the same arguments to keep unmatched rows from the left, right or both sides. A full join preserves duplicate projections. `crossJoin(cards, live, "id", "id AS event_id")` returns every pair. Use `whereExists` or `whereNotExists` instead of returning pairs when you only need one row per matching or missing card. Both return a query you can further filter, page or count.
+
+### Update from another table
+
+Use `updateFrom` to copy the lowest-ID match or `updateFromLatest` for the highest. All mapped columns come from the same matching source row. Unmatched targets stay unchanged.
+
+```vela
+import orm
+
+fn applyPrices(db: string, tenant: string) -> Result {
+    cards = orm.where(orm.table(db, "stock_cards"), "tenant", tenant)
+    live = orm.where(orm.table(db, "price_events"), "state", "live")
+    keys = orm.andOn(orm.on("tenant", "=", "tenant"), orm.on("sku", "=", "sku"))
+    return orm.updateFromLatest(cards, live, keys, "price AS cost, title AS label")
+}
+```
+
+For a per-target total, call `orm.updateFromSum(products, returns, link, "stock", "+", "quantity")?`. Use `+` to add the sum, `-` to subtract it or `=` to replace the target value. A target with no non-null source amounts is left alone. Applying a delta twice changes the value twice. Track which batch you applied in the same transaction.
+
+These updates require distinct tables in one database, an explicit target filter, and no ordering or pagination on either query. Use model tables with a non-null primary key named `id`. The mapping cannot overwrite that ID. Each operation runs as one statement, returns the affected count and emits one event for an observed table if any rows matched. SQLite and the MySQL drivers bind source filters twice within the 128-value statement limit. See the [cross-driver cases](../test_orm_joins.py) for nulls, rollback, event counts and rejected inputs.
 
 ### Find or write one record
 
@@ -755,3 +918,22 @@ To exercise Oracle MySQL separately on either platform, set `VELA_TEST_MYSQL_HOM
 VELA_TEST_MYSQL_HOME=/path/to/mysql \
   python3 packages/vela-web/test_orm.py -v Models.test_oracle_mysql
 ```
+
+## Rank stored embeddings
+
+Store each embedding as a JSON array in a text column. Use the same model for documents and queries. Apply tenant and visibility filters before calling [`ormVector.nearest`](../starter/ormVector.vel). If you already have the target vector, pass it directly and skip the provider call.
+
+```vela
+import ai
+import orm
+import ormVector
+
+fn similar(db: string, tenant: string, model: string, terms: string) -> Result {
+    passages = orm.where(orm.table(db, "passages"), "tenant", tenant)
+    scope = orm.where(passages, "embedding_model", model)
+    target = ai.embedWith("openai", model, terms)?
+    return ormVector.nearest(scope, "embedding", target, "id,title", ormVector.Options(5, 200, 0.65))
+}
+```
+
+`Options` sets the result limit (1–100), candidate budget (limit through 999), and inclusive minimum cosine similarity (−1 to 1). One SQL query skips null embeddings and requests one extra row to detect overflow. Vela ranks the full filtered set by exact cosine similarity, breaking ties by ascending `id`. Each hit contains `score` and a `row` with only the requested fields. Exceeding the budget, preordering or paging the query, or encountering malformed, zero or mismatched vectors returns an error. Use nonzero finite vectors of 1–4096 numbers. See the [four-driver tests](../test_orm_vector.py).

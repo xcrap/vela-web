@@ -133,6 +133,30 @@ For HTML forms that need PUT, PATCH or DELETE, call `web.formRequest(web.request
 
 For a separate frontend domain, configure [cross-origin API requests](cors.md) on selected operations. Browser sessions stay same-origin.
 
+## Domain routes
+
+[domains.vel](../starter/domains.vel) can match a host and path in the same route. Declare specific hosts before parameterized ones. A capture occupies one DNS label. A port, when present, must match exactly.
+
+```vela
+import domains
+import router
+import web
+
+const sites = "notes=https://{account:label}.notes.test"
+
+fn byAccount(request: web.Request) -> web.Response {
+    site = domains.site(sites, "notes")
+    host = domains.requestHost()
+    r = domains.get(router.start(request), site, host, "/notes/{id}")
+    if r.matched { return web.data(200, r.params) }
+    return router.unmatched(r)
+}
+```
+
+With a host of `pico.notes.test` and a path of `/notes/7`, the result contains `account` and `id`. Authorize the current user for the matched account before loading its data. Generate an absolute URL from the same registry with `domains.named(sites, "notes", "/notes/{id}", parameters)?`.
+
+The production listener admits only configured HTTPS origins. Add explicit additional hosts with `VELA_WEB_ORIGINS=https://pico.notes.test,https://flores.notes.test`. Keep the main origin in `--origin`. The list accepts up to 32 additional lowercase HTTPS origins, with no spaces, wildcard hosts, duplicates or trailing slashes. Configure TLS and preserve the original Host header at your reverse proxy. Every host uses the same application and storage. The development listener continues to accept only loopback hosts.
+
 ## Wildcard and resource routes
 
 Match one decoded segment with `{year}` and the rest of the path with a final `{*file}`. In a [route group](../starter/routes.vel), pass a handler that accepts `routes.Action` and returns `web.Response`.
@@ -197,7 +221,40 @@ Missing fields skip every rule except presence rules, including `accepted` and `
 
 Each failure defaults to `field failed rule`. Use `forms.message(form, "required", "Please fill in :attribute.")` to replace it for one rule, or a key such as `contacts.*.email.email` or `contacts.0.email.email` for one field. `:attribute` is the path. `:other`, `:value`, `:date`, `:size`, `:digits` and `:min` are the first argument, `:max` is the last and `:values` lists them all. Messages never include the submitted value. There is no `regex` rule, because its pattern conflicts with the `|` and `,` separators. File extensions are only a client-supplied label. `forms.record(scopedQuery, true)` checks that a record exists. Pass `false` to require its absence. Keep the corresponding database constraint to prevent competing inserts.
 
+`forms.label(form, "guests.*.email", "guest email")` names a field in its messages. The label replaces `:attribute`, and `:other` when a rule refers to that field. Without a custom message the default becomes `guest email failed email`. Error keys stay the submitted paths. `forms.bag(form, "rsvp")` nests the errors of a failed submission under `errors.rsvp`, so a page with several forms can tell them apart.
+
 Send `Precognition: true` to `POST /api/notes` or `POST /notes` for validation without saving. `Precognition-Validate-Only: title` selects fields. Successful preflight returns 204 with `Precognition-Success: true`. Middleware still checks authentication and CSRF. To add more endpoints, explicitly allow them in middleware and return the validation response before doing any work.
+
+[precognition.vel](../starter/precognition.vel) runs a whole live-validated route. `handle` runs the rules, then a typed after check, then the action, which receives only the validated input.
+
+```vela
+fn reserved(valid: precognition.Valid) -> precognition.Check {
+    name = precognition.value(valid, "name")
+    if name.ok && name.value == "Admin" { return precognition.reject("name", "That name is reserved.") }
+    return precognition.pass()
+}
+
+fn store(request: web.Request) -> web.Response {
+    form = forms.label(forms.field(forms.start(request.body), "name", "required|string|max:40"), "name", "full name")
+    return precognition.handle(form, reserved, fn[](valid) {
+        name = precognition.value(valid, "name")
+        if !name.ok { return web.error(500, "Lost validated name") }
+        // Save here, capturing what you need as in fn[db](valid). A preflight never gets this far.
+        return web.data(201, "{\"name\":" + json.quote(name.value) + "}")
+    })
+}
+```
+
+| Request | Reply |
+| --- | --- |
+| Valid preflight | 204 with `Precognition: true`, `Precognition-Success: true` and `Vary: Precognition`. The action does not run. |
+| Invalid preflight | 422 `{"message","errors"}` with `Precognition: true`. Errors are always flat, even with a bag. |
+| Valid submission | The action's reply, with `Vary: Precognition`. |
+| Invalid submission | 422 with flat errors, or errors nested under the bag. |
+| `Precognition` other than `true`, or a malformed `Precognition-Validate-Only` | 400 |
+| Invalid rule, message or label | 500 |
+
+`Precognition-Validate-Only` takes up to 64 comma-separated paths or rule patterns, such as `name, guests.*.email`, in at most 4,096 bytes of letters, digits, `_`, `-`, `.`, `*` and spaces. It applies only to a preflight. A submission always checks every rule. The after check runs once the selected rules pass, and sees only validated fields, so return `precognition.pass()` when `precognition.has(valid, key)` is false. A rejection for a field the preflight did not select is dropped. Its message is literal. `precognition.value` reads a validated string, `precognition.raw` any JSON value, and `valid.preflight` and `precognition.selected(valid, key)` describe the request. Use `precognition.validated(form, action)` when there is no after check.
 
 ## Streaming responses
 
@@ -211,6 +268,25 @@ Send `Precognition: true` to `POST /api/notes` or `POST /notes` for validation w
 | `"bytes"` | `stream.streamBytes(buffer)?` sends a binary attachment piece |
 
 A successful handler returns `stream.finish()`. The maximum encoded piece is 64 KiB. See [exportNotes](../starter/controller.vel) for an example that reads 50 rows at a time using increasing IDs. The export can include concurrent changes. An interrupted HTTP/1.1 response lacks its final chunk. Treat it as incomplete and discard partial output. Do not retry writes automatically.
+
+### Stream a JSON array
+
+[jsonStream.vel](../starter/jsonStream.vel) checks each element before writing a chunk and handles the array delimiters. Keep the writer returned by each call.
+
+```vela
+import jsonStream
+import web
+
+fn main() {
+    writer = jsonStream.start(3)
+    for i in 0..3 {
+        writer = jsonStream.item(writer, "{\"index\":" + text(i) + "}")?
+    }
+    web.send(jsonStream.finish(writer))
+}
+```
+
+Use a limit of zero to stream until your producer finishes. Check `jsonStream.cancelled(writer)` before fetching another page. Once the first item commits the response, a fatal error closes the stream. Clients must treat an incomplete array as a failed transfer.
 
 ## Templates
 
@@ -311,6 +387,23 @@ Use a Channels server SDK configured with the app ID, key, secret and the listen
 | `POST /users/{id}/terminate_connections` | Close signed-in sockets for this user. Revoke their credentials separately to prevent reconnection. |
 
 The HTTP body limit of 16 KiB also applies to batches. A transport failure can leave a partially delivered batch. The listener reports uncertain delivery and never retries a publish. With Redis, remote inventory snapshots refresh about once per second and expire after ten seconds. Configure identical application keys on all listeners and upgrade them together because the broker now scopes topics by app key.
+
+## Long polling
+
+Use [polling.vel](../starter/polling.vel) as an explicit fallback for clients without WebSockets. The application stores these events in SQLite. They are separate from the live broker. Call `polling.install(database)?` once during setup.
+
+Pick the tenant and user IDs from authenticated server state. Grant each member access to one channel, then publish to everyone in that channel or specify a recipient. After a membership change, call `polling.revoke`. A new grant starts at the current stream head.
+
+```vela
+polling.grant(database, tenant, "board", user)?
+polling.publish(database, tenant, user, "board", "", "changed", payload)?
+cursor = polling.parseCursor(web.query("cursor"))?
+page = polling.read(database, tenant, user, "board", cursor, 50, 4000)?
+```
+
+The response contains `events`, `cursor` and `stale`. Save the new cursor even when no events were returned. A stale cursor requires a fresh snapshot. Each read returns up to 100 events and waits at most half the request budget, capped at 25 seconds. A waiting client occupies a worker. Prefer WebSockets for many concurrent readers.
+
+Each stream retains up to 1,000 events for one hour. Call `polling.prune(database)?` periodically to clean idle streams. See the [polling tests](../test_polling.py) for private messages, revoked memberships, retention and stale cursor handling.
 
 ## Limits
 

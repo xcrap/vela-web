@@ -1,0 +1,51 @@
+"""Check complete Vela examples against the modules delivered to a new app."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from build import HERE, ROOT, SCRATCH, include_dir
+from cli import scaffold
+
+
+class GuideExamples(unittest.TestCase):
+    def test_driver_and_service_examples(self):
+        compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
+        reactor = "#define VX_NET_WATCH_FD 1" in (include_dir(compiler) / "vela.h").read_text()
+        SCRATCH.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
+            app = Path(path) / "example"
+            scaffold(app, quiet=True)
+            if reactor:
+                shutil.copyfile(HERE / "reactor/dbReactor.vel", app / "dbReactor.vel")
+            for guide, modules in {
+                "database": {"db", "ormVector"},
+                "http": {"domains", "jsonStream"},
+                "services": {"redis", "agentSteps"},
+                "cloud": {"cloud", "disk"},
+            }.items():
+                seen = set()
+                text = (HERE / "docs" / (guide + ".md")).read_text()
+                for block in re.finditer(r"^```vela\n(import .*?)^```", text, re.M | re.S):
+                    code = block.group(1)
+                    imports = set(re.findall(r"^import (\w+)$", code, re.M))
+                    if not modules.intersection(imports) or ("dbReactor" in imports and not reactor):
+                        continue
+                    seen.update(imports)
+                    with self.subTest(guide=guide, line=text.count("\n", 0, block.start()) + 1):
+                        source = app / "guideExample.vel"
+                        source.write_text(code)
+                        result = subprocess.run([compiler, "check", source], cwd=app, text=True,
+                                                capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(modules <= seen, modules - seen)
+                if reactor and guide == "database":
+                    self.assertIn("dbReactor", seen)
+
+
+if __name__ == "__main__":
+    unittest.main()

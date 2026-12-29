@@ -106,7 +106,7 @@ export VELA_REDIS_CLUSTER=redis-b.example.test:6380,redis-c.example.test:6380
 
 The installer uses [CLUSTER NODES](https://redis.io/docs/latest/commands/cluster-nodes/) and `CLUSTER MYID` to discover primaries, check their identities and verify a complete, stable slot map. It then loads the library on each primary. Give the deployment identity those permissions plus `FUNCTION LOAD`. Install before enabling workers and repeat after adding a primary. This operation is sequential. If one node fails, fix the error and rerun the install before resuming work.
 
-Each queue's eight keys share the hash tag `{namespace:queue}`. Spread independent queues across slots by choosing different names. Cache entries, locks, counters and broadcast streams route by their own keys. The CLI and native host follow at most four [Redis Cluster redirects](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) for the expected slot and configured nodes. Grant `ASKING` to runtime users for live slot moves. Workers can remember a moved slot. An `ASK` applies to one command on one connection.
+Each queue's eight base keys share the hash tag `{namespace:queue}`. [Stale cache entries and their counters](#stale-while-revalidate-request-memos-and-counters) use the same tag so one Redis function can claim a lease and enqueue work atomically. Spread independent queues across slots by choosing different names. Direct `services.redisPut` entries, coordination locks and counters, and broadcast streams route by their own keys. The CLI and native host follow at most four [Redis Cluster redirects](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) for the expected slot and configured nodes. Grant `ASKING` to runtime users for live slot moves. Workers can remember a moved slot. An `ASK` applies to one command on one connection.
 
 If the seed is unreachable the driver can connect to another listed node before sending a command. A dropped reply leaves the result unknown. The driver reports an error without replaying the write. A slot split during migration can also interrupt a multi-key operation. Reconcile the job or workflow state before retrying. Sentinel discovery is unsupported. See the [three-node fixture](../test_redis_cluster.py) and [cross-volume tests](../test_services_distributed.py).
 
@@ -142,7 +142,30 @@ Use `services.enqueue` for immediate jobs. Standard queues also accept `services
 
 The worker checks the redrive policy before consuming jobs. It sets visibility to the handler timeout plus 30 seconds before running the registered handler. Success deletes that receipt. Failure sets visibility to the retry delay. A crash or uncertain acknowledgement leaves AWS to determine redelivery. Queue statistics are approximate. Use a shared idempotency store for effects across hosts.
 
-SQS supports `queue:push`, `queue:work` and `queue:stats`. It rejects per-job `--tries`, debounce, queue administration and the Redis workflow, scheduling, event and flag commands. Manage failed messages in the AWS dead-letter queue. Use SIGTERM to drain a worker.
+SQS supports `queue:push`, `queue:work`, `queue:stats`, bulk submission and dead-letter recovery. It rejects per-job `--tries`, debounce, tracked batches, workflows, schedules, events and flags. Use SIGTERM to drain a worker.
+
+### Sending several SQS jobs
+
+Use `queue:push-many` to submit one to ten independent jobs in a single [SendMessageBatch](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html) request. Each entry takes a required `name`, optional text `payload`, `timeout` in seconds and either a standard-queue `delay` or FIFO `unique` key. Supply a distinct FIFO key per entry. The CLI validates the entire list before sending.
+
+```sh
+jobs='[{"name":"notify","payload":"{\"recipient\":\"ana\",\"message\":\"Ready\"}"},{"name":"notify","payload":"{\"recipient\":\"lee\",\"message\":\"Ready\"}","delay":60}]'
+./vela web queue:push-many "$app" "$jobs"
+```
+
+The result maps zero-based input indexes to message IDs under `sent` and lists rejected indexes under `failed`. A partial failure exits with an error after printing the result. Retry only the rejected jobs. If the reply is missing or incomplete, check what the downstream handler already processed before sending again.
+
+### Recovering failed SQS jobs
+
+After correcting a failing handler, use [dead-letter redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_StartMessageMoveTask.html) to move messages back to the configured queue. The command operates on the **entire dead-letter queue**. It requires a dedicated dead-letter queue of the same type, in the same AWS account and region. Grant the operator permission to read the redrive policy, list source queues, manage move tasks and send and receive the affected messages.
+
+```sh
+./vela web queue:redrive-status "$app"
+./vela web queue:redrive "$app" --rate 10
+./vela web queue:redrive-status "$app"
+```
+
+The rate ranges from 1 to 500 messages per second and defaults to 10. Status reports up to ten recent moves for this destination. Use `queue:redrive-cancel APP` to request cancellation of a running move. Already moved messages can still run. Keep an application operation ID in the payload to deduplicate side effects across redrives.
 
 The [SQS tests](../test_sqs.py) exercise a native producer and a local worker double. To exercise boto3 against the same isolated TLS fixture, run `VELA_TEST_SQS_SDK=1 python3 -B -m unittest discover -s packages/vela-web -p test_sqs.py` from the repository root with the SDK installed.
 
@@ -191,6 +214,18 @@ Both stores commit the step's result and advance the cursor together. A restart 
 
 A control request against the wrong state returns a failed result. For example, a running worker must finish its current step before the run can pause.
 
+### Workflow inbox
+
+A workflow can receive a named signal before it reaches its wait step. For a SQLite run, inspect pending signals with `workflow.inbox(database, key)?`, read an individual payload with `workflow.entry(database, key, signal)?`, or inspect a wait with `workflow.suspension(database, key)?`. Use `workflow.withdraw` to remove an early signal before it wakes the run. [The inbox tests](../test_workflow_inbox.py) cover delivery and consumption.
+
+[workflowInbox.vel](../starter/workflowInbox.vel) signs a local GET link with a fixed signal, payload and lifetime. Register a GET route for the same path and return `workflowInbox.respond(request)` in its handler.
+
+```vela
+link = workflowInbox.link(database, "/resume", "order-7", "opened", "yes", 3600)?
+```
+
+The payload is visible in the URL. Anyone with the link can deliver the signal, including a mail scanner prefetching the page. A withdrawn signal can be submitted again before expiry. Use an authenticated confirmation and a separate POST for decisions that require explicit user intent.
+
 ## Scheduling, events and feature flags
 
 ```sh
@@ -213,7 +248,7 @@ A new interval schedule is due immediately. Run `schedule:run` periodically or k
 
 ### Calendar jobs
 
-To send a weekday notice at 09:00 in the Azores, use a named SQLite calendar job. The task name is separate from the handler name, so one handler can have several schedules.
+To send a weekday notice at 09:00 in the Azores, use a named calendar job with SQLite or Redis. The task name is separate from the handler name, so one handler can have several schedules.
 
 ```sh
 ./vela web schedule:at "$app" morning notify '{"recipient":"ana","message":"Good morning"}' 09:00 --timezone Atlantic/Azores --days 12345
@@ -234,6 +269,21 @@ fn morning(database: string, message: string) -> Result {
 Use `schedule.daily` with the same arguments. For `schedule.weekly` or `schedule.monthly`, append a weekday or a day of the month. `schedule.at` accepts both the weekday string and the month day, with zero meaning any month day. `schedule.remove(database, task)` removes one calendar entry.
 
 Install matching time zone data on the registering host and scheduler. If the scheduler cannot resolve a zone, it reports and skips that zone while the other jobs continue. The scheduler checks the current local minute. A missing hour in spring or a day absent from a short month is skipped. A repeated hour in autumn fires once. A stopped scheduler does not replay past calendar times. Pending occurrences coalesce, and editing a schedule preserves its last local firing date. [The calendar tests](../test_calendar_jobs.py) cover both clock changes.
+
+For Redis, run `queue:install` after upgrading and use identical namespace and queue settings on each scheduler. Each queue supports 256 calendar tasks with keys up to 160 UTF-8 bytes. The scheduler converts Redis server time to each configured zone. Redis rejects a sample from an earlier minute before writing anything. A single function advances the local firing dates and enqueues the due jobs, even when several schedulers poll simultaneously. An active reservation or retry keeps its task key occupied. The [distributed tests](../test_services_distributed.py) cover concurrent schedulers, retries and Redis Cluster routing.
+
+### Debounce event listeners
+
+Use [events.vel](../starter/events.vel) to delay delivery or collapse repeated changes into one queued job. This example queues a single reindex operation for repeated edits to a post.
+
+```vela
+events.debounce(database, "post.edited", "reindex", 30)?
+events.dispatch(database, "post.edited", payload, "post-" + id, 0)?
+```
+
+A new event replaces the pending payload and restarts the delay. A running job keeps its existing payload. Choose keys that identify the edited resource. `events.emitLater(database, "order.paid", payload, 600)?` delays every listener by ten minutes. For an atomic group, stage entries with `events.stage` and submit them with `events.commit`. Use `events.fakeOnly` to record selected events while the others still reach their listeners.
+
+Delayed, keyed and grouped dispatch require SQLite. An immediate, unkeyed event also works with Redis. See the [event tests](../test_event_listeners.py) for retries, staged writes and test doubles.
 
 ## Cache
 
@@ -260,11 +310,56 @@ Redis equivalents are `services.redisPut`, `redisGet`, `redisForget`, `redisReme
 
 Set `VELA_REDIS_PORT` and optionally `VELA_REDIS_HOST` (defaults to `127.0.0.1`). Production and all other hosts require `VELA_REDIS_PASSWORD` and verified TLS. Set `VELA_REDIS_USER` for an ACL user and `VELA_REDIS_CA` for a private PEM trust bundle. Credentials always require TLS. Only an unauthenticated development instance on `127.0.0.1` may use plaintext. Set `VELA_REDIS_TLS=1` to force TLS there too. The cache API is independent of the queue driver.
 
+### Redis data structures
+
+Use the [Redis module](../starter/redis.vel) to store hashes, ordered lists, sets and ranked sets. Configure the Redis connection above and set `VELA_REDIS_NAMESPACE` for your application and environment. These commands work independently of the queue driver. They do not require `queue:install`.
+
+```vela
+import redis
+
+fn record(book: string, author: string) -> Result {
+    redis.hset("library", "authors", book, author)?
+    redis.rpush("library", "recent", book)?
+    redis.sadd("library", "catalog", book)?
+    redis.zadd("library", "ratings", 90, book)?
+    return redis.zrange("library", "ratings", 0, -1)
+}
+```
+
+The first argument selects a scope. Both the namespace and scope accept 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Vela stores keys under `vela:data:{namespace:scope}:`. Keys in one scope share a Redis Cluster slot, separate from the direct cache and queue key names.
+
+| Structure | Vela helpers |
+| --- | --- |
+| Hash | `hset`, `hget`, `hdel`, `hgetall` |
+| List | `lpush`, `rpush`, `lpop`, `rpop`, `lrange` |
+| Set | `sadd`, `srem`, `sismember`, `smembers` |
+| Sorted set | `zadd`, `zrem`, `zscore`, `zrange` |
+| Expiration and removal | `expire` in seconds, `forget` |
+
+Ranges include both endpoints. Use `-1` for the last item. Collections return JSON arrays. `hgetall` alternates field names and values. A missing single value returns a failed result, while an empty string is a hit.
+
+Use `redis.pipeline` to send several commands together. Use `redis.transaction` for a [MULTI/EXEC transaction](https://redis.io/docs/latest/develop/using-commands/transactions/) that prevents other clients from interleaving their commands. Both calls take a JSON array of command rows and return one JSON array in submission order. A missing value appears as `null`. Each argument must be a string, including numbers. Use `json.quote` when constructing a plan from user data.
+
+```vela
+import redis
+
+fn recordVisit() -> Result {
+    plan = "[[\"HINCRBY\",\"visits\",\"today\",\"1\"],[\"EXPIRE\",\"visits\",\"86400\"]]"
+    return redis.transaction("library", plan)
+}
+```
+
+The [command list](../native/services_redis_data.m) accepts only single-key data operations. Each plan contains 1 to 64 commands. Keys accept 1 to 1024 UTF-8 bytes. Arguments cannot contain embedded NULs. Requests and replies are each limited to 1 MiB. The reply parser accepts up to 4096 elements including nested arrays. Keep full-collection reads small.
+
+Vela validates every command before sending. The host writes the batch before reading data replies. Authentication happens first. Cluster connections also use a read-only `EXISTS` probe to locate the slot. A moving slot can reject the batch before dispatch. After dispatch, command errors, oversized replies and connection failures can leave some writes applied, even inside a transaction. The client never automatically replays a dispatched batch. Check application state before retrying. The [integration tests](../test_redis_data.py) cover these cases with isolated Redis and TLS fixtures.
+
 ### Stale while revalidate, request memos and counters
 
-[`cache`](../starter/cache.vel) adds three local SQLite helpers. Its tables are created on first use and are separate from `services.put`. `cache:clear` empties local entries, refresh leases and cache counters. Coordination counters and locks are independent. Keys are 1 to 1024 bytes. Fresh windows range from one second to 365 days, and stale windows from zero to 365 days.
+[`cache`](../starter/cache.vel) supplies stale reads, request memos and signed counters. By default SQLite creates cache tables on first use. With `VELA_QUEUE_DRIVER=redis`, entries and counters are shared across hosts in the same namespace and queue. Reinstall the queue functions with `queue:install` when upgrading. Existing SQLite entries stay local. `cache:clear` empties only the local tables. Use `cache.forget` and `cache.resetCounter` for individual shared keys.
 
-`cache.flexible` uses the SQLite queue so the refresh handler can access the same local cache. It returns a fresh hit at once. A stale hit is also returned at once, and the reader that claims the refresh lease queues the handler you name with `services.unique`, keyed by the lease token. Concurrent stale readers queue one job. Vela never starts a background task by itself. The handler must be one your job runner already dispatches, and it calls `cache.revalidate`. On a miss or after the stale window, `load` runs in the current request and the first insert wins, as with `remember`.
+Keys are 1 to 1024 bytes. Redis values accept up to 1 MiB of text without embedded NULs. Fresh windows range from one second to 365 days, and stale windows from zero to 365 days. The entries are separate from `services.put` and `services.redisPut`. Coordination counters and locks are independent.
+
+`cache.flexible` works with SQLite and Redis. Fresh and stale hits return immediately. The first stale reader claims a refresh lease and queues one job. With Redis, a single function claims the lease and enqueues the handler on the same cluster slot. Run `queue:work` on a host that can load the source data. The handler must be one your job runner already dispatches, and it calls `cache.revalidate`. On a miss or after the stale window, `load` runs in the current request and the first insert wins, as with `remember`.
 
 ```vela
 fn report(database: string) -> Result {
@@ -279,7 +374,7 @@ if name == "cacheRefresh" {
 }
 ```
 
-`revalidate` stores only while its lease is current. It returns `false` if the lease or stale window has expired, another writer stored a value or a newer reader claimed the entry. A failed load keeps the lease, so a queue retry can still store. The value stays stale until then, and the lease lapses after 300 seconds so that another reader can queue a new attempt. If queueing fails, `flexible` releases the lease and returns that error.
+`revalidate` stores only while its lease is current. It returns `false` if the lease or stale window has expired, another writer stored a value or a newer reader claimed the entry. A failed load keeps the lease, so a queue retry can still store. The value stays stale until then, and the lease lapses after 300 seconds so that another reader can queue a new attempt. A failed local enqueue releases the lease. A lost Redis reply may follow a successful enqueue, so check the queue before attempting manual recovery.
 
 Without a queue, use `cache.lookup(database, key, leaseSeconds)` directly. It returns an `Entry` with `value`, `fresh` and `lease`, or `cache miss`. Exactly one concurrent reader of a stale entry receives a non-empty lease. That caller computes the value and calls `cache.refresh(database, key, lease, value, fresh, stale)`, or `cache.release` to give the lease up. Other readers serve the stale value. `cache.store` writes unconditionally and clears any lease. `cache.forget` removes an entry.
 
@@ -592,6 +687,23 @@ For human review across requests, call `agent.turn(model, historyJson, allowed)`
 
 To register an application tool, edit `aiTools.parameters`, `aiTools.description` and `aiTools.invoke`. Keep authorization and argument limits inside the handler too. Select allowed names in application code. The upstream model must support Chat Completions function calls and strict JSON schemas.
 
+### Agent steps and delegation
+
+[agentSteps.vel](../starter/agentSteps.vel) gives a parent agent a bounded set of callable sub-agents. Define them in application code. Each one needs a name, description, model, instructions, tool allowlist and round limit. The caller must explicitly allow the sub-agent name.
+
+```vela
+import agentSteps
+
+fn answer(question: string, catalog: string) -> Result {
+    team = "[{\"name\":\"researcher\",\"description\":\"Look up a product.\"," +
+        "\"model\":\"demo-small\",\"instructions\":\"Use only the catalog.\"," +
+        "\"tools\":[\"catalog_lookup\"],\"rounds\":2}]"
+    return agentSteps.ask("demo", question, "[\"researcher\"]", catalog, team, agentSteps.defaults())
+}
+```
+
+Replace the example model names with configured models. The defaults allow four tool-bearing turns, 16 steps across the whole run, one level of delegation, 32 messages and 128 KiB of history per turn. The runner prunes older turns to fit the budget. `agentSteps.run` accepts a progress callback and a pre-call check that can reject a specific tool or its arguments. The [agent tests](../test_agent_steps.py) exercise the callbacks and limits without contacting a model provider.
+
 ### Images, speech and transcription
 
 [media.vel](../starter/media.vel) calls OpenAI [image generation](https://platform.openai.com/docs/api-reference/images/create), [speech](https://platform.openai.com/docs/api-reference/audio/createSpeech) and [transcription](https://platform.openai.com/docs/api-reference/audio/createTranscription) through the `openai` profile: `VELA_AI_BASE` (for example `https://api.openai.com/v1`), `VELA_AI_KEY` and optional `VELA_AI_CA`. Only these calls reach `/images/generations`, `/audio/speech` and `/audio/transcriptions`, and `httpClient.clientRequest` with the `ai` profile cannot. The same native client verifies TLS, refuses redirects and sends the key only as a bearer token to that base. Binary data crosses into Vela as standard padded base64 without line breaks.
@@ -618,6 +730,20 @@ Options are checked before any request. Model IDs use 1–128 ASCII letters, dig
 - **Transcription.** `format` is one of `flac`, `m4a`, `mp3`, `mp4`, `mpeg`, `mpga`, `ogg`, `wav` or `webm`. `audio` holds up to 16 MiB once decoded. Non-canonical base64, whitespace or an empty file fails before the request. The provider receives a multipart upload named `audio.FORMAT` with a random boundary. The upload carries `model`, any options that are set and `response_format=json`. It never receives an application path or a user-supplied file name. The call returns the `text` field.
 
 Each media call has a 120-second limit. A shorter worker or request deadline still applies. Speech requires an audio or `application/octet-stream` content type. Transcripts containing a NUL character fail validation. Requests carry up to 16 MiB of audio plus form fields, and responses are limited to 16 MiB. That includes the base64 encoding of a generated image, so choose `jpeg` or `webp` with large or high-quality images. A non-2xx reply fails with `HTTP status N` and never echoes the provider's error body, which can repeat input. Treat generated media and transcripts as untrusted. Store or serve them with the returned MIME type. These calls are synchronous, so long work belongs in a job with a suitable timeout.
+
+### ElevenLabs speech and transcription
+
+For [speech synthesis](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) and [transcription](https://elevenlabs.io/docs/api-reference/speech-to-text/convert), configure `VELA_ELEVENLABS_KEY`. The adapter uses `https://api.elevenlabs.io` by default. Override `VELA_ELEVENLABS_BASE` for a dedicated HTTPS endpoint and `VELA_ELEVENLABS_CA` for a private certificate authority. These calls use separate credentials from OpenAI.
+
+```vela
+options = media.voiceOptions()
+options.language = "pt"
+voice = "21m00Tcm4TlvDq8ikWAM"
+audio = media.elevenlabsSpeechWith("eleven_multilingual_v2", "Olá", voice, options)?
+transcript = media.elevenlabsTranscribe("scribe_v1", "mp3", audio.base64)?
+```
+
+The [media API](../starter/media.vel) validates voice options, upload formats and size limits. [Integration tests](../test_elevenlabs.py) cover the wire format, headers and error responses with a private TLS server. Check voice permissions, available models and account limits with your provider before deployment.
 
 ## Test doubles
 

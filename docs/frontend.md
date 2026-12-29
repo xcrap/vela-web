@@ -144,7 +144,9 @@ Each catalog tries an exact count, the locale's category, then `other` before mo
 
 ### Plural rules
 
-`i18n.category(locale, count)` follows the CLDR rules for whole numbers. Use lowercase language codes. Fractional counts require separate rules.
+`i18n.category(locale, count)` follows the CLDR rules for whole numbers. Language and region compare without ASCII case, and a script may sit between them, so `PT-br` and `pt-Latn-BR` both follow Brazilian Portuguese. Fractional counts require separate rules.
+
+`i18n.pluralForms(locale)` returns the categories whole numbers reach as a JSON array in CLDR order, such as `["one","few","many"]` for `ru`. `i18n.missingForms(locale, key)?` lists the reached categories without a `key.<form>` entry in the locale's catalog or its parents, which would fall back to `other`. Run it for each supported locale to check a catalog. It never reads the fallback language.
 
 | Languages | Categories |
 | --- | --- |
@@ -165,7 +167,48 @@ Each catalog tries an exact count, the locale's category, then `other` before mo
 
 Other languages use `one` for 1 and `other` for every other count. Plain `pt` follows European Portuguese, where 0 is `other`.
 
-Run `python3 -B -m unittest test_template test_view_filters test_views test_locales` in `packages/vela-web` to check the compiled renderer and catalogs. [Locale tests](../test_locales.py) compare each category with CLDR's published integer samples.
+### Contexts
+
+The same word can need different translations. Write `key@context` beside the plain key.
+
+```json
+{
+  "save": "Save",
+  "save@menu": "Save…",
+  "files@inbox.other": "{{count}} messages"
+}
+```
+
+`i18n.translateIn(locale, "menu", "save")?` and `translateInWithFallback(locale, context, key, "pt")?` read `save@menu`, then `save`, in each catalog before its parent, so a regional or language catalog with only the plain key still wins over a contextual entry in the fallback language. `formatIn` and `formatHtmlIn` add named substitution, `pluralIn` and `pluralTextIn` plurals, and `pluralRangeIn(locale, context, key, low, high, data, html)?` ranges as `key@context.range.<category>`. A plural tries the contextual exact count and category, then the plain ones, and only then the contextual and plain `other`. A context holds up to 64 letters, digits, `-` and `_`. An empty context means none. Plain lookups never read contextual entries.
+
+### Numbers
+
+`i18n.formatNumber(locale, value)` groups a whole number with the CLDR separator: `1,234,567` in `en`, `1.234.567` in `de`, `pt` and `pt-BR`, `1’234’567` in `de-CH`, a narrow no-break space in `fr` and a no-break space in `ru`, `sv`, `pl` or `pt-PT`. `hi` and `en-IN` group as `12,34,567`. `es`, `pl` and `pt-PT` group only from five digits, and `es-MX`, `es-US` and `es-419` use the English marks. `i18n.formatDecimal(locale, value, places)?` treats `value` as fixed point, so `123456` with 2 places is `1.234,56` in `de`. It never rounds and accepts up to 19 places. Only Latin digits are written, and unlisted languages use the English marks. The counts given to plural messages stay unformatted, so pass a formatted copy under another field name to display one.
+
+Run `python3 -B -m unittest test_template test_view_filters test_views test_locales test_locale_rules` in `packages/vela-web` to check the compiled renderer and catalogs. [Locale tests](../test_locales.py) compare each category with CLDR's published integer samples. [Locale rule tests](../test_locale_rules.py) cover plural forms, contexts and number formatting.
+
+## Live props
+
+Subscribe a top-level prop to a same-origin WebSocket path in the page handler. The route at that path must authorize the user before joining a channel.
+
+```vela
+inertia.live("stats", "/ws/board")?
+inertia.liveThrottle("stats", 500)?
+```
+
+Run `inertia.liveReload("board", "stats")?` after a change to request a partial reload. For a small value that every authorized subscriber can see, use `inertia.liveUpdate("board", "stats", document)?`. The document must be JSON.
+
+New React, Vue and Svelte starters include [live-props.mjs](../frontend/live-props.mjs) in `resources`. Initialize it once in the browser entry point with the router from the matching Inertia adapter.
+
+```js
+import { router } from "@inertiajs/vue3"
+import { startLiveProps } from "./live-props.mjs"
+
+const live = startLiveProps({ router })
+if (import.meta.hot) import.meta.hot.dispose(() => live.dispose())
+```
+
+The client opens one socket per declared path. It follows page navigation, ignores updates for undeclared props and merges updates during the throttle window. Call `live.dispose()` when unmounting the application.
 
 ## Reproduce the browser checks
 

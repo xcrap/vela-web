@@ -20,6 +20,14 @@ See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable g
 
 Run `./vela web migrate APP` before restarting web and queue workers. Applications that use Redis queues also need `./vela web queue:install APP` to update the shared functions. Existing projects keep their own Vela modules. Review the [upgrade plan](docs/tooling.md) and bring in any modules you want to use, including new imports. The [support table](docs/coverage.md) links to the regression tests and lists service limits.
 
+## Work with the framework
+
+- [Read two independent queries concurrently](docs/database.md#database-futures) or [update a target from a filtered source](docs/database.md#update-from-another-table).
+- [Validate a form before submission](docs/http.md#nested-forms-and-live-validation), [stream a JSON array](docs/http.md#stream-a-json-array) and [refresh a live prop](docs/frontend.md#live-props).
+- [Schedule a calendar job](docs/services.md#calendar-jobs), [recover a dead-letter queue](docs/services.md#recovering-failed-sqs-jobs) and [forward stored spans](docs/logging.md#durable-trace-outbox).
+- [Rank vector search results](docs/database.md#rank-stored-embeddings), [group Redis commands](docs/services.md#redis-data-structures) or [repeat an isolated command](docs/development.md#run-a-recurring-command).
+- [Publish an immutable provider version](docs/registry.md#publish-a-registry) or [delegate a bounded AI task](docs/services.md#agent-steps-and-delegation).
+
 ## Choose the application
 
 | Project | Command | Supported host |

@@ -44,6 +44,8 @@ Open the HTML file locally to search operations and expand request and response 
 
 Use `package:index CATALOG -o DIRECTORY` to [publish a static HTTPS catalog](providers.md#publish-an-https-catalog). Search with `package:search URL --sha256 DIGEST`. Use [`--token-env NAME` for private catalogs and `--cache DIR --offline`](providers.md#private-catalogs-and-offline-installs) to reuse verified downloads. The [install walkthrough](registry.md) covers selecting a provider, verifying its lock offline, testing imported Vela code and restoring a missing module. Use `package:update APP URL --sha256 DIGEST` to preview a new snapshot before applying it.
 
+To extend an existing catalog, run `./vela web package:publish CATALOG --registry DIRECTORY`. The [registry publisher](registry.md#publish-a-registry) preserves published versions and writes a new pinned index for a static HTTPS server.
+
 ## Generate a typed service
 
 ```sh
@@ -101,13 +103,15 @@ The [suite runner](testing.md#source-coverage) accepts `--source-coverage OUT`, 
 
 | Task | Commands and guides |
 | --- | --- |
-| Application | [`package:new`, `package:add`, `package:discover`, `package:list` and `call`](development.md) |
+| Application | [`package:new`, `package:add`, `package:discover`, `package:list` and `call`](development.md), [`tick:work`](development.md#run-a-recurring-command) |
 | Data | [`db:make`, `db:plan`, `db:migrate`, `db:status`, `db:rollback` and `db:seed`](database.md#migrations-and-seeds) |
 | Workers | [`queue:push`, `queue:work`, `queue:cancel` and `queue:retry`](services.md#start-a-worker) |
 | Batches | [`batch:start`, `batch:add`, `batch:after`, `batch:status`, `batch:retry` and `batch:cancel`](services.md#job-batches-and-chains) |
 | Schedules | [`schedule:add`, `schedule:at`, `schedule:list`, `schedule:run` and `schedule:work`](services.md#calendar-jobs) |
 | Workflows | [`workflow:start`, `workflow:resume` and `workflow:status`](services.md#durable-workflows) |
 | Packages | [`package:verify`, `package:restore` and `package:update`](providers.md) |
+| SQS | [Bulk submission](services.md#sending-several-sqs-jobs) with `queue:push-many` and [dead-letter recovery](services.md#recovering-failed-sqs-jobs) with `queue:redrive`, `queue:redrive-status` and `queue:redrive-cancel` |
+| Traces | [`traces:status`, `traces:forward` and `traces:replay`](logging.md#durable-trace-outbox) |
 | SQLite recovery | [`db:snapshot`, `db:verify` and `db:restore`](snapshots.md) |
 | Release selection | [`deploy:switch` and `deploy:rollback`](deployment.md#switch-between-running-releases) |
 | Linux ARM64 | [`deploy:plan` for portable and concurrent apps](../PORTABLE.md#gnulinux-arm64-deployment-plan) |

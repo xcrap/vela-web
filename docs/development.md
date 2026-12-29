@@ -70,6 +70,21 @@ results = tasks.join(first, second, 1500)?
 
 `tasks.run(task, milliseconds)` returns a JSON result with `status`, `stdout`, `stderr` and `timeout`. Check the exit status even when the call succeeds. `join` preserves input order. `taskBatch` accepts a JSON array with one to four entries. Timeouts are capped at 30 seconds and by the handler's remaining budget. Combined UTF-8 output is bounded at 64 KiB per process. Production job stderr is suppressed. Job tasks require an active HTTP request. Keep durable work in [queues and workflows](services.md).
 
+### Run a recurring command
+
+Use `tick:work` to run a command periodically on one machine. Put the application logic in [commands.vel](../starter/commands.vel). Test it once with `call`. The following example prints the two notes in a seeded notebook on each run.
+
+```sh
+./vela web call "$app" notes:list
+./vela web tick:work "$app" notes:list --interval-ms 1000 --immediate --max-runs 3
+```
+
+The supervisor launches a fresh process for each invocation, waits for it to finish, then starts the interval. Use `--immediate` to skip the initial delay. Set `--jitter-ms` to add a random delay of up to that many milliseconds to each interval. The interval accepts 10 milliseconds through one day. Jitter cannot exceed the interval.
+
+The default deadline is 30 seconds. Set `--timeout-ms` from 1 to 3,600,000. A deadline stops the command's process group. A timeout, fatal exit or returned error is reported to stderr and later ticks continue. A finite run exits nonzero if any command failed. Without `--max-runs`, the supervisor runs until interrupted. SIGINT and SIGTERM allow an active command to finish within its deadline. Add `--on-shutdown` for one final invocation after either signal.
+
+Pass `--input FILE` for a fixed input or `--storage DIRECTORY` for shared application state. The same command works from a detached release with `./web tick:work notes:list --interval-ms 60000 --storage "$storage"`. Separate supervisors run independently. Use the [shared scheduler](services.md#calendar-jobs) for jobs coordinated across machines.
+
 ### Release the handler while waiting
 
 Import `tasks` and return a deferred response from an authenticated handler after validating the input. This example calls the starter's local `welcome` job. It returns a message without sending it.
@@ -138,6 +153,10 @@ if name == "report" {
 | `futures.map(a, inputs, mut output, 4, 1500)?` | Pass up to 64 strings with 1–16 concurrent jobs. Append the results in order only when the entire batch succeeds. |
 
 The last argument gives the whole operation 1–30,000 milliseconds. The original handler deadline still applies. These calls require a `tasks.respond` handler. A provider cannot start another group. A timeout or a lost client can stop unfinished work, but any committed changes remain. See the [provider and crash tests](../test_futures.py).
+
+### Wait for database results
+
+A handler can start several independent reads with [database futures](database.md#database-futures). Use `db.next` to take the first result or `db.both` to collect two in order. A handler waiting for data still occupies its isolated process. Use `tasks.respond` to release the request worker while the handler runs. The [reactor adapter](database.md#use-the-vela-reactor) also supports one-shot socket readiness in compatible Vela 0.8 development builds.
 
 ### Cancel an active handler
 

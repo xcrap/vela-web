@@ -63,4 +63,29 @@ If the installed module goes missing, recover the original bundle from the local
 ./vela web package:verify "$app"
 ```
 
-If the object is missing from the cache, remove `--offline` to fetch it again. See [private catalogs and offline installs](providers.md#private-catalogs-and-offline-installs) for cache handling and [publishing an HTTPS catalog](providers.md#publish-an-https-catalog) for the upload order, trusted origins, private certificate authorities and version updates.
+If the object is missing from the cache, remove `--offline` to fetch it again.
+
+## Publish a registry
+
+`package:publish` creates or extends a local registry directory. Afterwards, copy the directory to any static HTTPS host.
+
+```sh
+./vela web package:publish packages --registry .build/registry
+```
+
+The source is a single provider folder or a folder of provider folders, as with `package:index`. On each run the command adds only the versions that are new and prints the SHA-256 of the new `index.json`. The registry holds these files:
+
+- `<sha256>.json` holds one package archive, containing its manifest and text files.
+- `index-<sha256>.json` holds one release catalog. Pin its URL to keep an install on that exact release.
+- `index.json` is the newest catalog. `index.sha256` holds its digest in `shasum -c` format.
+- `releases.json` lists each release and the versions it added.
+
+Archives and release catalogs are written once and never replaced. If you publish a version again with the same content, nothing changes. If the content differs, the command stops without writing anything. Give the change a new version. Before writing, the command checks that each referenced archive still matches its digest. It also refuses to continue if `index.json` was changed by hand or is a link. The newest files move into place only after the archives they reference are complete. A lock prevents two publishes from running at once on the same directory. To add version history to a directory built by `package:index`, run `package:publish` on it.
+
+The [catalog limits](providers.md#publish-an-https-catalog) apply across releases. Existing and new archives together may total up to 32 MiB. Publishing an unchanged version counts its archive once.
+
+If publication stops after replacing `index.json`, run `package:publish` again. The publisher checks the immutable catalogs and their recorded additions, then completes the interrupted release before appending any new versions. The initial `package:index` catalog also gets its own history entry when adopted. If an older catalog is missing or its bytes changed, restore it from a trusted copy before continuing.
+
+Upload new archives and release catalogs first, then `index.json`, `index.sha256` and `releases.json`. Never delete published files, because existing locks still refer to them.
+
+See [private catalogs and offline installs](providers.md#private-catalogs-and-offline-installs) for cache handling and [publishing an HTTPS catalog](providers.md#publish-an-https-catalog) for the upload order, trusted origins, private certificate authorities and version updates.

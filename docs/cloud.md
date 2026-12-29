@@ -44,6 +44,47 @@ fn readReport(ownerId: string) -> web.Response {
 
 Except for `download`, these operations return a Vela `Result`. Propagate errors using `?` or inspect `.ok`. The module has no public URL, ACL, bucket management or credential refresh API.
 
+## Ranges, streaming, copies and listings
+
+| Call | Successful result |
+| --- | --- |
+| `fetchRange(key, offset, mut buffer)` | Number of bytes copied from `offset`, as text. The buffer holds 1 byte to 8 MiB. Fewer bytes means the object ended. |
+| `stream(key)`, `streamRange(key, offset, length)` | A 200 streamed binary attachment, 404 for a missing object, 422 for a range past the end or 502 for other failures |
+| `copyFile(from, to)` | The destination key after S3 confirms the copy |
+| `moveFile(from, to)` | The destination key after the copy and the source deletion |
+| `list(prefix, token, limit)`, `listAll(prefix, token, limit)` | One page of JSON with `files`, `directories` and `next` |
+
+`fetchRange` sends a signed [`Range`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) header. A 206 response must start at the requested byte and its `Content-Range` must agree with the body size. A short response is accepted only if the total confirms that the last byte reached the end of the object. If the total is unknown, the provider must supply the entire requested interval.
+
+The adapter accepts a whole-object 200 response at offset zero when the object fits the buffer. An offset at or past the end fails with `Range not satisfiable`, including for an empty object. An error document can be larger than the requested range. The adapter discards up to 64 KiB of error data without copying it into the buffer. A failed transfer after a successful status can leave partial bytes, so use the buffer only after success.
+
+`stream` relays a signed GET to the response in pieces of at most 64 KiB without buffering the object. It sends nothing until S3 returns a framed 200 or 206 body, so a missing object still produces a 404. A HEAD request makes one S3 HEAD instead. For `streamRange` the adapter checks the offset against the reported object size, returning 422 if the requested start is at or past the end. After the first piece is sent, a truncated or failed transfer closes the response without the final chunk. The ordinary [worker deadline](deployment.md#worker-lifecycle) and the 30-second transfer limit apply. `streamRange` sends `length` bytes from `offset`, or fewer at the end of the object, with HTTP status 200.
+
+`copyFile` uses [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) inside the configured bucket, so the bytes never pass through the app. S3 limits a single copy to 5 GB. The adapter checks the `CopyObjectResult` document because S3 can report a failed copy after HTTP 200. Like `put`, a copy replaces an existing destination. `moveFile` is a copy followed by a delete and is not atomic. If the delete fails, it returns `Copied without deleting the source` and both objects remain.
+
+Listings use [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html). `list` stops at the next `/` and reports those names under `directories`. `listAll` returns every key under the prefix across one or more pages. Pass an empty prefix to list the bucket root, or supply a valid key optionally ending with `/`. Request 1 to 1,000 names per page. A page may be empty. Files and directories count together toward the requested limit and must match `KeyCount` if supplied. Responses are limited to 2 MiB.
+
+Each entry in `files` has `key` and `size`, plus `etag` and `last_modified` in Unix seconds when the provider sends them. Pass `""` as the first token and then each page's opaque `next` value until it is `""`.
+
+```vela
+import cloud
+import json
+
+fn printReports(owner: string) -> Result {
+    token = ""
+    more = true
+    while more {
+        page = cloud.listAll("reports/" + owner + "/", token, 1000)?
+        print(page)
+        token = json.getString(page, "next")?
+        more = token != ""
+    }
+    return success("")
+}
+```
+
+Each page must name the configured bucket and echo the requested prefix. An echoed delimiter or token must match the request. Its keys must start with the prefix and appear in strictly ascending UTF-8 byte order. A truncated page needs a new continuation token. A page that breaks these rules fails with `Inconsistent object listing`, and a page that is not a flat `ListBucketResult` fails with `Invalid object listing`. The adapter checks each page on its own. Another writer can add or remove keys between pages. Listings may return keys written by other tools that the other calls reject.
+
 ## Metadata and temporary URLs
 
 `cloud.metadata(key)` makes one signed [HEAD request](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html). The returned JSON contains the object `size` in bytes. When the provider includes them, it also contains `content_type` without parameters, `last_modified` as Unix seconds and the opaque `etag`. The convenience calls `cloud.size(key)`, `cloud.mimeType(key)` and `cloud.lastModified(key)` each make their own request and return the selected value as text. A missing attribute causes that call to fail.
@@ -103,7 +144,7 @@ For longer transfers, persist each receipt after uploading the part. Keep the ID
 
 S3 may take longer than the adapter deadline to finalize an upload. A timeout can leave the outcome unknown. Check the provider before retrying or canceling. For abandoned uploads, stop sending parts and [abort the upload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html). Configure a bucket lifecycle rule to clean up incomplete uploads if the job is interrupted. The module does not automatically retry transfers or list previously uploaded parts.
 
-`cloud.exists` and `cloud.delete` work with completed large objects. `cloud.get`, `cloud.fetch` and `cloud.download` retain the 2 MiB read limit. For larger files, stage the object privately before serving it.
+`cloud.exists` and `cloud.delete` work with completed large objects. `cloud.get`, `cloud.fetch` and `cloud.download` retain the 2 MiB read limit. For larger files, use `cloud.fetchRange` or `cloud.stream`, or stage the object privately before serving it.
 
 ## Download large objects to private storage
 
@@ -162,5 +203,7 @@ Run `python3 packages/vela-web/test_disk.py -v` for [local disk tests](../test_d
 Run `python3 packages/vela-web/test_cloud.py -v` from the repository root. The test starts an isolated loopback endpoint with synthetic credentials and checks signed methods and query strings, part contents, completion XML, cancellation, provider failures, redirect refusal and size limits. It requires no cloud account.
 
 Run `python3 packages/vela-web/test_cloud_stream.py -v` for [streaming storage tests](../test_cloud_stream.py). The local TLS fixture exercises a binary transfer over 2 MiB, missing and truncated objects, certificate validation, concurrent imports, symlink rejection and recovery after killing a downloading process.
+
+Run `python3 packages/vela-web/test_cloud_listing.py -v` for [listing, copy and range tests](../test_cloud_listing.py). A local TLS fixture implements paginated ListObjectsV2 with opaque tokens, CopyObject and ranged GET. The tests walk tree and delimiter listings page by page and reject unsorted, out-of-prefix, looping, tokenless, wrong-bucket, error and DTD pages. They also check copy and move failures, short and ignored ranges, and streamed responses in pieces of at most 64 KiB, including a missing object, a truncated transfer and HEAD.
 
 Run `python3 packages/vela-web/test_cloud_urls.py -v` for [metadata and temporary link tests](../test_cloud_urls.py). The tests recalculate GET and PUT signatures from the emitted URLs, check optional session credentials and request metadata for an object larger than 4 GiB.
