@@ -94,6 +94,76 @@ fn chunks(books: orm.Query) -> Result {
     return orm.pluck(scope, "id")
 }
 
+fn rejectRow(path: string, row: string) -> Result<bool> {
+    return failure("Cancel row")
+}
+
+fn visitBook(path: string, row: string) -> Result<bool> {
+    id = json.get(row, "id")?
+    print(id)
+    if id == "4" { orm.insert(path, "books", "{\"id\":14}")? }
+    book = orm.where(orm.table(path, "books"), "id", id)
+    orm.update(book, "{\"author_id\":2}")?
+    return success(true)
+}
+
+fn lazyBooks(books: orm.Query) -> Result {
+    scope = orm.whereNull(books, "author_id")
+    before = orm.queryCount()
+    stopped = ormAsync.lazyById(scope, 2, fn[](path, row) {
+        if json.get(row, "id")? != "4" { return failure("Read beyond stop") }
+        return success(false)
+    }, 5000)?
+    if stopped != "1" || orm.queryCount() != before + 2 || db.pending() != 0 {
+        return failure("Prefetched a page after stop")
+    }
+    sibling = ormAsync.count(scope, 5000)?
+    cancelled = ormAsync.lazyByIdDesc(scope, 1, rejectRow, 5000)
+    if cancelled.ok || cancelled.error != "Cancel row" || db.pending() != 1 || db.await(sibling)? != "3" {
+        return failure("Failed to isolate cancelled scan")
+    }
+    empty = orm.where(scope, "id", "6")
+    if ormAsync.lazyById(empty, 1, rejectRow, 5000)? != "0" { return failure("Visited empty page") }
+    expired = ormAsync.lazyById(scope, 2, fn[](path, row) {
+        // Even if both queries finish in one tick, the visitor exceeds the budget.
+        until = db.dbClock() + 2
+        while db.dbClock() < until {}
+        return success(false)
+    }, 1)
+    if expired.ok || expired.error != "Database deadline expired" || db.pending() != 0 {
+        return failure("Late stop or leaked ticket")
+    }
+    reverse = ormAsync.lazyByIdDesc(scope, 2, fn[](path, row) {
+        print(json.get(row, "id")?)
+        return success(true)
+    }, 5000)?
+    if reverse != "3" { return failure("Missing descending rows") }
+    if ormAsync.lazyById(scope, 2, visitBook, 5000)? != "3" { return failure("Scan left original range") }
+    return orm.pluck(scope, "id")
+}
+
+fn lazyAuthors(authors: orm.Query, relation: orm.Relation) -> Result {
+    before = orm.queryCount()
+    wide = ormAsync.eagerLazyByIdDesc(authors, relation, 129, rejectRow, 5000)
+    if wide.ok || orm.queryCount() != before { return failure("Oversized eager page") }
+    expected = "12"
+    count = ormAsync.eagerLazyById(authors, relation, 2, fn[expected](path, row) {
+        book = json.at(json.raw(row, "books")?, 0)?
+        id = json.get(row, "id")?
+        if json.get(book, "author_id")? != id { return failure("Wrong owner") }
+        if id == "1" && json.get(book, "id")? != expected { return failure("Wrong child") }
+        return success(true)
+    }, 5000)?
+    if count != "2" || orm.queryCount() != before + 3 { return failure("Expected one eager page") }
+    missing = orm.children("missing_books", "author_id")
+    broken = ormAsync.eagerLazyById(authors, missing, 1, rejectRow, 5000)
+    if broken.ok || broken.error == "Cancel row" || db.pending() != 0 { return failure("Partial eager row") }
+    return ormAsync.eagerLazyByIdDesc(authors, relation, 1, fn[](path, row) {
+        if json.get(row, "id")? != "2" { return failure("Read beyond first eager row") }
+        return success(false)
+    }, 5000)
+}
+
 fn main() {
     path = arg(1)
     orm.schema(path, "CREATE TABLE authors (id INTEGER PRIMARY KEY, label VARCHAR(100), score INTEGER)")?
@@ -145,6 +215,8 @@ fn main() {
     numbered(ordered, relation)?
     withBooks(authors, relation)?
     print(chunks(books)?)
+    print(lazyAuthors(authors, relation)?)
+    print(lazyBooks(books)?)
     print(db.pending())
 }
 '''
@@ -216,4 +288,6 @@ class AsyncModels(unittest.TestCase):
         self.assertEqual(rows[18:20], [2, 1])
         self.assertEqual([[book["id"] for book in batch] for batch in rows[20:25]],
                          [[9, 7], [4], [4], [7], [9]])
-        self.assertEqual(rows[25:], [[12], 0])
+        self.assertEqual(rows[25:27], [[12], 1])
+        self.assertEqual(rows[27:33], [9, 7, 4, 4, 7, 9])
+        self.assertEqual(rows[33:], [[14], 0])

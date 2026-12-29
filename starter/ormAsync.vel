@@ -236,10 +236,18 @@ fn cursor(query: orm.Query, token: string, size: u64, ms: u64) -> Result<db.Futu
     return execute(next, "cursor", token, ms)
 }
 
-// A scan drives one model ticket at a time. Consume it before invoking the
-// visitor so a failed callback cannot strand a prefetched page.
-fn chunks(query: orm.Query, size: u64, descending: bool, visit: scoped fn(string, string) -> Result, ms: u64,
-    fetch: scoped fn(orm.Query, string, u64, u64) -> Result<db.Future>) -> Result {
+struct IdRange {
+    boundary: string
+    deadline: u64
+}
+
+struct ScanPage {
+    rows: string
+    next: string
+}
+
+// Keep one deadline and the original high or low ID across all pages.
+fn scanRange(query: orm.Query, size: u64, descending: bool, ms: u64) -> Result<IdRange> {
     if size == 0 || size > 1000 { return failure("Expected a chunk size from 1 to 1000") }
     if query.ordering != "" || query.number != 0 || query.size != 0 {
         return failure("Expected an unordered, unpaged query for chunkById")
@@ -254,30 +262,48 @@ fn chunks(query: orm.Query, size: u64, descending: bool, visit: scoped fn(string
     }
     limit = db.await(execute(query, op, "id", ms)?)?
     if db.dbClock() >= end { return failure("Database deadline expired") }
-    if limit == "null" { return success("0") }
+    if limit == "null" { return success(IdRange("", end)) }
     number = scan.integer(limit, 0)
     if number.end != limit.len || text(number.value) != limit {
         return failure("chunkById requires signed integer IDs")
     }
-    bounded = orm.orderBy(orm.whereCompare(query, "id", comparison, limit), "id", descending)
+    return success(IdRange(orm.compare("id", comparison, limit), end))
+}
+
+// Consume the ticket before calling a visitor. There is no prefetched page
+// to cancel on an early stop, a failed callback or an expired deadline.
+fn scanPage(query: orm.Query, token: string, size: u64, deadline: u64,
+    fetch: scoped fn(orm.Query, string, u64, u64) -> Result<db.Future>) -> Result<ScanPage> {
+    now = db.dbClock()
+    if now >= deadline { return failure("Database deadline expired") }
+    page = db.await(fetch(query, token, size, deadline - now)?)?
+    rows = json.raw(page, "data")?
+    if rows.len < 2 || rows[0] != '[' { return failure("Expected a model page") }
+    next = ""
+    if json.raw(page, "next_cursor")? != "null" { next = json.getString(page, "next_cursor")? }
+    if db.dbClock() >= deadline { return failure("Database deadline expired") }
+    return success(ScanPage(rows, next))
+}
+
+fn chunks(query: orm.Query, size: u64, descending: bool, visit: scoped fn(string, string) -> Result, ms: u64,
+    fetch: scoped fn(orm.Query, string, u64, u64) -> Result<db.Future>) -> Result {
+    bounds = scanRange(query, size, descending, ms)?
+    if bounds.boundary == "" { return success("0") }
+    bounded = orm.orderBy(orm.filter(query, bounds.boundary), "id", descending)
     token = ""
     batches = 0
     more = true
     while more {
-        now = db.dbClock()
-        if now >= end { return failure("Database deadline expired") }
-        page = db.await(fetch(bounded, token, size, end - now)?)?
-        rows = json.raw(page, "data")?
-        firstRow = json.at(rows, 0)
-        if db.dbClock() >= end { return failure("Database deadline expired") }
-        if firstRow.ok {
+        page = scanPage(bounded, token, size, bounds.deadline, fetch)?
+        rows = page.rows
+        if rows[json.skip(rows, 1)] != ']' {
             visit(query.database, rows)?
             batches = batches + 1
         }
-        more = json.raw(page, "next_cursor")? != "null"
-        if more { token = json.getString(page, "next_cursor")? }
+        token = page.next
+        more = token != ""
     }
-    if db.dbClock() >= end { return failure("Database deadline expired") }
+    if db.dbClock() >= bounds.deadline { return failure("Database deadline expired") }
     return success(text(batches))
 }
 
@@ -307,6 +333,67 @@ fn eagerChunkById(query: orm.Query, relation: orm.Relation, size: u64,
 fn eagerChunkByIdDesc(query: orm.Query, relation: orm.Relation, size: u64,
     visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
     return eagerChunks(query, relation, size, true, visit, ms)
+}
+
+// Traverse the validated JSON array once. Repeated json.at calls would scan
+// the entire page for every row, including rows past the visitor's stop.
+fn lazyRows(query: orm.Query, size: u64, descending: bool, visit: scoped fn(string, string) -> Result<bool>,
+    ms: u64, fetch: scoped fn(orm.Query, string, u64, u64) -> Result<db.Future>) -> Result {
+    bounds = scanRange(query, size, descending, ms)?
+    if bounds.boundary == "" { return success("0") }
+    bounded = orm.orderBy(orm.filter(query, bounds.boundary), "id", descending)
+    token = ""
+    visited = 0
+    more = true
+    while more {
+        page = scanPage(bounded, token, size, bounds.deadline, fetch)?
+        rows = page.rows
+        pos = json.skip(rows, 1)
+        while pos < rows.len && rows[pos] != ']' {
+            end = json.next(rows, pos)
+            if end == 0 || rows[pos] != '{' { return failure("Expected a model row") }
+            row = slice(rows, pos, end)?
+            if db.dbClock() >= bounds.deadline { return failure("Database deadline expired") }
+            keepGoing = visit(query.database, row)?
+            if db.dbClock() >= bounds.deadline { return failure("Database deadline expired") }
+            visited = visited + 1
+            if !keepGoing { return success(text(visited)) }
+            pos = json.skip(rows, end)
+            if pos < rows.len && rows[pos] == ',' { pos = json.skip(rows, pos + 1) }
+        }
+        token = page.next
+        more = token != ""
+    }
+    return success(text(visited))
+}
+
+// Return success(false) to stop after the current row. The count includes it.
+fn lazyById(query: orm.Query, size: u64, visit: scoped fn(string, string) -> Result<bool>, ms: u64) -> Result {
+    return lazyRows(query, size, false, visit, ms, cursor)
+}
+
+fn lazyByIdDesc(query: orm.Query, size: u64, visit: scoped fn(string, string) -> Result<bool>, ms: u64) -> Result {
+    return lazyRows(query, size, true, visit, ms, cursor)
+}
+
+fn eagerLazyRows(query: orm.Query, relation: orm.Relation, size: u64, descending: bool,
+    visit: scoped fn(string, string) -> Result<bool>, ms: u64) -> Result {
+    if size > 128 { return failure("Eager loading accepts up to 128 parents per page") }
+    name = relation.name
+    definition = relation.definition
+    return lazyRows(query, size, descending, visit, ms, fn[name, definition](bounded, token, limit, remaining) {
+        return eagerCursor(bounded, orm.Relation(name, definition), token, limit, remaining)
+    })
+}
+
+fn eagerLazyById(query: orm.Query, relation: orm.Relation, size: u64,
+    visit: scoped fn(string, string) -> Result<bool>, ms: u64) -> Result {
+    return eagerLazyRows(query, relation, size, false, visit, ms)
+}
+
+fn eagerLazyByIdDesc(query: orm.Query, relation: orm.Relation, size: u64,
+    visit: scoped fn(string, string) -> Result<bool>, ms: u64) -> Result {
+    return eagerLazyRows(query, relation, size, true, visit, ms)
 }
 
 fn include(query: orm.Query, operation: string, fields: string, relation: orm.Relation, ms: u64) -> Result<db.Future> {

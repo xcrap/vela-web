@@ -58,6 +58,22 @@ CUSTOM = r'''
     }
     if name == "custom" {
         op = json.getString(input, "op")?
+        if op == "scan" || op == "scan-crash" || op == "scan-wait" {
+            notes = orm.where(orm.table(database, "notes"), "title", "target")
+            visited = ormAsync.lazyById(notes, 1, fn[op](path, row) {
+                if op == "scan" { return success(false) }
+                orm.begin(path)?
+                target = orm.where(orm.table(path, "notes"), "id", json.get(row, "id")?)
+                orm.update(target, "{\"title\":\"unfinished\"}")?
+                if op == "scan-crash" { fail("private details") }
+                writeFile("scan.started", "1")?
+                readFile("scan")?
+                orm.commit(path)?
+                return success(true)
+            }, 2500)?
+            if db.pending() != 0 { return failure("Leaked a scan ticket") }
+            return success(web.data(200, visited))
+        }
         if op == "model" {
             notes = orm.table(database, "notes")
             id = json.getString(input, "id")?
@@ -189,6 +205,37 @@ class AsyncHandlers(unittest.TestCase):
         note, count = json.loads(self.post("/custom", op="model", id=str(saved[0][0]))[1])
         self.assertEqual((note["id"], note["title"]), (saved[0][0], "saved once"))
         self.assertEqual(count, db.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+
+    def test_scan_visitor_cancellation_and_fatal_exit_release_transaction(self):
+        db = sqlite3.connect(self.db, isolation_level=None, timeout=0)
+        self.addCleanup(db.close)
+        db.execute("INSERT INTO notes(title) VALUES ('target'),('target')")
+        gate, started = self.app / "scan", self.app / "scan.started"
+        os.mkfifo(gate)
+        self.addCleanup(gate.unlink)
+        self.addCleanup(started.unlink, missing_ok=True)
+        ticket = self.ticket()
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.post, "/custom", 409, op="scan-wait", ticket=ticket)
+            deadline = time.monotonic() + 2
+            while not started.exists() and not waiting.done() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(started.exists())
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.post("/cancel", ticket=ticket)[1], "true")
+            waiting.result(timeout=3)
+        db.execute("PRAGMA busy_timeout=2000")
+
+        def verify_recovery():
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notes WHERE title='target'").fetchone()[0], 2)
+            db.rollback()
+            self.assertEqual(json.loads(self.post("/custom", op="scan")[1]), 1)
+
+        verify_recovery()
+        self.post("/custom", 500, op="scan-crash")
+        verify_recovery()
 
     def test_typed_responses(self):
         response, output = self.post("/preview", title="Pico & <script>")
