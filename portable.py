@@ -14,6 +14,7 @@ import portable_plan
 import pool
 import worker
 import snapshots
+from build import compiler_environment
 from migrations import migrate
 from portable_transport import local_server
 
@@ -159,7 +160,7 @@ def main():
                              concurrent=args.concurrent, handler_timeout_ms=args.handler_timeout_ms)
             return
         subprocess.run([ROOT / "vela", "build", os.path.relpath(app / "main.vel"), "-o", program],
-                       stdout=subprocess.DEVNULL, check=True)
+                       env=compiler_environment(), stdout=subprocess.DEVNULL, check=True)
         if args.command in ("api:docs", "api:client"):
             import api_tools
             api_tools.run(args, app, program, portable=True)

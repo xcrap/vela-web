@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from build import ROOT, SCRATCH
+from build import compiler_environment, ROOT, SCRATCH
 from checks import request
 from transport import local_server
 
@@ -100,7 +100,7 @@ class Application(unittest.TestCase):
         self.assertIn("pipeline.serve", main.read_text())
         self.assertIn("HTTP tests passed", self.cli("test", self.app))
         main.write_text(main.read_text().replace("feed.resolve, feed.index", "feed.resolve, controller.index"))
-        check = subprocess.run([self.env["VELA_WEB_COMPILER"], "check", main],
+        check = subprocess.run([self.env["VELA_WEB_COMPILER"], "check", main], env=compiler_environment(),
                                capture_output=True, text=True, timeout=30)
         self.assertNotEqual(check.returncode, 0)
         self.assertIn("controller.index", check.stderr)

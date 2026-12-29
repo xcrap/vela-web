@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from build import ROOT, SCRATCH, compile_app
+from build import compiler_environment, ROOT, SCRATCH, compile_app
 from checks import request
 from cli import scaffold
 import providers
@@ -143,7 +143,8 @@ fn wrongHandler(value: rates.Rates) -> web.Response {
 }
 """)
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
-        result = subprocess.run([compiler, "check", main], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([compiler, "check", main], env=compiler_environment(),
+                                capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("wrongHandler", result.stderr)
 

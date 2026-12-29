@@ -4,6 +4,8 @@ Run the full framework on native GNU/Linux ARM64. The reference host is **Debian
 
 For a smaller notebook without the GNUstep dependencies, see [Portable Web](PORTABLE.md). The [compiler guide](https://github.com/xcrap/vela/blob/main/docs/linux.md) explains the separate Linux cross-build workflow. Build full framework releases on the target operating system. Linux x86-64 and musl are unsupported.
 
+On versions of Vela that default to the self-hosted compiler, Web selects the reference driver for applications with native adapters. For a direct check use `VELA_DRIVER=reference ./vela check path/to/app/main.vel`. An explicit `VELA_DRIVER=self-hosted` still refuses commands outside the standalone compiler subset.
+
 ## Prepare Debian
 
 Install a current Rust compiler as described in the [Vela toolchain guide](https://github.com/xcrap/vela/blob/main/docs/linux.md). From a Vela checkout, check the machine type and install the native build dependencies.

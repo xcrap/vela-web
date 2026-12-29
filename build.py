@@ -16,6 +16,14 @@ SCRATCH = ROOT / ".build"
 CC = ["/usr/bin/clang", "-arch", "arm64", "-O2", "-fobjc-arc", "-Wall"]
 
 
+def compiler_environment():
+    """Web links native adapters, outside the standalone Linux compiler subset."""
+    env = os.environ.copy()
+    if sys.platform == "linux" and env.get("VELA_DRIVER", "default") == "default":
+        env["VELA_DRIVER"] = "reference"
+    return env
+
+
 def include_dir(compiler):
     # A sibling prebuilt driver ships its matching adapter ABI in the same tree.
     binary = Path(compiler).resolve()
@@ -97,7 +105,8 @@ def compile_app(app, program, *, instrumented=False):
         asm = work / "app.s"
         compiler = os.environ.get("VELA_WEB_COMPILER") or ROOT / "vela"
         # Runtime errors repeat this path. Keep the build machine's folders out.
-        subprocess.run([compiler, "asm", os.path.relpath(app / "main.vel"), "-o", asm], check=True)
+        subprocess.run([compiler, "asm", os.path.relpath(app / "main.vel"), "-o", asm],
+                       env=compiler_environment(), check=True)
         # Keep _main callable. Darwin launches the host, which calls _main once
         # per request, or exactly once for a command such as --routes.
         with tempfile.TemporaryDirectory(dir=program.parent) as output:
