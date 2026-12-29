@@ -37,6 +37,12 @@ def add_commands(subparsers):
     push.add_argument("--tries", type=positive, help="attempts for local and Redis jobs (default 3)")
     push.add_argument("--timeout", type=positive, default=30)
     command("queue:push-many", "send up to ten SQS jobs in one request", "plan")
+    command("queue:scheduled", "list delayed SQS submissions on this host")
+    resolve = command("queue:resolve", "reconcile an uncertain delayed SQS submission", "id")
+    choice = resolve.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--accepted", action="store_true", help="remove a confirmed delivery")
+    choice.add_argument("--retry", action="store_true", help="confirm non-delivery and allow a new attempt")
+    command("queue:unschedule", "cancel a pending delayed SQS submission", "id")
     redrive = command("queue:redrive", "move failed SQS jobs from a dedicated dead-letter queue")
     redrive.add_argument("--rate", type=positive, default=10, help="messages per second, up to 500")
     command("queue:redrive-status", "show recent SQS redrive tasks")
@@ -143,7 +149,8 @@ def run(args, app, database, program=None):
     driver = os.getenv("VELA_QUEUE_DRIVER") or "sqlite"
     if driver not in ("sqlite", "redis", "sqs"):
         raise ValueError("Expected VELA_QUEUE_DRIVER=sqlite, redis or sqs")
-    if driver != "sqs" and (cmd == "queue:push-many" or cmd.startswith("queue:redrive")):
+    if driver != "sqs" and (cmd in ("queue:push-many", "queue:scheduled", "queue:resolve", "queue:unschedule") or
+                            cmd.startswith("queue:redrive")):
         raise ValueError("Set VELA_QUEUE_DRIVER=sqs for this command")
     if driver == "sqs" and cmd.startswith("batch:"):
         raise ValueError("Job batches require the SQLite or Redis queue")

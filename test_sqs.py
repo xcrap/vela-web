@@ -1,7 +1,8 @@
 """Loopback SQS protocol and a synthetic clock. No cloud account is used."""
 
 import argparse
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
 from hashlib import sha256
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,7 +40,7 @@ fn main() {
     if op == "send" { print(services.enqueue(arg(2), "receipt", arg(3))?) }
     if op == "later" { print(services.delayed(arg(2), "receipt", arg(3), 15)?) }
     if op == "once" { print(services.unique(arg(2), "receipt", arg(3), "invoice-73")?) }
-    if op == "invalid" { print(services.delayed(arg(2), "receipt", arg(3), 901)?) }
+    if op == "long" { print(services.delayed(arg(2), "receipt", arg(3), 901)?) }
 }
 """
 
@@ -330,9 +331,92 @@ class SQS(unittest.TestCase):
             self.cli("queue:redrive-cancel")
         self.assertEqual(sum(op == "CancelMessageMoveTask" for op, _ in self.backend.actions), 1)
 
+    def adjust(self, assignment):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE _vx_sqs_delays SET " + assignment)
+
+    @patch.dict(os.environ, VELA_SQS_LONG_DELAYS="1")
+    def test_long_delay(self):
+        self.native("long", "private 🌋")
+        self.cli("queue:push", "receipt", "other", "--delay", "3000")
+        rows = json.loads(self.cli("queue:scheduled"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(set(rows[0]), {"name", "due", "claimed", "id"})
+        self.assertIsNone(rows[0]["claimed"])
+        self.assertGreater(rows[1]["due"], rows[0]["due"])
+        self.cli("queue:unschedule", str(rows[1]["id"]))
+        self.cli("queue:work", "--limit", "1")
+        self.assertFalse(self.backend.items)
+        self.adjust("due=0")
+        with patch.dict(os.environ, VELA_SQS_QUEUE_URL=self.url + "-elsewhere"):
+            self.assertEqual(json.loads(self.cli("queue:scheduled")), [])
+            self.cli("queue:work", "--limit", "1")
+            self.assertFalse(self.backend.items)
+        self.cli("queue:work", "--limit", "1")
+        self.assertEqual(json.loads(self.cli("queue:scheduled")), [])
+        self.assertEqual(json.loads(self.backend.items[0]["Body"]), sqs.job("receipt", "private 🌋", 30))
+        self.assertNotIn("DelaySeconds", self.backend.actions[-1][1])
+
+    @patch.dict(os.environ, VELA_SQS_LONG_DELAYS="1")
+    def test_uncertain_long_delay(self):
+        for action in ("--accepted", "--retry"):
+            self.cli("queue:push", "receipt", "later", "--delay", "1000", "--timeout", "45")
+            self.adjust("due=0")
+            self.backend.failure = "SendMessage"
+            with self.assertRaisesRegex(ValueError, "Reconcile"):
+                self.cli("queue:work", "--limit", "1")
+            row, = json.loads(self.cli("queue:scheduled"))
+            self.assertTrue(row["claimed"])
+            key = str(row["id"])
+            with self.assertRaises(ValueError):
+                self.cli("queue:unschedule", key)
+            with self.assertRaises(ValueError):
+                self.cli("queue:resolve", key, action)
+            self.adjust("claimed=unixepoch()-301")
+            self.cli("queue:work", "--limit", "1")
+            self.assertEqual(json.loads(self.cli("queue:scheduled"))[0]["id"], row["id"])
+            self.cli("queue:resolve", key, action)
+            self.backend.failure = None
+            self.cli("queue:work", "--limit", "1")
+            self.assertEqual(json.loads(self.cli("queue:scheduled")), [])
+        self.assertEqual(len(self.backend.items), 1)
+        self.assertEqual(json.loads(self.backend.items[0]["Body"])["timeout"], 45)
+        self.assertEqual(sum(name == "SendMessage" for name, _ in self.backend.actions), 3)
+
+    @patch.dict(os.environ, VELA_SQS_LONG_DELAYS="1")
+    def test_concurrent_long_delays(self):
+        jobs = [{"name": "receipt", "payload": str(i), "delay": 1000} for i in range(5)]
+        self.cli("queue:push-many", json.dumps(jobs))
+        self.adjust("due=0")
+        sent = []
+
+        def release(_):
+            return sqs.sqs_delays.release(self.db, self.url, lambda *job: sent.append(job))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(release, range(10))), 5)
+        self.assertEqual(sorted(sent), [("receipt", str(i), 30) for i in range(5)])
+        self.assertEqual(json.loads(self.cli("queue:scheduled")), [])
+
+    def test_long_delay_limits(self):
+        with self.assertRaises(ValueError):
+            self.cli("queue:push", "receipt", "long", "--delay", "901")
+        with patch.dict(os.environ, VELA_SQS_LONG_DELAYS="1"):
+            with self.assertRaises(ValueError):
+                self.cli("queue:push", "receipt", "long", "--delay", "31536001")
+            with self.assertRaises(ValueError):
+                self.cli("queue:push-many", '[{"name":"later","delay":901},{"name":"now"}]')
+            self.native("long", "x" * 16385, error=True)
+            with patch.dict(os.environ, VELA_SQS_QUEUE_URL=self.url + ".fifo", VELA_SQS_GROUP_ID="shop"):
+                self.native("long", "invalid for FIFO", error=True)
+                with self.assertRaises(ValueError):
+                    self.cli("queue:push", "receipt", "long", "--delay", "901")
+            self.assertEqual(json.loads(self.cli("queue:scheduled")), [])
+            self.assertFalse(self.backend.actions)
+
     def test_fifo_and_rejections(self):
         self.native("once", "order", error=True)
-        self.native("invalid", "over limit", error=True)
+        self.native("long", "over limit", error=True)
         with patch.dict(os.environ, VELA_SQS_QUEUE_URL=self.url + ".fifo", VELA_SQS_GROUP_ID="shop"):
             self.native("once", "order")
             self.native("later", "bad", error=True)

@@ -69,6 +69,21 @@ static NSString *endpoint(NSDictionary *env) {
     return VWMatch(local, @"https://127[.]0[.]0[.]1:[1-9][0-9]{0,4}") ? local : nil;
 }
 
+// Long delays are held in the local database. Validate the same target
+// here as at send time. Never redirect a Redis or FIFO job to SQLite.
+vx_result vx_ext_sqsDelayTarget(const char *name, const char *payload) {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    if (![env[@"VELA_QUEUE_DRIVER"] isEqual:@"sqs"]) return vx_ok("", 0);
+    NSString *url = env[@"VELA_SQS_QUEUE_URL"];
+    if (![env[@"VELA_SQS_LONG_DELAYS"] isEqual:@"1"] || !endpoint(env) || [url hasSuffix:@".fifo"])
+        return vx_error("Long delays require an enabled standard SQS queue");
+    if (vx_len(name) > 80 || vx_len(payload) > 16384 ||
+        vx_len(name) != strlen(name) || vx_len(payload) != strlen(payload) ||
+        !VWMatch([NSString stringWithUTF8String:name], @"[A-Za-z0-9._-]{1,80}") ||
+        ![NSString stringWithUTF8String:payload]) return vx_error("invalid SQS job");
+    return vx_ok(url.UTF8String, strlen(url.UTF8String));
+}
+
 vx_result VWSQSPush(const char *name, const char *payload, const char *delay, const char *unique) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSString *origin = endpoint(env), *url = env[@"VELA_SQS_QUEUE_URL"];

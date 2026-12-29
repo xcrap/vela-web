@@ -49,6 +49,12 @@ def prepare(database):
                 error TEXT, failed_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS _vx_ready ON _vx_jobs(available_at) WHERE failed_at IS NULL;
+            CREATE TABLE IF NOT EXISTS _vx_sqs_delays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, destination TEXT NOT NULL, {JOB_FIELDS},
+                timeout INTEGER NOT NULL CHECK(timeout BETWEEN 1 AND 3600),
+                due INTEGER NOT NULL, claimed INTEGER, claim TEXT
+            );
+            CREATE INDEX IF NOT EXISTS _vx_sqs_due ON _vx_sqs_delays(destination,due) WHERE claimed IS NULL;
             CREATE TABLE IF NOT EXISTS _vx_schedules (
                 {JOB_FIELDS}, period INTEGER NOT NULL CHECK(period BETWEEN 1 AND 31536000),
                 next_at INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(name)

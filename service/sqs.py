@@ -8,7 +8,7 @@ import re
 from types import SimpleNamespace
 from uuid import uuid4
 
-from . import queue
+from . import queue, sqs_delays
 
 
 def settings():
@@ -73,12 +73,13 @@ def send(args, group):
         raise ValueError("SQS uses queue redrive policy for attempts and cannot debounce jobs")
     body = job(args.name, args.payload, args.timeout)
     message = {"MessageBody": json.dumps(body, ensure_ascii=False, separators=(",", ":"))}
+    maximum = 31536000 if long_delays() else 900
     if group:
         if args.delay or (args.unique is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", args.unique)):
             raise ValueError("FIFO jobs require a valid deduplication key and no per-job delay")
         message.update(MessageGroupId=group, MessageDeduplicationId=args.unique or str(uuid4()))
-    elif args.unique is not None or not 0 <= args.delay <= 900:
-        raise ValueError("Standard SQS accepts a delay up to 900 seconds and no unique key")
+    elif args.unique is not None or not 0 <= args.delay <= maximum:
+        raise ValueError(f"Standard SQS accepts a delay up to {maximum} seconds and no unique key")
     elif args.delay:
         message["DelaySeconds"] = args.delay
     return message
@@ -239,7 +240,16 @@ def stats(api, url):
     print(json.dumps([{"state": state, "count": int(fields[name])} for state, name in names.items()]))
 
 
+def long_delays():
+    return os.environ.get("VELA_SQS_LONG_DELAYS") == "1"
+
+
 def run(args, app, database, program):
+    if args.command in ("queue:scheduled", "queue:resolve", "queue:unschedule"):
+        url, group, _ = settings()
+        if group or not long_delays():
+            raise ValueError("Long delays require an enabled standard SQS queue")
+        return sqs_delays.manage(database, url, args)
     if args.command not in ("queue:push", "queue:push-many", "queue:stats", "queue:work",
                             "queue:redrive", "queue:redrive-status", "queue:redrive-cancel"):
         raise ValueError("SQS supports push, push-many, stats, work and redrive commands")
@@ -248,6 +258,9 @@ def run(args, app, database, program):
     url, group, options = settings()
     fields = send(args, group) if args.command == "queue:push" else {}
     messages = entries(args.plan, group) if args.command == "queue:push-many" else None
+    staged = messages or [fields]
+    if any(entry.get("DelaySeconds", 0) > 900 for entry in staged):
+        return sqs_delays.stage(database, url, staged)
     with closing(client(options)) as api:
         if args.command == "queue:push":
             print("Queued SQS message " + message_id(request(api, "send_message", url, **fields)))
@@ -259,5 +272,14 @@ def run(args, app, database, program):
             stats(api, url)
         else:
             limit, _ = redrive_policy(api, url)
-            queue.work(app, database, program, args, False, external=lambda: attempt(
-                api, url, limit, 2 if args.watch else 0, app, database, program))
+
+            def deliver(name, payload, timeout):
+                body = json.dumps(job(name, payload, timeout), ensure_ascii=False, separators=(",", ":"))
+                return message_id(request(api, "send_message", url, MessageBody=body))
+
+            def work():
+                if not group and long_delays() and sqs_delays.release(database, url, deliver):
+                    return True, False
+                return attempt(api, url, limit, 2 if args.watch else 0, app, database, program)
+
+            queue.work(app, database, program, args, False, external=work)

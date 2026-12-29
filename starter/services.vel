@@ -7,6 +7,7 @@ extern fn jobId() -> string
 extern fn jobAttempt() -> u64
 extern fn serviceFake(kind: string) -> u64
 extern fn serviceRecord(kind: string, name: string, target: string, data: string) -> Result
+extern fn sqsDelayTarget(name: string, payload: string) -> Result
 extern fn queueRemote() -> u64
 extern fn queueCall(operation: string, a: string, b: string, c: string, d: string) -> Result
 
@@ -219,8 +220,17 @@ fn smsOnce(database: string, phone: string, message: string, operation: string) 
 
 fn delayed(database: string, name: string, payload: string, seconds: u64) -> Result {
     if serviceFake("queue") == 1 { return serviceRecord("queue", name, text(seconds), payload) }
-    if distributed() { return queueCall("queue:push", name, payload, text(seconds), "") }
     if seconds > 31_536_000 { return failure("invalid job delay") }
+    if distributed() {
+        if seconds > 900 {
+            target = sqsDelayTarget(name, payload)?
+            if target != "" {
+                return sqlite.exec(database, "INSERT INTO _vx_sqs_delays(destination,name,payload,timeout,due) " +
+                    "VALUES (?,?,?,30,unixepoch()+?)", target, name, payload, text(seconds))
+            }
+        }
+        return queueCall("queue:push", name, payload, text(seconds), "")
+    }
     return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload,available_at) VALUES (?,?,unixepoch()+?)",
         name, payload, text(seconds))
 }
