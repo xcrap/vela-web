@@ -1,4 +1,4 @@
-#import "transport.h"
+#import "cloud.h"
 
 // S3's two success documents have a flat sequence of scalar fields. Use a
 // bounded UTF-8 subset with no DTDs or entity declarations. An Error document
@@ -42,8 +42,8 @@
 }
 @end
 
-NSString *VWCloudResult(NSData *data, NSString *bucket, NSString *key, BOOL initiating) {
-    if (data.length > 128 * 1024) return nil;
+NSData *VWCloudXML(NSData *data, NSUInteger limit) {
+    if (data.length > limit) return nil;
     NSString *xml = [VWDecode(data) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([xml hasPrefix:@"\ufeff"]) xml = [xml substringFromIndex:1];
     // Parse only UTF-8 bytes. Restrict the optional declaration before
@@ -58,16 +58,28 @@ NSString *VWCloudResult(NSData *data, NSString *bucket, NSString *key, BOOL init
         xml = [xml substringFromIndex:NSMaxRange(end)];
     }
     if (!xml.length || [xml containsString:@"<!"] || [xml containsString:@"<?"]) return nil;
-    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:VWUTF8(xml)];
+    return VWUTF8(xml);
+}
+
+NSDictionary *VWCloudFields(NSData *data, NSString *root) {
+    NSData *xml = VWCloudXML(data, 128 * 1024);
+    if (!xml) return nil;
+    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:xml];
     parser.shouldResolveExternalEntities = NO;
 #ifdef __APPLE__
     parser.externalEntityResolvingPolicy = NSXMLParserResolveExternalEntitiesNever;
 #endif
     VWMultipartResult *result = [VWMultipartResult new];
-    result.root = initiating ? @"InitiateMultipartUploadResult" : @"CompleteMultipartUploadResult";
+    result.root = root;
     result.fields = [NSMutableDictionary dictionary];
     parser.delegate = result;
-    if (![parser parse] || parser.parserError || result.failed || result.depth || result.fields[@"Error"] ||
-        ![result.fields[@"Bucket"] isEqual:bucket] || ![result.fields[@"Key"] isEqual:key]) return nil;
-    return result.fields[initiating ? @"UploadId" : @"ETag"];
+    if (![parser parse] || parser.parserError || result.failed || result.depth || result.fields[@"Error"]) return nil;
+    return result.fields;
+}
+
+NSString *VWCloudResult(NSData *data, NSString *bucket, NSString *key, BOOL initiating) {
+    NSDictionary *fields = VWCloudFields(data, initiating ? @"InitiateMultipartUploadResult"
+                                                          : @"CompleteMultipartUploadResult");
+    if (![fields[@"Bucket"] isEqual:bucket] || ![fields[@"Key"] isEqual:key]) return nil;
+    return fields[initiating ? @"UploadId" : @"ETag"];
 }

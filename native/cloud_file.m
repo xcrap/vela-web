@@ -1,4 +1,5 @@
 #import "cloud.h"
+#import <curl/curl.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -8,9 +9,37 @@
 extern vx_result vx_ext_streamOpen(const char *mode);
 extern vx_result vx_ext_streamBytes(const uint8_t *bytes, uint64_t length);
 
+static BOOL success(vx_result result);
+
+// Memory and response sinks see only a framed 200 or 206 body. Up to 64 KiB
+// of an error document is dropped so the caller can still read the status.
+static size_t deliver(VWCloudFile *file, char *bytes, size_t size) {
+    long status = 0;
+    curl_easy_getinfo(file->curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200 && status != 206) {
+        if (size > VWCloudErrorBytes - file->discarded) return 0;
+        file->discarded += size;
+        return size;
+    }
+    if (!file->checked) {
+        if (!VWCloudFramed(file)) return 0;
+        if (file->sink == VWCloudToStream && !success(vx_ext_streamOpen("bytes"))) return 0;
+        file->checked = YES;
+    }
+    if (size > file->limit - file->written) return 0;
+    if (file->sink == VWCloudToMemory) memcpy(file->output + file->written, bytes, size);
+    for (size_t at = 0; file->sink == VWCloudToStream && at < size; at += 65536) {
+        if (!success(vx_ext_streamBytes((const uint8_t *)bytes + at, MIN(65536, size - at)))) return 0;
+    }
+    file->written += size;
+    return size;
+}
+
 size_t VWCloudWriteFile(char *bytes, size_t unit, size_t count, void *target) {
     VWCloudFile *file = target;
-    if (!unit || count > (file->limit - file->written) / unit) return 0;
+    if (!unit || count > SIZE_MAX / unit) return 0;
+    if (file->sink != VWCloudToFile) return deliver(file, bytes, unit * count);
+    if (count > (file->limit - file->written) / unit) return 0;
     size_t size = unit * count, offset = 0;
     while (offset < size) {
         ssize_t n = write(file->fd, bytes + offset, size - offset);
@@ -88,7 +117,7 @@ vx_result vx_ext_cloudDownloadTo(const char *database, const char *owner, const 
         BOOL saved = NO;
         long status = 0;
         if (fd >= 0) {
-            VWCloudFile file = {fd, limit, 0};
+            VWCloudFile file = {.fd = fd, .limit = limit, .sink = VWCloudToFile};
             status = VWCloudDownload(env, @(key), &file);
             // An exclusive hard link publishes all bytes at once. It cannot
             // replace an existing upload, even if a generated ID collides.
@@ -134,4 +163,60 @@ vx_result vx_ext_cloudStreamFile(const char *owner, const char *name) {
     }
     close(fd);
     return ok ? vx_ok("", 0) : vx_error("Could not stream file");
+}
+
+enum { maxRange = 8 * 1024 * 1024 };
+
+static vx_result outcome(long status, VWCloudFile *file) {
+    if (status == 404) return vx_error("Object not found");
+    if (status == 416) return vx_error("Range not satisfiable");
+    if (status != 200 && status != 206) return vx_error("Object transfer failed");
+    const char *count = @(file->written).stringValue.UTF8String;
+    return vx_ok(count, strlen(count));
+}
+
+// Read bytes offset through offset + capacity - 1 into the caller's buffer.
+// A shorter 206 is the object's end. A failed read may leave partial bytes.
+vx_result vx_ext_cloudReadRange(const char *key, uint64_t offset, uint8_t *bytes, uint64_t n) {
+    @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (vx_len(key) != strlen(key) || !VWCloudKey(@(key))) return vx_error("Invalid object key");
+        if (!n || n > maxRange || offset > INT64_MAX - (n - 1)) return vx_error("Invalid byte range");
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        VWCloudFile file = {.fd = -1, .limit = n, .sink = VWCloudToMemory, .ranged = YES,
+                            .start = offset, .end = offset + n - 1, .output = bytes};
+        return outcome(VWCloudDownload(env, @(key), &file), &file);
+    }
+}
+
+// Relay a signed GET to the acknowledged response stream without buffering
+// the object. Length zero sends the whole object from offset zero. Nothing is
+// sent before S3 answers with a framed body, so a missing object stays a 404.
+vx_result vx_ext_cloudStream(const char *key, uint64_t offset, uint64_t length) {
+    @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (vx_len(key) != strlen(key) || !VWCloudKey(@(key))) return vx_error("Invalid object key");
+        if ((!length && offset) || (length && offset > INT64_MAX - (length - 1))) return vx_error("Invalid byte range");
+        if (!VWCloudConfig(env)) return vx_error("Invalid VELA_S3 configuration");
+        if (!VWCurrent()) return vx_error("Stream requires a request worker");
+        if (VWCurrent().head) {
+            NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+            long status = VWCloudTransfer(env, @"HEAD", @(key), nil, [NSMutableData data], nil, headers);
+            if (status == 404) return vx_error("Object not found");
+            if (status == 200 && length) {
+                NSString *size = headers[@"content-length"];
+                if (!VWMatch(size, @"[0-9]{1,19}")) return vx_error("Object transfer failed");
+                if (offset >= strtoull(size.UTF8String, NULL, 10)) return vx_error("Range not satisfiable");
+            }
+            return status == 200 && success(vx_ext_streamOpen("bytes")) ? vx_ok("", 0)
+                                                                         : vx_error("Object transfer failed");
+        }
+        VWCloudFile file = {.fd = -1, .limit = length ?: INT64_MAX, .sink = VWCloudToStream, .ranged = length > 0,
+                            .start = offset, .end = offset + length - 1};
+        long status = VWCloudDownload(env, @(key), &file);
+        // An empty body never reaches the writer.
+        if ((status == 200 || status == 206) && !file.checked && !success(vx_ext_streamOpen("bytes")))
+            return vx_error("Object transfer failed");
+        return outcome(status, &file);
+    }
 }

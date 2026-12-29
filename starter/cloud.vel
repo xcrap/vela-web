@@ -78,6 +78,56 @@ fn streamFile(owner: string, file: string) -> web.Response {
     return web.Response(200, "stream", "", "")
 }
 
+// Read one bounded range into a buffer of 1 byte to 8 MiB. The value is the
+// byte count, which is shorter at the end of the object.
+extern fn cloudReadRange(key: string, offset: u64, mut output: u8[]) -> Result
+extern fn cloudStream(key: string, offset: u64, length: u64) -> Result
+
+fn fetchRange(key: string, offset: u64, mut output: u8[]) -> Result {
+    return cloudReadRange(key, offset, mut output)
+}
+
+// Relay an object to the response in pieces of at most 64 KiB. Nothing is
+// sent until S3 answers, so a missing object still becomes a 404.
+fn stream(key: string) -> web.Response {
+    return streamed(cloudStream(key, 0, 0))
+}
+
+fn streamRange(key: string, offset: u64, length: u64) -> web.Response {
+    if length == 0 { return web.error(422, "Expected a positive range length") }
+    return streamed(cloudStream(key, offset, length))
+}
+
+fn streamed(sent: Result) -> web.Response {
+    if sent.ok { return web.Response(200, "stream", "", "") }
+    if sent.error == "Object not found" { return web.error(404, "File not found") }
+    if sent.error == "Range not satisfiable" { return web.error(422, "Range outside the object") }
+    return web.error(502, "Storage unavailable")
+}
+
+// Copy inside the configured bucket. Move copies, then deletes the source.
+extern fn cloudCopy(action: string, from: string, to: string) -> Result
+
+fn copyFile(from: string, to: string) -> Result {
+    return cloudCopy("copy", from, to)
+}
+
+fn moveFile(from: string, to: string) -> Result {
+    return cloudCopy("move", from, to)
+}
+
+// One page of at most limit names. Pass "" as the first token and then the
+// page's "next" value until it is "". list stops at the next slash.
+extern fn cloudList(prefix: string, delimiter: string, token: string, limit: u64) -> Result
+
+fn list(prefix: string, token: string, limit: u64) -> Result {
+    return cloudList(prefix, "/", token, limit)
+}
+
+fn listAll(prefix: string, token: string, limit: u64) -> Result {
+    return cloudList(prefix, "", token, limit)
+}
+
 extern fn cloudHead(key: string) -> Result
 extern fn cloudTemporary(method: string, key: string, seconds: u64, filename: string, media: string) -> Result
 

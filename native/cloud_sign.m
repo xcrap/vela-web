@@ -30,7 +30,7 @@ static NSData *mac(NSData *key, NSString *message) {
 // to unreserved segments and cloud_parts builds sorted, encoded pairs.
 // libcurl's SigV4 query escaping differs across supported system versions.
 static NSArray *sign(NSDictionary *env, NSString *endpoint, NSString *method, NSString *path,
-                     NSString *query, NSData *body, BOOL sqs) {
+                     NSString *query, NSData *body, NSDictionary *extra, BOOL sqs) {
     time_t now = time(NULL);
     struct tm utc;
     char date[17];
@@ -51,6 +51,8 @@ static NSArray *sign(NSDictionary *env, NSString *endpoint, NSString *method, NS
     }
     NSString *token = env[sqs ? @"VELA_SQS_SESSION_TOKEN" : @"VELA_S3_SESSION_TOKEN"];
     if (token.length) headers[@"x-amz-security-token"] = token;
+    // Range and copy source change the response, so they are always signed.
+    [headers addEntriesFromDictionary:extra ?: @{}];
 
     NSArray *names = [headers.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSString *signedNames = [names componentsJoinedByString:@";"];
@@ -74,12 +76,13 @@ static NSArray *sign(NSDictionary *env, NSString *endpoint, NSString *method, NS
     return fields;
 }
 
-NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body) {
-    return sign(env, env[@"VELA_S3_ENDPOINT"], method, path, query, body, NO);
+NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body,
+                        NSDictionary *extra) {
+    return sign(env, env[@"VELA_S3_ENDPOINT"], method, path, query, body, extra, NO);
 }
 
 NSArray *VWSQSHeaders(NSDictionary *env, NSString *origin, NSData *body) {
-    return sign(env, origin, @"POST", @"/", @"", body, YES);
+    return sign(env, origin, @"POST", @"/", @"", body, nil, YES);
 }
 
 // S3 presigned URLs use a different credential scope from SQS. Sign every
@@ -88,6 +91,10 @@ static NSString *escaped(NSString *value) {
     NSCharacterSet *safe = [NSCharacterSet characterSetWithCharactersInString:
         @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"];
     return [value stringByAddingPercentEncodingWithAllowedCharacters:safe];
+}
+
+NSString *VWCloudEscape(NSString *value) {
+    return escaped(value);
 }
 
 static NSString *temporary(NSDictionary *env, NSString *method, NSString *key, uint64_t seconds,

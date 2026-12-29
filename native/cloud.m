@@ -32,7 +32,8 @@ BOOL VWCloudConfig(NSDictionary *env) {
         (!token.length || VWMatch(token, @"[!-~]{1,8192}"));
 }
 
-NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body);
+NSArray *VWCloudHeaders(NSDictionary *env, NSString *method, NSString *path, NSString *query, NSData *body,
+                        NSDictionary *extra);
 
 static size_t readHeaders(char *bytes, size_t unit, size_t count, void *target) {
     if (!unit || count > 16384 / unit) return 0;
@@ -41,7 +42,7 @@ static size_t readHeaders(char *bytes, size_t unit, size_t count, void *target) 
     if (!separator) return size;
     size_t n = separator - bytes;
     NSString *name = [[NSString alloc] initWithBytes:bytes length:n encoding:NSASCIIStringEncoding].lowercaseString;
-    if ([name isEqual:@"etag"] || [name isEqual:@"content-length"] ||
+    if ([name isEqual:@"etag"] || [name isEqual:@"content-length"] || [name isEqual:@"content-range"] ||
         [name isEqual:@"content-type"] || [name isEqual:@"last-modified"]) {
         NSMutableDictionary *headers = (__bridge NSMutableDictionary *)target;
         NSString *line = [[NSString alloc] initWithBytes:bytes+n+1 length:size-n-1 encoding:NSASCIIStringEncoding];
@@ -54,20 +55,37 @@ static size_t readHeaders(char *bytes, size_t unit, size_t count, void *target) 
 // Only the configured origin is eligible for credentials.
 // No redirect or proxy may route the request to another service.
 static long transfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
-                     NSString *query, NSMutableDictionary *response, VWCloudFile *file) {
+                     NSString *query, NSMutableDictionary *response, VWCloudFile *file, NSDictionary *extra) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{ ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; });
-    NSString *path = [NSString stringWithFormat:@"/%@/%@", env[@"VELA_S3_BUCKET"], key];
+    // An empty key addresses the bucket itself, as ListObjectsV2 requires.
+    NSString *path = key.length ? [NSString stringWithFormat:@"/%@/%@", env[@"VELA_S3_BUCKET"], key]
+                                : [@"/" stringByAppendingString:env[@"VELA_S3_BUCKET"]];
     NSString *url = [env[@"VELA_S3_ENDPOINT"] stringByAppendingString:path];
     if (query) url = [url stringByAppendingFormat:@"?%@", query];
-    NSArray *headers = VWCloudHeaders(env, method, path, query, body);
+    NSMutableDictionary *signedExtra = [(extra ?: @{}) mutableCopy];
+    if (file && file->ranged)
+        signedExtra[@"range"] = [NSString stringWithFormat:@"bytes=%llu-%llu",
+                                 (unsigned long long)file->start, (unsigned long long)file->end];
+    NSMutableDictionary *captured = response ?: (file ? [NSMutableDictionary dictionary] : nil);
+    // A PUT without a payload, such as CopyObject, still sends Content-Length: 0.
+    NSData *wire = body ?: ([method isEqual:@"PUT"] ? [NSData data] : nil);
+    NSArray *headers = VWCloudHeaders(env, method, path, query, body, signedExtra);
+    if (!body && wire) headers = [headers arrayByAddingObject:@"Content-Type:"];
     CURL *curl = ready && headers ? curl_easy_init() : NULL;
     if (!curl) return 0;
     struct curl_slist *list = NULL;
     long status = 0;
     const char *ca = [env[@"VELA_S3_CA"] fileSystemRepresentation];
     curl_off_t limit = file ? file->limit : maxObject;
+    // Error documents can exceed a small requested range. Keep their 64 KiB
+    // discard budget separate from the strict success limit in VWCloudFramed.
+    if (file && file->sink != VWCloudToFile && limit < VWCloudErrorBytes) limit = VWCloudErrorBytes;
+    if (file) {
+        file->curl = curl;
+        file->headers = (__bridge void *)captured;
+    }
     for (NSString *header in headers) {
         struct curl_slist *next = curl_slist_append(list, header.UTF8String);
         if (!next) goto done;
@@ -82,39 +100,75 @@ static long transfer(NSDictionary *env, NSString *method, NSString *key, NSData 
         (!ca || !curl_easy_setopt(curl, CURLOPT_CAINFO, ca)) &&
         !curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) &&
         !curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L) &&
-        !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, query || file ? 30000L : 4000L) &&
+        !curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, query || file || extra ? 30000L : 4000L) &&
         !curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list) &&
-        (!response || (!curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, readHeaders) &&
-                       !curl_easy_setopt(curl, CURLOPT_HEADERDATA, (__bridge void *)response))) &&
+        (!captured || (!curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, readHeaders) &&
+                       !curl_easy_setopt(curl, CURLOPT_HEADERDATA, (__bridge void *)captured))) &&
         !curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file ? VWCloudWriteFile : appendChunk) &&
         !curl_easy_setopt(curl, CURLOPT_WRITEDATA, file ? (void *)file : (__bridge void *)result) &&
         // HEAD describes the full object size but never reads its bytes.
         ([method isEqual:@"HEAD"] || !curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, limit)) &&
-        (!body || (!curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.length) &&
-                   !curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.bytes ?: ""))) &&
+        (!wire || (!curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)wire.length) &&
+                   !curl_easy_setopt(curl, CURLOPT_POSTFIELDS, wire.bytes ?: ""))) &&
         (![method isEqual:@"HEAD"] || !curl_easy_setopt(curl, CURLOPT_NOBODY, 1L)) &&
         !curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.UTF8String) &&
         curl_easy_perform(curl) == CURLE_OK) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        if (file && status == 200) {
-            curl_off_t expected = -1;
-            if (curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected) != CURLE_OK ||
-                expected < 0 || (uint64_t)expected != file->written) status = 0;
-        }
+        if (file && (status == 200 || status == 206) && (!VWCloudFramed(file) || file->written != file->limit))
+            status = 0;
+        // An origin ignoring Range on an empty object cannot fulfill even
+        // the first byte. Treat this as the same miss as a provider's 416.
+        if (file && file->ranged && status == 200 && !file->written) status = 416;
     }
 done:
+    if (file) file->curl = file->headers = NULL;
     curl_easy_cleanup(curl);
     curl_slist_free_all(list);
     return status;
 }
 
+// Accept the whole object or exactly the requested first byte. The declared
+// length must fit the sink, and the caller compares it with the bytes read.
+// Framing narrows file->limit to the declared length.
+BOOL VWCloudFramed(VWCloudFile *file) {
+    long status = 0;
+    curl_off_t length = -1;
+    if (curl_easy_getinfo(file->curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        curl_easy_getinfo(file->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) != CURLE_OK ||
+        length < 0 || (uint64_t)length > file->limit) return NO;
+    BOOL framed = status == 200 && (!file->ranged || file->start == 0);
+    NSString *range = file->headers ? ((__bridge NSDictionary *)file->headers)[@"content-range"] : nil;
+    if (file->ranged && status == 206 && VWMatch(range, @"bytes [0-9]{1,19}-[0-9]{1,19}/(?:[0-9]{1,19}|[*])")) {
+        NSArray *parts = [[range substringFromIndex:6] componentsSeparatedByCharactersInSet:
+                          [NSCharacterSet characterSetWithCharactersInString:@"-/"]];
+        unsigned long long first = strtoull([parts[0] UTF8String], NULL, 10);
+        unsigned long long last = strtoull([parts[1] UTF8String], NULL, 10);
+        // A short read means EOF to the caller. Do not silently drop bytes
+        // when an origin sends only part of a satisfiable range.
+        BOOL known = ![parts[2] isEqual:@"*"];
+        unsigned long long total = known ? strtoull([parts[2] UTF8String], NULL, 10) : 0;
+        framed = first == file->start && last >= first && last <= file->end &&
+                 (!known || last < total) && (last == file->end || (known && last + 1 == total)) &&
+                 last - first + 1 == (uint64_t)length;
+    }
+    if (framed) file->limit = length;
+    return framed;
+}
+
 long VWCloudTransfer(NSDictionary *env, NSString *method, NSString *key, NSData *body, NSMutableData *result,
                      NSString *query, NSMutableDictionary *response) {
-    return transfer(env, method, key, body, result, query, response, NULL);
+    return transfer(env, method, key, body, result, query, response, NULL, nil);
+}
+
+// The copy source is a path-style bucket and key. Keys contain only
+// unreserved characters and slashes, so the header needs no escaping.
+long VWCloudCopy(NSDictionary *env, NSString *from, NSString *to, NSMutableData *result) {
+    NSString *source = [NSString stringWithFormat:@"/%@/%@", env[@"VELA_S3_BUCKET"], from];
+    return transfer(env, @"PUT", to, nil, result, nil, nil, NULL, @{@"x-amz-copy-source":source});
 }
 
 long VWCloudDownload(NSDictionary *env, NSString *key, VWCloudFile *file) {
-    return transfer(env, @"GET", key, nil, nil, nil, nil, file);
+    return transfer(env, @"GET", key, nil, nil, nil, nil, file, nil);
 }
 
 static vx_result object(NSString *op, NSString *key, NSData *body, uint8_t *output, size_t capacity) {
