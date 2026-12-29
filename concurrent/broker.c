@@ -133,7 +133,7 @@ vx_result vx_ext_runBroker(uint64_t workers, const char *database) {
     int guard[2], type;
     socklen_t len = sizeof type;
     if (!workers || workers > 32 || getsockopt(CALL_FD, SOL_SOCKET, SO_TYPE, &type, &len) ||
-        type != SOCK_DGRAM || !web_no_sigpipe(WATCH_FD) || pipe(guard))
+        type != SOCK_DGRAM || !web_no_sigpipe(WATCH_FD) || !web_no_sigpipe(CALL_FD) || pipe(guard))
         return vx_error("Invalid Vela web broker");
     // Only the broker owns the writer. Even its abrupt death interrupts
     // application workers blocked in a provider or in user code.
@@ -151,6 +151,9 @@ vx_result vx_ext_runBroker(uint64_t workers, const char *database) {
         h->phase = READY;
     }
     if (ok) ok = web_notify(WATCH_FD) && supervise(slots, workers, guard[0], database, parent);
+    // Control EOF can precede reparenting of the HTTP children. Signal
+    // supervisor loss before interrupting their blocked application calls.
+    if (ok) web_notify(CALL_FD);
     close(guard[1]);
     close(guard[0]);
     for (unsigned i = 0; i < workers; ++i) discard(&slots[i]);

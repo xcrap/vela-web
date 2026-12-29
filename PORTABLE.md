@@ -98,7 +98,7 @@ The scaffold keeps `.vela-portable` and `.vela-concurrent` markers. An existing 
 
 The HTTP process owns the listener and manages HTTP/1 and HTTP/2 connections. `http.run` forks a callback for each request. The [broker](concurrent/broker.c) starts 1–32 application workers, four by default, before the server announces its address. Once the [Vela wrapper](concurrent/server.vel) validates a request, the broker assigns it to an available worker. The [callback](concurrent/handlers.c) and [worker](concurrent/channel.c) exchange the request and response over a private socket. Each worker calls `main.dispatch` once per request and returns to the pool after cleanup.
 
-The broker queue has room for a full wave of 32 callbacks, even when the broker has not started reading their handoffs. Each callback uses its own reply socket. A failed request is never replayed.
+The broker queue has room for a full wave of 32 callbacks, even when the broker has not started reading their handoffs. If another writer briefly holds the submission socket, the callback can retry an undelivered handoff within the original deadline. Once the handoff succeeds, each callback uses a private reply socket. The server never replays a request.
 
 The [bridge](concurrent/bridge.c) checks Host, Origin, method, content, form and JSON input. Request bodies are limited to 16 KiB, with a 64 KiB transport buffering ceiling. Responses are buffered up to 16 MiB.
 

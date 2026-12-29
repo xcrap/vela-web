@@ -9,7 +9,9 @@ enum { CALL_FD = 3, WATCH_FD = 4, CALL_LIMIT = 128 * 1024, REPLY_LIMIT = 1677721
 
 bool web_spawn(pid_t *pid, int channel, int guard, const char *database, unsigned workers);
 bool web_send_call(int fd, int call, int64_t deadline);
+bool web_submit_call(int fd, int call, int64_t deadline);
 int web_receive_call(int fd, int64_t *deadline);
+bool web_broker_draining(int fd);
 bool web_notify(int fd);
 bool web_ack(int fd);
 bool web_no_sigpipe(int fd);

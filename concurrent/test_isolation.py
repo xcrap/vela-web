@@ -197,6 +197,15 @@ class Isolation(unittest.TestCase):
                 if cycle == 0:
                     self.assertEqual(self.request("/trap")[0], 500)
 
+    def test_submission_deadline_and_single_delivery_under_backpressure(self):
+        # Link just the channel and clock functions, without the Vela runtime.
+        target = self.directory / "submission"
+        flags = (["-Wl,-dead_strip"] if sys.platform == "darwin" else
+                 ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+        subprocess.run(["cc", "-O2", "test_submission.c", "channel.c", "../native/server.c",
+                        *flags, "-o", target], cwd=Path(__file__).parent, check=True)
+        subprocess.run([target], check=True, timeout=10)
+
     def test_full_wave_waits_for_the_broker(self):
         # Stop just the broker so all 32 submissions need space at once.
         # Neither the listener nor the application workers are stopped.

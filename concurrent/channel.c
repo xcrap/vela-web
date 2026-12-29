@@ -83,7 +83,23 @@ bool web_send_call(int fd, int call, int64_t deadline) {
 #endif
     ssize_t n;
     do { n = sendmsg(fd, &message, flags); } while (n < 0 && errno == EINTR);
+    // A nonnegative return must never be resubmitted, even if short.
+    if (n >= 0 && n != sizeof deadline) errno = EIO;
     return n == sizeof deadline;
+}
+
+// Forked callbacks share a single datagram sender. Darwin may return
+// EAGAIN for concurrent writers even with space left in the receive queue.
+// Wait only here, before a successful handoff. A broker serving other
+// clients must never block on a busy handler or resubmit an accepted call.
+bool web_submit_call(int fd, int call, int64_t deadline) {
+    while (web_before(deadline)) {
+        if (web_send_call(fd, call, deadline)) return true;
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) return false;
+        // POLLOUT can already be set when another writer holds the lock.
+        if (poll(NULL, 0, 1) < 0 && errno != EINTR) return false;
+    }
+    return false;
 }
 
 int web_receive_call(int fd, int64_t *deadline) {
@@ -105,6 +121,15 @@ int web_receive_call(int fd, int64_t *deadline) {
         return -1;
     }
     return call;
+}
+
+// The broker sends a single shutdown byte in the otherwise unused
+// reverse direction. Leave it queued for every in-flight callback.
+bool web_broker_draining(int fd) {
+    char c;
+    ssize_t n;
+    do { n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+    return n == 1 && c == '+';
 }
 
 bool web_notify(int fd) {

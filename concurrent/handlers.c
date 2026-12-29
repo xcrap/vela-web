@@ -149,7 +149,7 @@ vx_result vx_ext_callHandler(const char *frame) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return vx_error("unavailable");
     int fd = pair[0];
-    bool submitted = web_no_sigpipe(fd) && web_send_call(submissions, pair[1], deadline);
+    bool submitted = web_no_sigpipe(fd) && web_submit_call(submissions, pair[1], deadline);
     // Never replay a request, even on EOF before a reply. The worker may
     // already have committed a write. Both handshakes share the call deadline.
     bool ready = submitted && web_ready(fd, POLLIN, deadline) && web_ack(fd);
@@ -169,7 +169,8 @@ vx_result vx_ext_callHandler(const char *frame) {
         }
     }
     close(fd);
-    if (getpid() != supervisor && getppid() != supervisor) _exit(1);
+    if (getpid() != supervisor && (getppid() != supervisor ||
+        (vx_len(out.error) && web_broker_draining(submissions)))) _exit(1);
     if (!web_before(deadline)) {
         vx_release(out.value);
         vx_release(out.error);
