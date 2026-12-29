@@ -29,10 +29,39 @@ fn entries(database: string, scope: string) -> orm.Query {
     return orm.where(orm.table(database, "_vx_search_outbox"), "scope_key", scope)
 }
 
+fn row(scope: string, id: string, due: u64, cap: u64) -> Result {
+    key = ormSearchFingerprint(id)?
+    return success("{\"scope_key\":" + json.quote(scope) + ",\"id\":" + json.quote(key) +
+        ",\"doc_id\":" + json.quote(id) + ",\"revision\":" + json.quote(strings.uuid()) +
+        ",\"task_uid\":\"\",\"failures\":0,\"available_at\":" + text(due) +
+        ",\"defer_until\":" + text(cap) + "}")
+}
+
+fn immediateRow(scope: string, id: string) -> Result {
+    return row(scope, id, support.unixTime(), 0)
+}
+
+// keys has passed ormsearch.keysArray. Eight bound values per row leave
+// room for 16 documents in each of the ORM's 128-parameter statements.
+fn immediateGroups(scope: string, keys: string, mut groups: stringVector) -> Result {
+    rows = stringVector()
+    i = 0
+    key = json.at(keys, i)
+    while key.ok {
+        push(mut rows, immediateRow(scope, key.value)?)
+        i = i + 1
+        key = json.at(keys, i)
+        if rows.len == 16 || !key.ok {
+            push(mut groups, "[" + joinText(rows, ",") + "]")
+            clear(mut rows)
+        }
+    }
+    return success(text(i))
+}
+
 // A newer write supersedes any outstanding task. Leave the old lease intact
 // so the successor waits until a running request finishes or its lease expires.
 fn stage(database: string, scope: string, id: string, debounce: bool) -> Result {
-    key = ormSearchFingerprint(id)?
     now = support.unixTime()
     due = now
     cap = 0
@@ -43,15 +72,12 @@ fn stage(database: string, scope: string, id: string, debounce: bool) -> Result 
     } else {
         changes = changes + ",defer_until"
     }
-    row = "{\"scope_key\":" + json.quote(scope) + ",\"id\":" + json.quote(key) +
-        ",\"doc_id\":" + json.quote(id) + ",\"revision\":" + json.quote(strings.uuid()) +
-        ",\"task_uid\":\"\",\"failures\":0,\"available_at\":" + text(due) +
-        ",\"defer_until\":" + text(cap) + "}"
-    saved = orm.upsert(database, "_vx_search_outbox", "[" + row + "]", "scope_key,id", changes)?
+    record = row(scope, id, due, cap)?
+    saved = orm.upsert(database, "_vx_search_outbox", "[" + record + "]", "scope_key,id", changes)?
     if debounce {
         // The upsert owns this row until the outer commit. The first edit
         // after a claim starts a new window, even while the old worker runs.
-        entry = orm.where(entries(database, scope), "id", key)
+        entry = orm.where(entries(database, scope), "id", json.getString(record, "id")?)
         bound = orm.value(entry, "defer_until")?
         until = scan.integer(bound, 0)
         if until.end != bound.len || until.value < 0 { return failure("Invalid search debounce deadline") }

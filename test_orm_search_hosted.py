@@ -27,6 +27,10 @@ import ormsearch
 import json
 
 fn run(op: string, index: string, input: string) -> Result {
+    if op == "models" {
+        scope = orm.where(orm.table(input, "books"), "visible", "1")
+        return ormsearch.models(scope, index, "id, title", "Stale", 0, 3)
+    }
     if op == "deliver" {
         books = orm.table(input, "books")
         report = ormsearch.drain(books, index, "id, title", 1)?
@@ -254,6 +258,21 @@ class HostedSearch(unittest.TestCase):
         for token in (READ, WRITE, MEILI):
             self.assertNotIn(token, result.stdout + result.stderr)
         return json.loads(result.stdout) if ok else result.stderr
+
+    def test_ranked_models_across_provider_envelopes(self):
+        db = self.base / "ranked.sqlite"
+        connection = sqlite3.connect(db, isolation_level=None)
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT, visible INTEGER);
+            INSERT INTO books VALUES ('1','Current',1),('baz','Last',1),('bar','Hidden',0),('foo','First',1);
+        """)
+        for provider in self.providers:
+            with self.subTest(provider=provider):
+                expected = [{"id": "1", "title": "Current"}]
+                if provider == "turbopuffer":
+                    expected = [{"id": "foo", "title": "First"}, {"id": "baz", "title": "Last"}]
+                self.assertEqual(self.invoke(provider, "models", db), expected)
 
     def test_outbox_waits_for_publication_only_on_async_providers(self):
         for provider in self.providers:

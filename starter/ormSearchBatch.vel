@@ -1,0 +1,23 @@
+import orm
+import ormBatch
+import ormsearch
+import searchOutbox
+
+// Public: append immediate repairs for 1–100 distinct, known document IDs.
+// Submit the returned batch with ormAsync.transaction. The model change and
+// outbox writes share the worker's transaction, deadline and cancellation.
+fn enqueue(batch: ormBatch.Batch, query: orm.Query, index: string, columns: string,
+    ids: string) -> Result<ormBatch.Batch> {
+    if batch.database != query.database { return failure("A transaction cannot switch databases") }
+    keys = ormsearch.keysArray(ids)?
+    scope = ormsearch.outboxKey(query, index, columns)?
+    groups = stringVector()
+    searchOutbox.immediateGroups(scope, keys, mut groups)?
+    steps = batch
+    for rows in groups {
+        // Supersede an earlier task without releasing another worker's lease.
+        steps = ormBatch.upsert(steps, "_vx_search_outbox", rows,
+            "scope_key,id", "revision,task_uid,failures,available_at,defer_until")?
+    }
+    return success(steps)
+}

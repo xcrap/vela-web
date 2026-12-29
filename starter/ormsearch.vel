@@ -53,6 +53,34 @@ fn documentsError() -> string {
     return "Expected 1 to 100 documents with distinct valid IDs"
 }
 
+// Validate the whole list before staging any writes. Provider keys are text,
+// so 7 and "7" identify the same document even on a numeric primary key.
+fn keysArray(ids: string) -> Result {
+    problem = "Expected 1 to 100 distinct search IDs"
+    if ids.len > 131072 { return failure(problem) }
+    json.parse(ids)?
+    start = json.skip(ids, 0)
+    if ids[start] != '[' { return failure(problem) }
+    seen = dict()
+    i = json.skip(ids, start + 1)
+    while i < ids.len && ids[i] != ']' {
+        end = json.next(ids, i)
+        if end == 0 || seen.len == 100 { return failure(problem) }
+        id = slice(ids, i, end)?
+        if ids[i] == '"' {
+            id = json.stringAt(ids, i)?
+        } else if !wholeText(id) {
+            return failure(problem)
+        }
+        if !searchName(id) || hasKey(seen, id) { return failure(problem) }
+        seen[id] = 1
+        i = json.skip(ids, end)
+        if i < ids.len && ids[i] == ',' { i = json.skip(ids, i + 1) }
+    }
+    if seen.len == 0 { return failure(problem) }
+    return success(ids)
+}
+
 // Give a record the provider's text key and keep its original id. Algolia
 // stores objectID beside id. Typesense and Turbopuffer use text for id.
 fn prepare(kind: string, row: string) -> Result<Entry> {
@@ -292,6 +320,53 @@ fn enqueue(query: orm.Query, index: string, columns: string, id: string) -> Resu
     return searchOutbox.stage(query.database, outboxKey(query, index, columns)?, id, false)
 }
 
+fn stageList(database: string, scope: string, ids: string) -> Result {
+    keysArray(ids)?
+    return orm.transaction(database, fn[scope, ids](db) {
+        groups = stringVector()
+        count = searchOutbox.immediateGroups(scope, ids, mut groups)?
+        for rows in groups {
+            orm.upsert(db, "_vx_search_outbox", rows, "scope_key,id",
+                "revision,task_uid,failures,available_at,defer_until")?
+        }
+        return success(count)
+    })
+}
+
+// Public: repair known keys, including deleted or newly hidden records.
+// The list shares one transaction or one savepoint inside an existing write.
+fn enqueueMany(query: orm.Query, index: string, columns: string, ids: string) -> Result {
+    return stageList(query.database, outboxKey(query, index, columns)?, ids)
+}
+
+// Walk once even when the provider sends large documents. Keep only the
+// canonical key, never provider fields or the provider's visibility flags.
+fn documentKeys(rows: string) -> Result {
+    if rows == "" || rows[0] != '[' { return failure("Expected search records") }
+    ids = stringVector()
+    i = json.skip(rows, 1)
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        if end == 0 || ids.len == 100 { return failure("Invalid search records") }
+        record = prepare("ranked", slice(rows, i, end)?)?
+        push(mut ids, json.quote(record.key))
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    return success("[" + joinText(ids, ",") + "]")
+}
+
+// Public: backfill a visibility scope up to the initial maximum ID.
+// Commit one page at a time. A stopped import can safely be run again.
+fn enqueueAll(query: orm.Query, index: string, columns: string, size: u64) -> Result {
+    if size == 0 || size > 100 { return failure("Expected a search batch size from 1 to 100") }
+    scope = outboxKey(query, index, columns)?
+    checkScope(query, index, columns, "check")?
+    return orm.chunkById(query, size, fn[scope](database, rows) {
+        return stageList(database, scope, documentKeys(rows)?)
+    })
+}
+
 // Public: list the document IDs that exhausted their retry budget.
 fn parked(query: orm.Query, index: string, columns: string, limit: u64) -> Result {
     if limit == 0 || limit > 100 { return failure("Expected a search delivery limit from 1 to 100") }
@@ -482,6 +557,61 @@ fn page(index: string, query: string, offset: u64, limit: u64) -> Result {
 
 fn search(index: string, query: string, limit: u64) -> Result {
     return page(index, query, 0, limit)
+}
+
+// Reapply the caller's current visibility constraints in one bound query.
+// Reorder in memory since SQL IN does not preserve provider ranking.
+fn hydrate(query: orm.Query, index: string, columns: string, words: string,
+    offset: u64, limit: u64, onlyKeys: bool) -> Result {
+    checkScope(query, index, columns, "check")?
+    reply = page(index, words, offset, limit)?
+    ids = documentKeys(json.raw(reply, "hits")?)?
+    if ids == "[]" { return success("[]") }
+    keysArray(ids)?
+    positions = dict()
+    ranked = stringVector()
+    key = json.at(ids, 0)
+    while key.ok {
+        push(mut ranked, "")
+        positions[key.value] = ranked.len
+        key = json.at(ids, ranked.len)
+    }
+    if ranked.len > limit { return failure("Too many search hits") }
+    scope = orm.whereIn(query, "id", ids)
+    rows = orm.select(orm.page(scope, 1, ranked.len + 1), columns)?
+    i = json.skip(rows, 1)
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        if end == 0 { return failure("Invalid search model") }
+        row = slice(rows, i, end)?
+        at = positions[json.get(row, "id")?]
+        if at == 0 || ranked[at - 1] != "" { return failure("Expected one canonical search ID") }
+        if onlyKeys { row = json.raw(row, "id")? }
+        ranked[at - 1] = row
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    visible = stringVector()
+    for row in ranked {
+        if row != "" { push(mut visible, row) }
+    }
+    return success("[" + joinText(visible, ",") + "]")
+}
+
+// Public: return only current database fields for this ranked page of hits.
+fn models(query: orm.Query, index: string, columns: string, words: string, offset: u64, limit: u64) -> Result {
+    return hydrate(query, index, columns, words, offset, limit, false)
+}
+
+fn keys(query: orm.Query, index: string, words: string, offset: u64, limit: u64) -> Result {
+    return hydrate(query, index, "id", words, offset, limit, true)
+}
+
+// Public: first visible match in a bounded window, or JSON null.
+fn first(query: orm.Query, index: string, columns: string, words: string, limit: u64) -> Result {
+    rows = models(query, index, columns, words, 0, limit)?
+    if rows == "[]" { return success("null") }
+    return json.at(rows, 0)
 }
 
 // Algolia reports published or notPublished. Typesense has no write tasks.

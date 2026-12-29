@@ -12,6 +12,8 @@ if __package__:
 else:
     import _live as live
 
+MODULES = ("orm", "ormsearch", "searchOutbox", "strings", "support")
+
 
 def exercise(home, process):
     def call(action, value=""):
@@ -49,7 +51,7 @@ def exercise(home, process):
 
 def run():
     binary = live.tool("VELA_TEST_MEILISEARCH")
-    with live.workspace("search", "orm", "ormsearch") as (home, _):
+    with live.workspace("search", *MODULES) as (home, _):
         port = live.port()
         address = f"127.0.0.1:{port}"
         master = secrets.token_urlsafe(32)
