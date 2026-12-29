@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import unittest
 
-from build import HERE, ROOT, SCRATCH, compile_app
+from build import HERE, ROOT, SCRATCH, compile_app, compiler_environment
 from checks import request
 from migrations import migrate
 from services import prepare
@@ -198,7 +198,8 @@ fn main() {
     print(validate.errors(rules))
 }
 ''')
-        lines = subprocess.check_output([ROOT / "vela", "run", app / "main.vel"], text=True).splitlines()
+        lines = subprocess.check_output([ROOT / "vela", "run", app / "main.vel"],
+                                        text=True, env=compiler_environment()).splitlines()
         self.assertEqual(lines[:4], ["&lt;safe&gt;", "false", "true", "false"])
         errors = json.loads(lines[4])["errors"]
         self.assertEqual([e["field"] for e in errors], ["age", "active", "confirmation"])
