@@ -1,6 +1,10 @@
 import head
+import json
 import web
 import view
+
+const liveFields = 32
+const liveBytes = 65536
 
 extern fn pageRequested(component: string, field: string) -> u64
 extern fn pageOption(kind: string, key: string, value: string) -> Result
@@ -64,6 +68,49 @@ fn encryptHistory() -> Result {
 
 fn clearHistory() -> Result {
     return pageOption("history", "clearHistory", "true")
+}
+
+// Opts a top-level prop into live updates from a same-origin socket path, e.g. live("stats", "/ws/stats").
+fn live(field: string, socket: string) -> Result {
+    return pageOption("live", field, socket)
+}
+
+// Coalesces live changes to one reload or update per window, up to 60000 ms. Call after live().
+fn liveThrottle(field: string, ms: u64) -> Result {
+    return pageOption("liveThrottle", field, text(ms))
+}
+
+fn liveName(name: string) -> bool {
+    if name.len == 0 || name.len > 100 { return false }
+    for c in name {
+        allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    return true
+}
+
+// Asks subscribed clients to reload the comma-separated props, e.g. liveReload("notes", "stats,feed").
+fn liveReload(channel: string, fields: string) -> Result {
+    names = stringVector()
+    start = 0
+    for i in 0..fields.len + 1 {
+        if i == fields.len || fields[i] == ',' {
+            name = slice(fields, start, i)?
+            if !liveName(name) { return failure("Invalid live prop") }
+            push(mut names, json.quote(name))
+            start = i + 1
+        }
+    }
+    if names.len > liveFields { return failure("Too many live props") }
+    return web.publish(channel, "{\"event\":\"inertia.live\",\"reload\":[" + joinText(names, ",") + "]}")
+}
+
+// Sends a new JSON value for one prop to subscribed clients, at most 64 KiB.
+fn liveUpdate(channel: string, field: string, document: string) -> Result {
+    if !liveName(field) { return failure("Invalid live prop") }
+    if document.len > liveBytes { return failure("Live value too large") }
+    json.parse(document)?
+    return web.publish(channel, "{\"event\":\"inertia.live\",\"prop\":" + json.quote(field) + ",\"value\":" + document + "}")
 }
 
 extern fn pageData(name: string, props: string, version: string) -> Result

@@ -6,12 +6,14 @@ struct Form {
     body: string
     rules: string
     messages: string
+    labels: string
+    bag: string
 }
 
-extern fn formCheck(body: string, rules: string, only: string, messages: string) -> Result
+extern fn formCheck(body: string, rules: string, only: string, messages: string, labels: string) -> Result
 
 fn start(body: string) -> Form {
-    return Form(body, "", "")
+    return Form(body, "", "", "", "")
 }
 
 fn field(form: Form, key: string, rules: string) -> Form {
@@ -31,10 +33,34 @@ fn message(form: Form, key: string, text: string) -> Form {
     return next
 }
 
+// Name a field in its messages, such as "guests.*.email" as "guest email".
+// The label replaces :attribute, and :other when a rule refers to that field.
+// Error keys remain the submitted paths.
+fn label(form: Form, key: string, name: string) -> Form {
+    next = form
+    if next.labels != "" { next.labels = next.labels + "," }
+    next.labels = next.labels + json.quote(key) + ":" + json.quote(name)
+    return next
+}
+
+// Nest the errors of a failed submission under one name, so a page with
+// several forms can tell them apart. Precognition replies stay flat.
+fn bag(form: Form, name: string) -> Form {
+    next = form
+    next.bag = name
+    return next
+}
+
 fn report(form: Form) -> Result {
     only = ""
     if web.header("Precognition") == "true" { only = web.header("Precognition-Validate-Only") }
-    return formCheck(form.body, "[" + form.rules + "]", only, "{" + form.messages + "}")
+    return formCheck(form.body, "[" + form.rules + "]", only, "{" + form.messages + "}", "{" + form.labels + "}")
+}
+
+// The 422 reply for a nonempty errors object, honoring the form's bag.
+fn invalid(form: Form, errors: string) -> web.Response {
+    if form.bag == "" || web.header("Precognition") == "true" { return response(errors) }
+    return web.data(422, "{\"message\":\"The given data was invalid.\",\"errors\":{" + json.quote(form.bag) + ":" + errors + "}}")
 }
 
 fn response(errors: string) -> web.Response {
@@ -58,6 +84,7 @@ fn validate(form: Form) -> web.Response {
     if !checked.ok { return web.error(500, "Invalid form definition") }
     errors = json.raw(checked.value, "errors")
     if !errors.ok { return web.error(500, "Invalid validation report") }
+    if errors.value != "{}" { return invalid(form, errors.value) }
     return response(errors.value)
 }
 

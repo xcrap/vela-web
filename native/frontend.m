@@ -108,6 +108,16 @@ vx_result vx_ext_pageOption(const char *op, const char *field, const char *value
         settings(@"match")[[NSString stringWithFormat:@"%@.%s", key, value]] = key;
     } else if (!strcmp(op, "history") && ([key isEqual:@"encryptHistory"] || [key isEqual:@"clearHistory"])) {
         settings(@"history")[key] = @(!strcmp(value, "true"));
+    } else if (!strcmp(op, "live")) {
+        // Live props are top-level names served by a same-origin socket path.
+        if (!VWMatch(key, @"[A-Za-z0-9_-]{1,100}") || !VWMatch(@(value), @"/(?!/)[A-Za-z0-9._~/-]{0,200}"))
+            return vx_error("Invalid live prop");
+        settings(@"live")[key] = [@{@"url":@(value)} mutableCopy];
+    } else if (!strcmp(op, "liveThrottle")) {
+        NSMutableDictionary *entry = settings(@"live")[key];
+        if (!entry || !VWMatch(@(value), @"[0-9]{1,5}") || @(value).integerValue > 60000)
+            return vx_error("Invalid live throttle");
+        entry[@"throttle"] = @(@(value).integerValue);
     } else return vx_error("Invalid page option");
     return vx_ok("", 0);
 }
@@ -129,6 +139,8 @@ vx_result vx_ext_pageData(const char *name, const char *json, const char *versio
     NSMutableDictionary *page = [@{@"component":component, @"url":VWCurrent().target ?: @"/",
                                    @"version":@(version), @"props":props} mutableCopy];
     [page addEntriesFromDictionary:settings(@"history")];
+    // Partial reloads replace the page object, so every response keeps the live map.
+    if (settings(@"live").count) page[@"liveProps"] = settings(@"live");
     if (settings(@"flash").count) page[@"flash"] = settings(@"flash");
     NSMutableDictionary *deferred = [NSMutableDictionary dictionary];
     for (NSString *key in settings(@"defer")) {

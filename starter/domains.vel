@@ -1,0 +1,314 @@
+import json
+import router
+import scan
+import web
+
+// Public: an explicit host such as "{account:label}.notes.test" or "api.notes.test:8443".
+// A capture fills one whole DNS label and the last label is always literal.
+// A port written in the pattern must match exactly. Without one, the Host must carry no port.
+struct Domain {
+    name: string
+    scheme: string
+    pattern: string
+}
+
+struct Capture {
+    key: string
+    rule: string
+}
+
+const maxHost = 253
+
+// Public: the Host header sent by the client. Forwarded headers are never consulted.
+fn requestHost() -> string {
+    return web.header("Host")
+}
+
+fn validLabel(label: string) -> bool {
+    if label == "" || label.len > 63 || label[0] == '-' || label[label.len - 1] == '-' { return false }
+    for c in label {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+    }
+    return true
+}
+
+fn validPort(port: string) -> bool {
+    if port == "" || port.len > 5 || port[0] == '0' { return false }
+    value = 0
+    for c in port {
+        if c < '0' || c > '9' { return false }
+        value = value * 10 + c - '0'
+    }
+    return value <= 65535
+}
+
+// The first ':' outside a capture, or the end of the text.
+fn portStart(s: string) -> u64 {
+    open = false
+    for i in 0..s.len {
+        if s[i] == '{' { open = true }
+        if s[i] == '}' { open = false }
+        if s[i] == ':' && !open { return i }
+    }
+    return s.len
+}
+
+fn endOfLabel(s: string, start: u64, stop: u64) -> u64 {
+    i = start
+    while i < stop && s[i] != '.' { i = i + 1 }
+    return i
+}
+
+fn capture(part: string) -> Result<Capture> {
+    if part.len < 3 || part[0] != '{' || part[part.len - 1] != '}' {
+        return failure("Expected a whole host label capture")
+    }
+    inner = slice(part, 1, part.len - 1)?
+    at = 0
+    while at < inner.len && inner[at] != ':' { at = at + 1 }
+    key = slice(inner, 0, at)?
+    rule = "label"
+    if at < inner.len { rule = slice(inner, at + 1, inner.len)? }
+    if !router.validKey(key) { return failure("Invalid host key") }
+    if rule != "label" && rule != "digits" && rule != "alpha" && rule != "hex" {
+        return failure("Unknown host rule " + rule)
+    }
+    return success(Capture(key, rule))
+}
+
+// Rules: label (any DNS label), digits, alpha (a-z) and hex (0-9, a-f).
+fn allows(rule: string, value: string) -> bool {
+    if !validLabel(value) { return false }
+    for c in value {
+        digit = c >= '0' && c <= '9'
+        if rule == "digits" && !digit { return false }
+        if rule == "alpha" && !(c >= 'a' && c <= 'z') { return false }
+        if rule == "hex" && !digit && !(c >= 'a' && c <= 'f') { return false }
+    }
+    return true
+}
+
+// Public: validate a declaration. Success carries its capture keys as "|a|b|".
+fn check(d: Domain) -> Result {
+    if d.scheme != "https" && d.scheme != "http" { return failure("Expected http or https for domain " + d.name) }
+    if !router.validKey(d.name) { return failure("Invalid domain name " + d.name) }
+    p = d.pattern
+    stop = portStart(p)
+    if stop == 0 || stop > maxHost { return failure("Invalid host pattern " + p) }
+    if stop < p.len {
+        port = slice(p, stop + 1, p.len)?
+        if !validPort(port) { return failure("Invalid port in " + p) }
+    }
+    seen = "|"
+    literal = false
+    start = 0
+    while start <= stop {
+        end = endOfLabel(p, start, stop)
+        part = slice(p, start, end)?
+        literal = part == "" || part[0] != '{'
+        if literal {
+            if !validLabel(part) { return failure("Invalid host label in " + p) }
+        } else {
+            c = capture(part)
+            if !c.ok { return failure(c.error + " in " + p) }
+            found = c.value
+            key = found.key
+            if contains(seen, "|" + key + "|") { return failure("Duplicate host parameter " + key) }
+            seen = seen + key + "|"
+        }
+        start = end + 1
+    }
+    if !literal { return failure("The last host label must be literal in " + p) }
+    return success(seen)
+}
+
+// Public: lowercase and validate a Host value. Brackets, user info and trailing dots are refused.
+fn normalize(host: string) -> Result {
+    if host == "" || host.len > maxHost + 6 { return failure("Invalid host") }
+    data = heap(host.len)
+    for i in 0..host.len {
+        c = host[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        data[i] = c
+    }
+    given = scan.asText(data)?
+    stop = portStart(given)
+    if stop == 0 || stop > maxHost { return failure("Invalid host") }
+    if stop < given.len {
+        port = slice(given, stop + 1, given.len)?
+        if !validPort(port) { return failure("Invalid host port") }
+    }
+    start = 0
+    while start <= stop {
+        end = endOfLabel(given, start, stop)
+        part = slice(given, start, end)?
+        if !validLabel(part) { return failure("Invalid host") }
+        start = end + 1
+    }
+    return success(given)
+}
+
+// Public: the host captures as a JSON object, or a failure when the host does not match.
+fn matchHost(d: Domain, host: string) -> Result {
+    check(d)?
+    given = normalize(host)?
+    p = d.pattern
+    stop = portStart(p)
+    at = portStart(given)
+    if slice(p, stop, p.len)? != slice(given, at, given.len)? { return failure("no match") }
+    params = "{"
+    a = 0
+    b = 0
+    while a <= stop && b <= at {
+        end = endOfLabel(p, a, stop)
+        finish = endOfLabel(given, b, at)
+        part = slice(p, a, end)?
+        value = slice(given, b, finish)?
+        if part[0] == '{' {
+            c = capture(part)?
+            if !allows(c.rule, value) { return failure("no match") }
+            if params != "{" { params = params + "," }
+            params = params + json.quote(c.key) + ":" + json.quote(value)
+        } else if part != value {
+            return failure("no match")
+        }
+        a = end + 1
+        b = finish + 1
+    }
+    if a != stop + 1 || b != at + 1 { return failure("no match") }
+    return success(params + "}")
+}
+
+fn overlap(hostKeys: string, pathKeys: string) -> string {
+    start = 1
+    while start < hostKeys.len {
+        end = start
+        while end < hostKeys.len && hostKeys[end] != '|' { end = end + 1 }
+        key = slice(hostKeys, start, end)
+        if key.ok && contains(pathKeys, "|" + key.value + "|") { return key.value }
+        start = end + 1
+    }
+    return ""
+}
+
+fn merge(first: string, second: string) -> Result {
+    if first == "{}" { return success(second) }
+    if second == "{}" { return success(first) }
+    return success(slice(first, 0, first.len - 1)? + "," + slice(second, 1, second.len)?)
+}
+
+fn declare(d: Domain, pattern: string) {
+    hostKeys = check(d)
+    if !hostKeys.ok { fail(hostKeys.error) }
+    pathKeys = router.validatePattern(pattern)
+    if !pathKeys.ok { fail(pathKeys.error + " in " + pattern) }
+    shared = overlap(hostKeys.value, pathKeys.value)
+    if shared != "" { fail("Duplicate route parameter " + shared + " in " + d.pattern + pattern) }
+}
+
+// Public: router.route restricted to one host. Another host neither matches nor adds to Allow.
+// The --routes inventory keeps its METHOD<TAB>PATH rows.
+fn route(r: router.Router, d: Domain, host: string, method: string, pattern: string) -> router.Router {
+    declare(d, pattern)
+    if r.method == "--routes" { return router.route(r, method, pattern) }
+    hostParams = matchHost(d, host)
+    if !hostParams.ok {
+        next = r
+        next.matched = false
+        return next
+    }
+    next = router.route(r, method, pattern)
+    if next.matched {
+        merged = merge(hostParams.value, next.params)
+        if !merged.ok { fail(merged.error) }
+        next.params = merged.value
+    }
+    return next
+}
+
+fn get(r: router.Router, d: Domain, host: string, pattern: string) -> router.Router {
+    return route(r, d, host, "GET", pattern)
+}
+
+fn post(r: router.Router, d: Domain, host: string, pattern: string) -> router.Router {
+    return route(r, d, host, "POST", pattern)
+}
+
+fn put(r: router.Router, d: Domain, host: string, pattern: string) -> router.Router {
+    return route(r, d, host, "PUT", pattern)
+}
+
+fn patch(r: router.Router, d: Domain, host: string, pattern: string) -> router.Router {
+    return route(r, d, host, "PATCH", pattern)
+}
+
+fn delete(r: router.Router, d: Domain, host: string, pattern: string) -> router.Router {
+    return route(r, d, host, "DELETE", pattern)
+}
+
+// Public: look up name in a registry of "name=scheme://pattern" lines.
+fn find(registry: string, name: string) -> Result<Domain> {
+    prefix = name + "="
+    start = 0
+    while start < registry.len {
+        end = start
+        while end < registry.len && registry[end] != 10 { end = end + 1 }
+        line = slice(registry, start, end)?
+        if line.len > prefix.len && slice(line, 0, prefix.len)? == prefix {
+            rest = slice(line, prefix.len, line.len)?
+            at = 0
+            while at < rest.len && rest[at] != ':' { at = at + 1 }
+            if at + 3 > rest.len || slice(rest, at, at + 3)? != "://" {
+                return failure("Expected name=scheme://host for domain " + name)
+            }
+            d = Domain(name, slice(rest, 0, at)?, slice(rest, at + 3, rest.len)?)
+            check(d)?
+            return success(d)
+        }
+        start = end + 1
+    }
+    return failure("Unknown domain " + name)
+}
+
+// Public: find for route declarations. A missing or invalid domain stops the program.
+fn site(registry: string, name: string) -> Domain {
+    d = find(registry, name)
+    if !d.ok { fail(d.error) }
+    return d.value
+}
+
+// Public: an absolute URL. One JSON object fills the host captures and the path keys.
+fn link(d: Domain, path: string, parameters: string) -> Result {
+    hostKeys = check(d)?
+    pathKeys = router.validatePattern(path)?
+    shared = overlap(hostKeys, pathKeys)
+    if shared != "" { return failure("Duplicate route parameter " + shared) }
+    p = d.pattern
+    stop = portStart(p)
+    host = ""
+    start = 0
+    while start <= stop {
+        end = endOfLabel(p, start, stop)
+        part = slice(p, start, end)?
+        if start > 0 { host = host + "." }
+        if part[0] == '{' {
+            c = capture(part)?
+            value = json.getString(parameters, c.key)
+            if !value.ok { return failure("Missing host parameter " + c.key) }
+            if !allows(c.rule, value.value) { return failure("Invalid host parameter " + c.key) }
+            host = host + value.value
+        } else {
+            host = host + part
+        }
+        start = end + 1
+    }
+    if host.len > maxHost { return failure("Host exceeds 253 bytes") }
+    tail = router.path(path, parameters)?
+    return success(d.scheme + "://" + host + slice(p, stop, p.len)? + tail)
+}
+
+// Public: link through a registry name.
+fn named(registry: string, name: string, path: string, parameters: string) -> Result {
+    d = find(registry, name)?
+    return link(d, path, parameters)
+}

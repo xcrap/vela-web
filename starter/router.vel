@@ -51,9 +51,10 @@ fn validKey(key: string) -> bool {
 }
 
 // Check the complete pattern, after nested groups have added their prefixes.
+// Success carries the parameter keys as "|a|b|" so host captures can reject collisions.
 fn validatePattern(pattern: string) -> Result {
     if pattern == "" || pattern[0] != '/' { return failure("Expected a local route") }
-    if !contains(pattern, "{") && !contains(pattern, "}") { return success("") }
+    if !contains(pattern, "{") && !contains(pattern, "}") { return success("|") }
     seen = "|"
     start = 1
     while start < pattern.len {
@@ -71,7 +72,7 @@ fn validatePattern(pattern: string) -> Result {
         }
         start = end + 1
     }
-    return success("")
+    return success(seen)
 }
 
 fn capture(pattern: string, path: string) -> Result {

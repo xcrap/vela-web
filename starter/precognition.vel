@@ -1,0 +1,128 @@
+import forms
+import json
+import web
+
+// Validated input handed to after checks and the action. values maps each
+// validated path, such as "guests.0.email", to its normalized JSON value.
+// only lists the fields a partial preflight selected, empty for all fields.
+struct Valid {
+    values: string
+    only: string
+    preflight: bool
+}
+
+// An after check's verdict. An empty field passes.
+struct Check {
+    field: string
+    message: string
+}
+
+const selectionLimit = 4096
+const fieldLimit = 64
+
+fn pass() -> Check {
+    return Check("", "")
+}
+
+// The message is literal. Use the field name the client validates.
+fn reject(field: string, message: string) -> Check {
+    return Check(field, message)
+}
+
+// A validated string. Fails for an absent, unselected or nonstring field.
+fn value(valid: Valid, key: string) -> Result {
+    return json.getString(valid.values, key)
+}
+
+// A validated value as raw JSON, such as 20, true or null.
+fn raw(valid: Valid, key: string) -> Result {
+    return json.raw(valid.values, key)
+}
+
+fn has(valid: Valid, key: string) -> bool {
+    found = json.raw(valid.values, key)
+    return found.ok
+}
+
+// Comma-separated field paths, as Precognition clients send them.
+fn wellFormed(only: string) -> bool {
+    if only.len > selectionLimit { return false }
+    fields = 1
+    ok = true
+    i = 0
+    while ok && i < only.len {
+        c = only[i]
+        if c == ',' {
+            fields = fields + 1
+        } else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '.' || c == '*' || c == ' ') {
+            ok = false
+        }
+        i = i + 1
+    }
+    return ok && fields <= fieldLimit
+}
+
+// Whether a partial preflight selected the field, by path or rule pattern.
+fn selected(valid: Valid, field: string) -> bool {
+    only = valid.only
+    if only == "" { return true }
+    found = false
+    start = 0
+    i = 0
+    while !found && i <= only.len {
+        if i == only.len || only[i] == ',' {
+            a = start
+            b = i
+            while a < b && only[a] == ' ' { a = a + 1 }
+            while b > a && only[b - 1] == ' ' { b = b - 1 }
+            part = slice(only, a, b)
+            if part.ok && part.value == field { found = true }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// Run the form's rules, then after, then action with the validated input.
+// A preflight (Precognition: true) stops before action: 204 with
+// Precognition-Success when valid, otherwise 422. A partial preflight
+// honors Precognition-Validate-Only and drops after verdicts for other
+// fields. A malformed header returns 400 and an invalid schema 500.
+// After checks only run once every selected rule has passed.
+fn handle(form: forms.Form, after: scoped fn(Valid) -> Check,
+    action: scoped fn(Valid) -> web.Response) -> web.Response {
+    mode = web.header("Precognition")
+    preflight = mode == "true"
+    if mode != "" && !preflight { return web.error(400, "Invalid Precognition header") }
+    only = ""
+    if preflight { only = web.header("Precognition-Validate-Only") }
+    if !wellFormed(only) { return web.error(400, "Invalid Precognition-Validate-Only header") }
+    // Caches must keep a preflight reply apart from the real one.
+    if !preflight { web.setHeader("Vary", "Precognition") }
+    checked = forms.report(form)
+    if !checked.ok { return web.error(500, "Invalid form definition") }
+    errors = json.raw(checked.value, "errors")
+    values = json.raw(checked.value, "values")
+    if !errors.ok || !values.ok { return web.error(500, "Invalid validation report") }
+    if errors.value != "{}" { return forms.invalid(form, errors.value) }
+    valid = Valid(values.value, only, preflight)
+    verdict = after(valid)
+    if verdict.field != "" && selected(valid, verdict.field) {
+        note = verdict.message
+        if note == "" { note = verdict.field + " failed after" }
+        return forms.invalid(form, "{" + json.quote(verdict.field) + ":[" + json.quote(note) + "]}")
+    }
+    if preflight { return forms.response("{}") }
+    return action(valid)
+}
+
+fn none(valid: Valid) -> Check {
+    return Check("", valid.only)  // an empty field always passes
+}
+
+// handle without an after check.
+fn validated(form: forms.Form, action: scoped fn(Valid) -> web.Response) -> web.Response {
+    return handle(form, none, action)
+}

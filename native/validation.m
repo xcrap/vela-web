@@ -311,13 +311,16 @@ static NSArray *rules(NSString *spec) {
     return out;
 }
 
-static NSString *message(NSString *name, NSArray *args, NSString *pattern, NSString *path, NSDictionary *messages) {
+// A label names the field in messages. Error keys always stay the submitted path.
+static NSString *message(NSString *name, NSArray *args, NSString *pattern, NSString *path, NSDictionary *messages,
+                         NSDictionary *labels) {
+    NSString *attribute = labels[path] ?: labels[pattern] ?: path;
     NSString *custom = messages[[path stringByAppendingFormat:@".%@", name]] ?:
         messages[[pattern stringByAppendingFormat:@".%@", name]] ?: messages[name];
-    if (!custom) return [NSString stringWithFormat:@"%@ failed %@", path, name];
+    if (!custom) return [NSString stringWithFormat:@"%@ failed %@", attribute, name];
     NSString *first = args.firstObject ?: @"", *last = args.lastObject ?: @"";
-    NSArray *swaps = @[@[@":attribute", path], @[@":values", [args componentsJoinedByString:@", "]],
-                       @[@":other", first], @[@":value", first], @[@":date", first], @[@":size", first],
+    NSArray *swaps = @[@[@":attribute", attribute], @[@":values", [args componentsJoinedByString:@", "]],
+                       @[@":other", labels[first] ?: first], @[@":value", first], @[@":date", first], @[@":size", first],
                        @[@":digits", first], @[@":min", first], @[@":max", last]];
     for (NSArray *swap in swaps) custom = [custom stringByReplacingOccurrencesOfString:swap[0] withString:swap[1]];
     return custom;
@@ -387,7 +390,8 @@ static BOOL excluded(NSArray *rules, NSDictionary *body, NSArray *indices) {
 }
 
 static void validate(NSString *pattern, NSString *path, NSCountedSet *peers, NSArray *rules, NSDictionary *body,
-                     NSDictionary *messages, NSMutableDictionary *errors, NSMutableDictionary *values) {
+                     NSDictionary *messages, NSDictionary *labels, NSMutableDictionary *errors,
+                     NSMutableDictionary *values) {
     NSMutableArray *indices = [NSMutableArray array];
     NSArray *shape = [pattern componentsSeparatedByString:@"."], *parts = [path componentsSeparatedByString:@"."];
     for (NSUInteger i = 0; i < shape.count && i < parts.count; i++)
@@ -419,7 +423,7 @@ static void validate(NSString *pattern, NSString *path, NSCountedSet *peers, NSA
         if (ok && [name isEqual:@"distinct"] && !array(input) && raw && peers)
             ok = [peers countForObject:distinctKey(raw, args)] < 2;
         if (!ok) {
-            [problems addObject:message(name, args, pattern, path, messages)];
+            [problems addObject:message(name, args, pattern, path, messages, labels)];
             if ([names containsObject:@"bail"]) break;
         }
     }
@@ -428,15 +432,24 @@ static void validate(NSString *pattern, NSString *path, NSCountedSet *peers, NSA
     else if (input && !array(input) && !object(input) && !VWCurrent().uploads[path]) values[path] = input;
 }
 
-vx_result vx_ext_formCheck(const char *json, const char *schema, const char *only, const char *text) {
+// A JSON object of short strings, or nil when it is malformed or too large.
+static NSDictionary *textMap(const char *text, NSUInteger limit) {
+    id map = *text ? [NSJSONSerialization JSONObjectWithData:VWUTF8(@(text)) options:0 error:NULL] : @{};
+    if (!object(map) || [map count] > 256) return nil;
+    for (id key in map)
+        if (!string(key) || !string(map[key]) || [key length] > 256 || [map[key] length] > limit) return nil;
+    return map;
+}
+
+vx_result vx_ext_formCheck(const char *json, const char *schema, const char *only, const char *text,
+                           const char *names) {
     id body = [NSJSONSerialization JSONObjectWithData:VWUTF8(@(json)) options:0 error:NULL];
     id definitions = [NSJSONSerialization JSONObjectWithData:VWUTF8(@(schema)) options:0 error:NULL];
-    id messages = *text ? [NSJSONSerialization JSONObjectWithData:VWUTF8(@(text)) options:0 error:NULL] : @{};
     if (!object(body) || !array(definitions) || [definitions count] > 128) return vx_error("Invalid form or schema");
-    if (!object(messages) || [messages count] > 256) return vx_error("Invalid validation messages");
-    for (id key in messages)
-        if (!string(key) || !string(messages[key]) || [key length] > 256 || [messages[key] length] > 1024)
-            return vx_error("Invalid validation messages");
+    NSDictionary *messages = textMap(text, 1024), *labels = textMap(names, 256);
+    if (!messages) return vx_error("Invalid validation messages");
+    if (!labels) return vx_error("Invalid field labels");
+    if (strlen(only) > 4096) return vx_error("Invalid field selection");
     NSMutableDictionary *errors = [NSMutableDictionary dictionary], *values = [NSMutableDictionary dictionary];
     NSMutableSet *selected = [NSMutableSet set];
     if (*only) for (NSString *field in [@(only) componentsSeparatedByString:@","])
@@ -460,7 +473,7 @@ vx_result vx_ext_formCheck(const char *json, const char *schema, const char *onl
         for (NSString *field in paths) {
             if (++total > 2048) return vx_error("Too many fields");
             if (!selected.count || [selected containsObject:field] || [selected containsObject:pair[0]])
-                validate(pair[0], field, peers, checks, body, messages, errors, values);
+                validate(pair[0], field, peers, checks, body, messages, labels, errors, values);
         }
     }
     NSData *report = [NSJSONSerialization dataWithJSONObject:@{@"errors":errors,

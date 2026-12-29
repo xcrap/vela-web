@@ -13,6 +13,7 @@ CLIENTS = {
 
 def install(app, client):
     shutil.copytree(Path(__file__).parent / "frontend" / client, app / "resources")
+    shutil.copyfile(Path(__file__).parent / "frontend/live-props.mjs", app / "resources/live-props.mjs")
     package = {"private": True, "type": "module", "scripts": {"build": "vite build",
                    "build:ssr": "vite build && vite build --ssr resources/render.js"},
                "devDependencies": {"vite": "8.4.6", **CLIENTS[client]}}

@@ -1,0 +1,77 @@
+import web
+import json
+import stream
+
+// Public: a streamed JSON array. The response opens lazily at the first item
+// or at finish, so a handler can still choose any status until then.
+// limit caps the number of items, zero means no cap.
+struct Writer {
+    items: u64
+    limit: u64
+    live: bool
+    cancelled: bool
+}
+
+// Public: a writer that has not committed the response.
+fn start(limit: u64) -> Writer {
+    return Writer(0, limit, false, false)
+}
+
+// Public: true once the status and headers have been sent.
+fn committed(w: Writer) -> bool {
+    return w.live
+}
+
+// Public: true after cancel or when the limit is reached. Further items are dropped.
+fn cancelled(w: Writer) -> bool {
+    return w.cancelled
+}
+
+fn begin(w: Writer) -> Result<Writer> {
+    if w.live { return success(w) }
+    stream.open("json")?
+    return success(Writer(w.items, w.limit, true, w.cancelled))
+}
+
+// Public: validate and send one JSON value as the next array element.
+// An invalid document fails before anything is written for it.
+fn item(w: Writer, document: string) -> Result<Writer> {
+    if w.cancelled { return success(w) }
+    opened = put(w, document)?
+    count = opened.items + 1
+    return success(Writer(count, opened.limit, true, opened.limit != 0 && count >= opened.limit))
+}
+
+// Public: opt-in cancellation. marker, when not empty, is a final JSON value
+// that tells the client the array was cut short. finish still closes the array.
+fn cancel(w: Writer, marker: string) -> Result<Writer> {
+    if w.cancelled { return success(w) }
+    if marker == "" { return success(Writer(w.items, w.limit, w.live, true)) }
+    opened = put(w, marker)?
+    return success(Writer(opened.items, opened.limit, true, true))
+}
+
+// Validation happens before the first commit, so a bad first value still
+// leaves the handler free to answer with an ordinary error status.
+fn put(w: Writer, document: string) -> Result<Writer> {
+    if document.len == 0 || document.len > 65536 { return failure("A JSON item needs 1 byte to 64 KiB") }
+    json.parse(document)?
+    opened = begin(w)?
+    stream.streamText("json", document)?
+    return success(opened)
+}
+
+// Public: close the array. An unopened writer sends an empty array.
+fn finish(w: Writer) -> web.Response {
+    opened = begin(w)
+    if !opened.ok { return web.error(500, "Stream could not be opened") }
+    return stream.finish()
+}
+
+// Public: report a failure. Before commitment the client receives this status.
+// After commitment the host closes the connection without the final chunk,
+// so the client sees an incomplete response rather than a valid array.
+fn stop(w: Writer, status: u64, message: string) -> web.Response {
+    if w.live { return web.error(500, message) }
+    return web.error(status, message)
+}

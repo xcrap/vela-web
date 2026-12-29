@@ -1,0 +1,237 @@
+import json
+import scan
+import sqlite
+
+// Bounded long-poll fallback for clients without WebSockets. Each stream is
+// one tenant and channel. Only granted members read or publish, a recipient
+// sees its own private events, and a grant never reveals earlier history.
+const keep = 1000
+const ttl = 3600
+const members = 1000
+const idBytes = 128
+const nameBytes = 64
+const dataBytes = 8192
+const pageLimit = 100
+const maxWait = 25000
+const interval = 100
+
+struct Page {
+    since: u64
+    head: u64
+    low: u64
+    count: u64
+    last: u64
+    events: string
+}
+
+// Run once from an application migration. Nothing installs these tables by default.
+fn install(database: string) -> Result {
+    sqlite.batch(database, "BEGIN IMMEDIATE; " +
+        "CREATE TABLE IF NOT EXISTS _vx_poll_streams(stream TEXT PRIMARY KEY, " +
+        "head INTEGER NOT NULL DEFAULT 0, floor_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID; " +
+        "CREATE TABLE IF NOT EXISTS _vx_poll_members(stream TEXT NOT NULL, member TEXT NOT NULL, " +
+        "since INTEGER NOT NULL, PRIMARY KEY(stream, member)) WITHOUT ROWID; " +
+        "CREATE TABLE IF NOT EXISTS _vx_poll_events(stream TEXT NOT NULL, seq INTEGER NOT NULL, " +
+        "sender TEXT NOT NULL, recipient TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL, " +
+        "created_at INTEGER NOT NULL, PRIMARY KEY(stream, seq)) WITHOUT ROWID; COMMIT")?
+    return success("")
+}
+
+fn plain(value: string, limit: u64) -> bool {
+    if value.len == 0 || value.len > limit { return false }
+    for c in value {
+        if c < 32 || c == 127 { return false }
+    }
+    return true
+}
+
+fn named(value: string) -> bool {
+    if value.len == 0 || value.len > nameBytes { return false }
+    for c in value {
+        word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !word && c != '.' && c != '_' && c != '-' && c != ':' { return false }
+    }
+    return true
+}
+
+fn stream(tenant: string, channel: string) -> Result {
+    if !plain(tenant, idBytes) { return failure("invalid poll tenant") }
+    if !named(channel) { return failure("invalid poll channel") }
+    return success("[" + json.quote(tenant) + "," + json.quote(channel) + "]")
+}
+
+fn member(user: string) -> Result {
+    if !plain(user, idBytes) { return failure("invalid poll member") }
+    return success(user)
+}
+
+fn whole(value: string) -> Result<u64> {
+    n = scan.integer(value, 0)
+    if value.len == 0 || n.end != value.len || n.value < 0 { return failure("invalid poll number") }
+    return success(u64(n.value))
+}
+
+// Parse a client cursor: 1 to 19 ASCII digits.
+fn parseCursor(value: string) -> Result<u64> {
+    if value.len == 0 || value.len > 19 { return failure("invalid poll cursor") }
+    for c in value {
+        if c < '0' || c > '9' { return failure("invalid poll cursor") }
+    }
+    return whole(value)
+}
+
+// Admit the authenticated user. A new member starts at the current head.
+// Granting again keeps the original start. At most 1,000 members per stream.
+fn grant(database: string, tenant: string, channel: string, user: string) -> Result {
+    key = stream(tenant, channel)?
+    who = member(user)?
+    rows = sqlite.batch(database, "DROP TABLE IF EXISTS temp.ga; BEGIN IMMEDIATE; CREATE TEMP TABLE ga AS SELECT ? AS stream, ? AS member; " +
+        "INSERT INTO _vx_poll_streams(stream) SELECT stream FROM ga WHERE true ON CONFLICT DO NOTHING; " +
+        "INSERT INTO _vx_poll_members(stream,member,since) SELECT ga.stream,ga.member,s.head " +
+        "FROM ga JOIN _vx_poll_streams s ON s.stream=ga.stream " +
+        "WHERE (SELECT count(*) FROM _vx_poll_members m WHERE m.stream=ga.stream) < " + text(members) +
+        " ON CONFLICT DO NOTHING; COMMIT; " +
+        "SELECT EXISTS(SELECT 1 FROM _vx_poll_members m JOIN ga ON m.stream=ga.stream AND m.member=ga.member) AS ok",
+        key, who)?
+    if json.get(json.at(rows, 0)?, "ok")? != "1" { return failure("poll member limit reached") }
+    return success("")
+}
+
+// Idempotent. Retained events stay, but the user can no longer read them.
+fn revoke(database: string, tenant: string, channel: string, user: string) -> Result {
+    key = stream(tenant, channel)?
+    who = member(user)?
+    return sqlite.exec(database, "DELETE FROM _vx_poll_members WHERE stream=? AND member=?", key, who)
+}
+
+// The sender must be a member. A nonempty recipient must be a member too and
+// is the only reader of the event. Data is JSON of at most 8 KiB. Returns the
+// event's cursor. Keeps the newest 1,000 events per stream for one hour.
+fn publish(database: string, tenant: string, sender: string, channel: string, recipient: string,
+           event: string, data: string) -> Result<u64> {
+    key = stream(tenant, channel)?
+    origin = member(sender)?
+    if recipient != "" { member(recipient)? }
+    if !named(event) { return failure("invalid poll event") }
+    if data.len == 0 || data.len > dataBytes { return failure("invalid poll data") }
+    checked = json.parse(data)
+    if !checked.ok { return failure("invalid poll data") }
+    args = "{\"stream\":" + json.quote(key) + ",\"sender\":" + json.quote(origin) +
+        ",\"recipient\":" + json.quote(recipient) + ",\"event\":" + json.quote(event) +
+        ",\"data\":" + json.quote(data) + "}"
+    rows = sqlite.batch(database, "DROP TABLE IF EXISTS temp.pa; DROP TABLE IF EXISTS temp.pok; " +
+        "DROP TABLE IF EXISTS temp.bumped; BEGIN IMMEDIATE; " +
+        "CREATE TEMP TABLE pa AS SELECT json_extract(j,'$.stream') AS stream, json_extract(j,'$.sender') AS sender, " +
+        "json_extract(j,'$.recipient') AS recipient, json_extract(j,'$.event') AS event, " +
+        "json_extract(j,'$.data') AS data FROM (SELECT ? AS j); " +
+        "CREATE TEMP TABLE pok AS SELECT " +
+        "EXISTS(SELECT 1 FROM _vx_poll_members m WHERE m.stream=pa.stream AND m.member=pa.sender) AS sender_ok, " +
+        "(pa.recipient='' OR EXISTS(SELECT 1 FROM _vx_poll_members m WHERE m.stream=pa.stream " +
+        "AND m.member=pa.recipient)) AS recipient_ok FROM pa; " +
+        "UPDATE _vx_poll_streams SET head=head+1 WHERE stream=(SELECT stream FROM pa) " +
+        "AND (SELECT sender_ok AND recipient_ok FROM pok); " +
+        "CREATE TEMP TABLE bumped AS SELECT changes() AS n; " +
+        "INSERT INTO _vx_poll_events(stream,seq,sender,recipient,event,data,created_at) " +
+        "SELECT pa.stream,s.head,pa.sender,pa.recipient,pa.event,pa.data,unixepoch() " +
+        "FROM pa JOIN _vx_poll_streams s ON s.stream=pa.stream WHERE (SELECT n FROM bumped)=1; " +
+        retain(true) + "COMMIT; " +
+        "SELECT o.sender_ok AS sender_ok, o.recipient_ok AS recipient_ok, b.n AS changed, " +
+        "(SELECT head FROM _vx_poll_streams WHERE stream=(SELECT stream FROM pa)) AS head FROM pok o, bumped b",
+        args)?
+    row = json.at(rows, 0)?
+    if json.get(row, "sender_ok")? != "1" { return failure("poll channel unavailable") }
+    if json.get(row, "recipient_ok")? != "1" { return failure("unknown poll recipient") }
+    if json.get(row, "changed")? != "1" { return failure("poll channel unavailable") }
+    return whole(json.get(row, "head")?)
+}
+
+// Raise each selected floor past events beyond the count or age limit, then
+// delete them. The scoped form touches only the publishing stream.
+fn retain(scoped: bool) -> string {
+    update = ""
+    remove = ""
+    if scoped {
+        update = "WHERE stream=(SELECT stream FROM pa)"
+        remove = " AND stream=(SELECT stream FROM pa)"
+    }
+    return "UPDATE _vx_poll_streams SET floor_seq=MAX(floor_seq, head-" + text(keep) +
+        ", COALESCE((SELECT MAX(e.seq) FROM _vx_poll_events e WHERE e.stream=_vx_poll_streams.stream " +
+        "AND e.created_at<=unixepoch()-" + text(ttl) + "),0)) " + update + "; " +
+        "DELETE FROM _vx_poll_events WHERE seq<=(SELECT s.floor_seq FROM _vx_poll_streams s " +
+        "WHERE s.stream=_vx_poll_events.stream)" + remove + "; "
+}
+
+// Apply retention to every stream, for a scheduled job. Returns events removed.
+fn prune(database: string) -> Result<u64> {
+    rows = sqlite.batch(database, "DROP TABLE IF EXISTS temp.pruned; BEGIN IMMEDIATE; " + retain(false) +
+        "CREATE TEMP TABLE pruned AS SELECT changes() AS n; COMMIT; SELECT n FROM pruned")?
+    return whole(json.get(json.at(rows, 0)?, "n")?)
+}
+
+// One SQLite snapshot of the member, stream bounds and the visible page.
+fn fetch(database: string, key: string, who: string, cursor: u64, limit: u64) -> Result<Page> {
+    rows = sqlite.query(database, "WITH a AS (SELECT ? AS stream, ? AS member, " +
+        "CAST(? AS INTEGER) AS cursor, CAST(? AS INTEGER) AS lim), " +
+        "m AS (SELECT p.since FROM _vx_poll_members p JOIN a ON p.stream=a.stream AND p.member=a.member), " +
+        "s AS (SELECT st.head AS head, MAX(st.floor_seq, COALESCE((SELECT MAX(e.seq) FROM _vx_poll_events e " +
+        "WHERE e.stream=st.stream AND e.created_at<=unixepoch()-" + text(ttl) + "),0)) AS low " +
+        "FROM _vx_poll_streams st JOIN a ON st.stream=a.stream), " +
+        "v AS (SELECT e.seq,e.event,e.sender,e.data,e.created_at FROM _vx_poll_events e JOIN a ON e.stream=a.stream " +
+        "WHERE e.seq>a.cursor AND e.seq>(SELECT since FROM m) AND e.seq>(SELECT low FROM s) " +
+        "AND e.seq<=(SELECT head FROM s) AND (e.recipient='' OR e.recipient=a.member) " +
+        "ORDER BY e.seq LIMIT (SELECT lim FROM a)) " +
+        "SELECT EXISTS(SELECT 1 FROM m) AS ok, COALESCE((SELECT since FROM m),0) AS since, " +
+        "COALESCE((SELECT head FROM s),0) AS head, COALESCE((SELECT low FROM s),0) AS low, " +
+        "(SELECT count(*) FROM v) AS n, COALESCE((SELECT MAX(seq) FROM v),0) AS last, " +
+        "(SELECT json_group_array(json_object('cursor',seq,'event',event,'sender',sender," +
+        "'data',json(data),'at',created_at)) FROM (SELECT * FROM v ORDER BY seq)) AS events",
+        key, who, text(cursor), text(limit))?
+    row = json.at(rows, 0)?
+    if json.get(row, "ok")? != "1" { return failure("poll channel unavailable") }
+    return success(Page(whole(json.get(row, "since")?)?, whole(json.get(row, "head")?)?,
+        whole(json.get(row, "low")?)?, whole(json.get(row, "n")?)?, whole(json.get(row, "last")?)?,
+        json.getString(row, "events")?))
+}
+
+// A cursor is stale when it is ahead of the stream or when events the member
+// was entitled to have been dropped by retention since that cursor.
+fn stale(page: Page, cursor: u64) -> bool {
+    return cursor > page.head || (cursor < page.low && page.since < page.low)
+}
+
+// Events after cursor that this member may see, oldest first, 1 to 100 per
+// page. With none ready, wait up to wait ms (0 to 25,000) for one. The wait is
+// also cut to the request's remaining poll budget: half of
+// VELA_REQUEST_TIMEOUT_MS, at most 25 s, shared by every read in the request.
+// Returns {"cursor":N,"stale":false,"events":[...]}. A stale cursor returns
+// the head with "stale":true and no events, so the client reloads its state.
+fn read(database: string, tenant: string, user: string, channel: string, cursor: u64,
+        limit: u64, wait: u64) -> Result {
+    key = stream(tenant, channel)?
+    who = member(user)?
+    if limit == 0 || limit > pageLimit { return failure("invalid poll limit") }
+    if wait > maxWait { return failure("invalid poll wait") }
+    page = fetch(database, key, who, cursor, limit)?
+    if page.count == 0 && !stale(page, cursor) && wait > 0 {
+        budget = pollingBudget(wait)
+        start = pollingNow()
+        elapsed = u64(0)
+        while page.count == 0 && !stale(page, cursor) && elapsed < budget {
+            step = budget - elapsed
+            if step > interval { step = interval }
+            pollingPause(step)
+            page = fetch(database, key, who, cursor, limit)?
+            elapsed = pollingNow() - start
+        }
+    }
+    if stale(page, cursor) {
+        return success("{\"cursor\":" + text(page.head) + ",\"stale\":true,\"events\":[]}")
+    }
+    resume = page.head
+    if page.count == limit { resume = page.last }
+    return success("{\"cursor\":" + text(resume) + ",\"stale\":false,\"events\":" + page.events + "}")
+}
+
+extern fn pollingBudget(requested: u64) -> u64
+extern fn pollingNow() -> u64
+extern fn pollingPause(milliseconds: u64)

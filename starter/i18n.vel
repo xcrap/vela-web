@@ -2,17 +2,56 @@ import json
 import fields
 import template
 
-// A regional catalog overrides its language one message at a time.
+fn lowered(s: string) -> string {
+    out = ""
+    mark = 0
+    for i in 0..s.len {
+        c = s[i]
+        if c >= 'A' && c <= 'Z' {
+            before = slice(s, mark, i)
+            letter = slice("abcdefghijklmnopqrstuvwxyz", c - 'A', c - 'A' + 1)
+            out = out + before.value + letter.value
+            mark = i + 1
+        }
+    }
+    rest = slice(s, mark, s.len)
+    return out + rest.value
+}
+
+// A regional catalog overrides its language one message at a time. Rules
+// compare the lowercase language, so EN and pt-br choose like en and pt-BR.
 fn language(locale: string) -> string {
     i = 0
     while i < locale.len {
         if locale[i] == '-' || locale[i] == '_' {
             prefix = slice(locale, 0, i)
-            return prefix.value
+            return lowered(prefix.value)
         }
         i = i + 1
     }
-    return locale
+    return lowered(locale)
+}
+
+// The lowercase region subtag after the language and any script, such as br
+// in pt-Latn-BR or 419 in es-419, or "" before a singleton like -x-.
+fn region(locale: string) -> string {
+    start = 0
+    first = true
+    i = 0
+    while i <= locale.len {
+        if i == locale.len || locale[i] == '-' || locale[i] == '_' {
+            size = i - start
+            if !first && size == 1 { return "" }
+            if !first && ((size == 2 && locale[start] > '9') || (size == 3 && locale[start] <= '9')) {
+                part = slice(locale, start, i)
+                return lowered(part.value)
+            }
+            first = false
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return ""
 }
 
 fn validLocale(locale: string) -> bool {
@@ -55,16 +94,37 @@ fn catalog(locale: string) -> Result {
     return success(source.value)
 }
 
-// An exact count, then the category, then other. A plain key has no form.
-fn pick(source: string, key: string, exact: string, form: string) -> Result {
-    if form == "" { return json.getString(source, key) }
+// An exact count, then the category. A plain key has no form.
+fn strict(source: string, name: string, exact: string, form: string) -> Result {
+    if form == "" { return json.getString(source, name) }
     if exact != "" {
-        found = json.getString(source, key + "." + exact)
+        found = json.getString(source, name + "." + exact)
         if found.ok { return found }
     }
-    chosen = json.getString(source, key + "." + form)
-    if chosen.ok || form == "other" { return chosen }
-    return json.getString(source, key + ".other")
+    return json.getString(source, name + "." + form)
+}
+
+// A context is written key@context, so save@menu refines save. Within one
+// catalog the contextual entry wins, then the plain key, and other comes last
+// so a contextual other never hides a plain form for the actual count.
+fn pickIn(source: string, key: string, context: string, group: string, exact: string, form: string) -> Result {
+    refined = key + "@" + context + group
+    if context != "" {
+        found = strict(source, refined, exact, form)
+        if found.ok { return found }
+    }
+    plain = strict(source, key + group, exact, form)
+    if plain.ok || form == "" || form == "other" { return plain }
+    if context != "" {
+        spare = json.getString(source, refined + ".other")
+        if spare.ok { return spare }
+    }
+    return json.getString(source, key + group + ".other")
+}
+
+// An exact count, then the category, then other.
+fn pick(source: string, key: string, exact: string, form: string) -> Result {
+    return pickIn(source, key, "", "", exact, form)
 }
 
 // One catalog, without parents or a fallback language.
@@ -72,6 +132,15 @@ fn catalogEntry(locale: string, key: string, exact: string, form: string) -> Res
     source = catalog(locale)?
     if source == "" { return failure("Missing catalog for " + locale) }
     return pick(source, key, exact, form)
+}
+
+// Contexts are short names of letters, digits, - and _. "" means none.
+fn validContext(context: string) -> bool {
+    if context.len > 64 { return false }
+    for c in context {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    return true
 }
 
 fn lookup(locale: string, key: string) -> Result {
@@ -84,8 +153,10 @@ fn lookupCount(locale: string, key: string, count: u64, form: string) -> Result 
 
 // Drop one part at a time, keeping the requested region's rule for its
 // parents. A separate fallback language then starts with its own rule.
-fn choose(locale: string, fallback: string, key: string, exact: string, form: string, other: string, missing: string) -> Result {
+// A catalog nearer the requested locale beats a context found further away.
+fn choose(locale: string, fallback: string, key: string, context: string, group: string, exact: string, form: string, other: string, missing: string) -> Result {
     if !validLocale(locale) || !validLocale(fallback) { return failure("Invalid locale") }
+    if !validContext(context) { return failure("Invalid translation context " + context) }
     current = locale
     rule = form
     next = fallback
@@ -93,7 +164,7 @@ fn choose(locale: string, fallback: string, key: string, exact: string, form: st
     while current != "" {
         source = catalog(current)?
         if source != "" {
-            found = pick(source, key, exact, rule)
+            found = pickIn(source, key, context, group, exact, rule)
             if found.ok { return found }
         }
         current = parent(current)?
@@ -106,8 +177,16 @@ fn choose(locale: string, fallback: string, key: string, exact: string, form: st
     return failure(missing)
 }
 
+fn translateInWithFallback(locale: string, context: string, key: string, fallback: string) -> Result {
+    return choose(locale, fallback, key, context, "", "", "", "", "Missing translation for " + key)
+}
+
+fn translateIn(locale: string, context: string, key: string) -> Result {
+    return translateInWithFallback(locale, context, key, "en")
+}
+
 fn translateWithFallback(locale: string, key: string, fallback: string) -> Result {
-    return choose(locale, fallback, key, "", "", "", "Missing translation for " + key)
+    return translateInWithFallback(locale, "", key, fallback)
 }
 
 fn translate(locale: string, key: string) -> Result {
@@ -319,10 +398,16 @@ fn formatHtml(locale: string, key: string, data: string) -> Result {
     return formatWithFallback(locale, key, data, "en", true)
 }
 
+fn formatIn(locale: string, context: string, key: string, data: string) -> Result {
+    return substitute(translateInWithFallback(locale, context, key, "en")?, data, false)
+}
+
+fn formatHtmlIn(locale: string, context: string, key: string, data: string) -> Result {
+    return substitute(translateInWithFallback(locale, context, key, "en")?, data, true)
+}
+
 fn brazilian(locale: string) -> bool {
-    if locale.len < 5 || (locale.len > 5 && locale[5] != '-' && locale[5] != '_') { return false }
-    region = slice(locale, 0, 5)
-    return region.value == "pt-BR" || region.value == "pt_BR"
+    return language(locale) == "pt" && region(locale) == "br"
 }
 
 // CLDR categories for whole numbers. Fractions need separate rules.
@@ -419,8 +504,76 @@ fn rangeCategory(locale: string, low: u64, high: u64) -> string {
     return end
 }
 
+fn formName(index: u64) -> string {
+    if index == 0 { return "zero" }
+    if index == 1 { return "one" }
+    if index == 2 { return "two" }
+    if index == 3 { return "few" }
+    if index == 4 { return "many" }
+    return "other"
+}
+
+// Every rule repeats within 0 to 200 apart from the millions.
+fn uses(locale: string, form: string) -> bool {
+    n = 0
+    while n <= 200 {
+        if category(locale, n) == form { return true }
+        n = n + 1
+    }
+    return category(locale, 1000000) == form
+}
+
+// The categories whole numbers reach, in CLDR order, as a JSON array.
+fn pluralForms(locale: string) -> string {
+    out = ""
+    for i in 0..6 {
+        name = formName(i)
+        if uses(locale, name) {
+            if out != "" { out = out + "," }
+            out = out + "\"" + name + "\""
+        }
+    }
+    return "[" + out + "]"
+}
+
+fn hasForm(locale: string, key: string, form: string) -> Result<bool> {
+    current = locale
+    while current != "" {
+        source = catalog(current)?
+        if source != "" {
+            entry = json.getString(source, key + "." + form)
+            if entry.ok { return success(true) }
+        }
+        current = parent(current)?
+    }
+    return success(false)
+}
+
+// Categories the locale reaches with no key.<form> in its catalog or parents,
+// which would fall back to other. The fallback language is not consulted.
+fn missingForms(locale: string, key: string) -> Result {
+    if !validLocale(locale) { return failure("Invalid locale") }
+    out = ""
+    for i in 0..6 {
+        name = formName(i)
+        if uses(locale, name) {
+            present = hasForm(locale, key, name)?
+            if !present {
+                if out != "" { out = out + "," }
+                out = out + "\"" + name + "\""
+            }
+        }
+    }
+    return success("[" + out + "]")
+}
+
+fn pluralEntryIn(locale: string, context: string, key: string, count: u64, fallback: string) -> Result {
+    return choose(locale, fallback, key, context, "", text(count), category(locale, count), category(fallback, count),
+        "Missing plural form")
+}
+
 fn pluralEntry(locale: string, key: string, count: u64, fallback: string) -> Result {
-    return choose(locale, fallback, key, text(count), category(locale, count), category(fallback, count), "Missing plural form")
+    return pluralEntryIn(locale, "", key, count, fallback)
 }
 
 // Reserve count so the displayed number always matches the chosen form.
@@ -448,17 +601,35 @@ fn pluralText(locale: string, key: string, count: u64, data: string) -> Result {
     return substitute(pluralEntry(locale, key, count, "en")?, counted(data, count)?, false)
 }
 
+// key@context.<form> first in each catalog, then the plain forms.
+fn pluralIn(locale: string, context: string, key: string, count: u64, data: string) -> Result {
+    return template.render(pluralEntryIn(locale, context, key, count, "en")?, counted(data, count)?)
+}
+
+fn pluralTextIn(locale: string, context: string, key: string, count: u64, data: string) -> Result {
+    return substitute(pluralEntryIn(locale, context, key, count, "en")?, counted(data, count)?, false)
+}
+
 // Ranges read key.range.<category>, then key.range.other, with the reserved
 // fields from and to. Equal bounds are allowed. Reversed bounds are an error.
-fn pluralRangeWithFallback(locale: string, key: string, low: u64, high: u64, data: string, fallback: string, html: bool) -> Result {
+// A context reads key@context.range.<category> first.
+fn rangeIn(locale: string, context: string, key: string, low: u64, high: u64, data: string, fallback: string, html: bool) -> Result {
     if low > high { return failure("Range starts after it ends") }
-    choice = choose(locale, fallback, key + ".range", "", rangeCategory(locale, low, high),
+    choice = choose(locale, fallback, key, context, ".range", "", rangeCategory(locale, low, high),
         rangeCategory(fallback, low, high), "Missing range form for " + key)?
     joined = withFields(data, "\"from\":" + text(low) + ",\"to\":" + text(high))?
     left = json.raw(data, "from")
     right = json.raw(data, "to")
     if left.ok || right.ok { return failure("Reserved range field from or to") }
     return substitute(choice, joined, html)
+}
+
+fn pluralRangeWithFallback(locale: string, key: string, low: u64, high: u64, data: string, fallback: string, html: bool) -> Result {
+    return rangeIn(locale, "", key, low, high, data, fallback, html)
+}
+
+fn pluralRangeIn(locale: string, context: string, key: string, low: u64, high: u64, data: string, html: bool) -> Result {
+    return rangeIn(locale, context, key, low, high, data, "en", html)
 }
 
 fn pluralRangeMessage(locale: string, key: string, low: u64, high: u64, data: string) -> Result {
@@ -471,4 +642,65 @@ fn pluralRangeText(locale: string, key: string, low: u64, high: u64, data: strin
 
 fn pluralRange(locale: string, key: string, low: u64, high: u64) -> Result {
     return pluralRangeMessage(locale, key, low, high, "{}")
+}
+
+// CLDR separators for Latin digits. minimum is the number of integer digits
+// before the first group appears (4 or 5) and indian groups by two after
+// the last three. Unlisted languages use the English marks.
+struct Marks { group: string, decimal: string, minimum: u64, indian: bool }
+
+fn marks(locale: string) -> Marks {
+    base = language(locale)
+    area = region(locale)
+    // No-break space U+00A0 and narrow no-break space U+202F.
+    wide = json.getString("{\"s\":\"\\u00a0\"}", "s")
+    narrow = json.getString("{\"s\":\"\\u202f\"}", "s")
+    nbsp = wide.value
+    if (base == "de" || base == "it") && among(area, "|ch|li|") { return Marks("’", ".", 4, false) }
+    if base == "de" && area == "at" { return Marks(nbsp, ",", 4, false) }
+    if base == "pt" && area != "" && area != "br" { return Marks(nbsp, ",", 5, false) }
+    if base == "es" && among(area, "|419|mx|pr|us|") { return Marks(",", ".", 4, false) }
+    if base == "es" { return Marks(".", ",", 5, false) }
+    if base == "fr" && area == "ca" { return Marks(nbsp, ",", 4, false) }
+    if base == "fr" { return Marks(narrow.value, ",", 4, false) }
+    if base == "hi" || (base == "en" && area == "in") { return Marks(",", ".", 4, true) }
+    if base == "pl" { return Marks(nbsp, ",", 5, false) }
+    if among(base, "|ca|da|de|el|hr|id|it|nl|pt|ro|sl|sr|tr|vi|") { return Marks(".", ",", 4, false) }
+    if among(base, "|cs|fi|hu|nb|no|ru|sk|sv|uk|") { return Marks(nbsp, ",", 4, false) }
+    return Marks(",", ".", 4, false)
+}
+
+fn grouped(digits: string, style: Marks) -> string {
+    if digits.len < style.minimum { return digits }
+    out = ""
+    end = digits.len
+    size = 3
+    while end > 0 {
+        start = 0
+        if end > size { start = end - size }
+        piece = slice(digits, start, end)
+        if out == "" { out = piece.value } else { out = piece.value + style.group + out }
+        end = start
+        if style.indian { size = 2 }
+    }
+    return out
+}
+
+// A whole number with the locale's group separator: 1,234,567 in en,
+// 1.234.567 in de and 12,34,567 in hi.
+fn formatNumber(locale: string, value: u64) -> string {
+    return grouped(text(value), marks(locale))
+}
+
+// A fixed-point value with places decimals, so 123456 with 2 places is
+// 1,234.56 in en and 1.234,56 in de. No rounding, at most 19 places.
+fn formatDecimal(locale: string, value: u64, places: u64) -> Result {
+    if places > 19 { return failure("At most 19 decimal places") }
+    style = marks(locale)
+    digits = text(value)
+    while digits.len <= places { digits = "0" + digits }
+    if places == 0 { return success(grouped(digits, style)) }
+    whole = slice(digits, 0, digits.len - places)?
+    fraction = slice(digits, digits.len - places, digits.len)?
+    return success(grouped(whole, style) + style.decimal + fraction)
 }
