@@ -4,6 +4,7 @@ import json
 import orm
 import ormsearch
 import ormVector
+import scan
 import searchOutbox
 import strings
 import support
@@ -100,8 +101,14 @@ fn publish(target: orm.Query, index: Index, current: orm.Query, id: string, orig
     if json.get(row, "id")? != id || input(row, index)? != original {
         return failure("Embedding input changed during delivery")
     }
-    live = orm.whereCompare(current, "lease_until", ">", text(support.unixTime()))
-    if orm.forUpdate(orm.page(live, 1, 1))? == "[]" { return failure("Embedding lease changed") }
+    // Take the clock sample after any wait for the outbox lock.
+    locked = orm.execute(orm.page(current, 1, 1), "forUpdate", "lease_until")?
+    if locked == "[]" { return failure("Embedding lease changed") }
+    until = json.get(json.at(locked, 0)?, "lease_until")?
+    expiry = scan.integer(until, 0)
+    if expiry.end != until.len || expiry.value <= 0 || u64(expiry.value) <= support.unixTime() {
+        return failure("Embedding lease expired")
+    }
     if json.raw(row, index.column)? != replacement {
         fields = "{" + json.quote(index.column) + ":" + replacement + "}"
         if orm.update(target, fields)? != "1" { return failure("Could not save embedding") }

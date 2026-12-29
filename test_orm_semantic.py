@@ -84,6 +84,12 @@ fn run(path: string, op: string) -> Result {
         if op == "failure" { return failure("Private embedding failure") }
         if op == "wrong" { return success("[1,2,3]") }
         if op == "zero" { return success("[0,0]") }
+        if op == "expired" || op == "invalid-deadline" {
+            entry = orm.where(orm.table(path, "_vx_search_outbox"), "doc_id", "1")
+            deadline = "0"
+            if op == "invalid-deadline" { deadline = "\"tomorrow\"" }
+            orm.update(entry, "{\"lease_until\":" + deadline + "}")?
+        }
         if op == "race" || op == "supersede" {
             notes = orm.table(path, "notes")
             one = orm.where(notes, "id", "1")
@@ -184,6 +190,14 @@ class Semantic(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT title,embedding FROM notes").fetchone(), ("Revised", None))
         self.assertEqual(self.client("drain"), [1, 0, 0])
         self.assertEqual(self.queued(), [])
+
+    def test_expired_or_invalid_lease_does_not_publish(self):
+        self.client("create")
+        for count, op in enumerate(("expired", "invalid-deadline"), 1):
+            self.db.execute("UPDATE _vx_search_outbox SET available_at=0")
+            self.assertEqual(self.client(op), [0, 0, 1])
+            self.assertEqual(self.queued(), [("1", count)])
+            self.assertEqual(self.db.execute("SELECT embedding FROM notes").fetchone(), (None,))
 
     def test_backfill_and_projected_lock_skip_unrelated_blobs(self):
         self.db.execute("ALTER TABLE notes ADD COLUMN attachment BLOB")
