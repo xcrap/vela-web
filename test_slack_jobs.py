@@ -241,6 +241,32 @@ class SlackJobs(AuthHarness):
         self.work()
         self.assertEqual(len(self.gateway.commands), 1)
 
+    def test_lease_failure_is_local_to_the_reserved_job(self):
+        self.send()
+        for attempt, refusal in enumerate(("ABORT,'provider-detail'", "IGNORE"), start=1):
+            self.db.execute(f"""CREATE TRIGGER reject_lease BEFORE UPDATE OF lease ON _vx_slack_replies
+                WHEN NEW.lease IS NOT NULL BEGIN SELECT RAISE({refusal}); END""")
+            with self.db:
+                self.db.execute("UPDATE _vx_jobs SET available_at=0")
+            with patch.object(queue, "execute") as execute:
+                self.work(failed=True)
+                execute.assert_not_called()
+            error, attempts, lease = self.db.execute("""SELECT error,attempts,lease FROM _vx_jobs
+                JOIN _vx_slack_replies ON job_id=id""").fetchone()
+            self.assertEqual((error, attempts, lease), ("Slack response lease unavailable", attempt, None))
+            self.db.execute("DROP TRIGGER reject_lease")
+        self.assertFalse(self.gateway.commands)
+        with self.db:
+            self.db.execute("INSERT INTO _vx_jobs(name,payload,available_at) VALUES('other','{}',0)")
+        with patch.object(queue, "execute", return_value=("", None)) as execute:
+            self.work()
+            self.assertEqual(execute.call_args.args[3], "other")
+            self.assertIsNone(execute.call_args.kwargs["reply_lease"])
+        with self.db:
+            self.db.execute("UPDATE _vx_jobs SET available_at=0")
+        self.work()
+        self.assertEqual(len(self.gateway.commands), 1)
+
     def test_unconfirmed_delivery_is_never_replayed(self):
         self.gateway.status, self.gateway.reply = 307, b"provider-detail"
         self.send()

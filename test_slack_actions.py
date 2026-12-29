@@ -232,6 +232,21 @@ class SlackActions(AuthHarness):
         self.send(body)
         self.assertEqual(len(self.jobs()), 1)
 
+    def test_silently_skipped_receipt_or_job_cannot_acknowledge_a_new_action(self):
+        body = form(PAYLOAD)
+        other = form(dict(PAYLOAD, user={"id": "U12"}))
+        self.send(body)
+        for table in ("_vx_jobs", "_vx_slack_actions"):
+            self.db.execute(f"CREATE TRIGGER skip BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END")
+            self.send(other, 503)
+            self.send(body)  # A duplicate still succeeds without inserting either row.
+            self.assertEqual(len(self.jobs()), 1)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM _vx_slack_actions").fetchone(), (1,))
+            self.db.execute("DROP TRIGGER skip")
+        self.send(other)
+        self.send(other)
+        self.assertEqual([data["user"] for _, data in self.jobs()], ["U11", "U12"])
+
     def test_remote_driver_does_not_fall_back_to_local_jobs(self):
         self.start_worker({**self.environment(), "VELA_QUEUE_DRIVER": "redis"})
         self.send(form(PAYLOAD), 503)

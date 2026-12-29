@@ -5,6 +5,7 @@ from hashlib import sha256
 import os
 import selectors
 import signal
+import sqlite3
 import subprocess
 import time
 
@@ -155,15 +156,21 @@ def _slack_lease(db, job):
         return
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_vx_slack_replies'").fetchone():
         return
+    # Ordinary jobs need neither a random grant nor a second write transaction.
+    if not db.execute("""SELECT 1 FROM _vx_slack_replies WHERE job_id=? AND lease IS NULL
+                         AND expires_at>unixepoch()""", (job.number,)).fetchone():
+        return
     lease = f"{job.generation}:{os.getpid()}:{os.urandom(32).hex()}"
     with db:
-        if db.execute("""UPDATE _vx_slack_replies SET lease=? WHERE job_id=? AND lease IS NULL AND expires_at>unixepoch()
+        grant = db.execute("""UPDATE _vx_slack_replies SET lease=? WHERE job_id=? AND lease IS NULL AND expires_at>unixepoch()
                 AND EXISTS (SELECT 1 FROM _vx_jobs WHERE id=job_id AND generation=? AND attempts=?
                     AND name=? AND payload=? AND failed_at IS NULL AND error IS NULL
                     AND available_at>unixepoch()+30)""",
                 (sha256(lease.encode()).digest(), job.number, job.generation, job.attempt,
-                 job.name, job.payload)).rowcount:
-            return lease
+                 job.name, job.payload))
+        if grant.rowcount != 1:
+            raise sqlite3.IntegrityError("Slack response lease not granted")
+    return lease
 
 
 def local_attempt(db, app, database, program, prefer_flow):
@@ -180,9 +187,15 @@ def local_attempt(db, app, database, program, prefer_flow):
         return db.execute("SELECT 1 FROM _vx_jobs WHERE id=? AND generation=? AND failed_at IS NULL",
                           (job.number, job.generation)).fetchone()
 
-    _, error = execute(app, database, program, job.name, job.payload, job.timeout,
-                       token=f"job:{job.number}", current=current, attempt=job.attempt,
-                       reply_lease=_slack_lease(db, job))
+    try:
+        lease = _slack_lease(db, job)
+    except (sqlite3.Error, OSError):
+        # Fail this reservation before running the handler. Keep provider and
+        # database details out of job errors and let the next job proceed.
+        error = "Slack response lease unavailable"
+    else:
+        _, error = execute(app, database, program, job.name, job.payload, job.timeout,
+                           token=f"job:{job.number}", current=current, attempt=job.attempt, reply_lease=lease)
     try:
         finish(db, job, error)
     except ValueError:
@@ -196,7 +209,6 @@ def work(app, database, program, args, remote, *, external=None):
     """Use a separate SQLite connection per thread. Drain on restart or SIGTERM."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
-    import sqlite3
     import threading
     from . import distributed, redis
 

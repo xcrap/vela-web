@@ -504,12 +504,19 @@ fn queueAction(database: string, a: Interaction, job: string) -> Result {
         return success("")
     }
     // Cover the entire ±300 second signature window even for a fast worker.
+    // The connection-local table is empty on replay. For a new click each
+    // insert must change exactly one row, even if a trigger uses RAISE(IGNORE).
     return sqlite.batch(database,
         "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS _vx_slack_actions(" +
         "receipt TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID; " +
         "CREATE INDEX IF NOT EXISTS _vx_slack_expiry ON _vx_slack_actions(expires_at); " +
         "DELETE FROM _vx_slack_actions WHERE expires_at<=unixepoch(); " +
-        "INSERT INTO _vx_slack_actions VALUES(?,unixepoch()+601) ON CONFLICT(receipt) DO NOTHING; " +
-        "INSERT INTO _vx_jobs(name,payload) SELECT ?,? WHERE changes()=1; COMMIT",
+        "CREATE TEMP TABLE pending_action(receipt TEXT, inserted INTEGER CHECK(inserted=1)); " +
+        "INSERT INTO pending_action SELECT ?1,1 WHERE NOT EXISTS " +
+        "(SELECT 1 FROM _vx_slack_actions WHERE receipt=?1); " +
+        "INSERT INTO _vx_slack_actions SELECT receipt,unixepoch()+601 FROM pending_action; " +
+        "UPDATE pending_action SET inserted=changes(); " +
+        "INSERT INTO _vx_jobs(name,payload) SELECT ?,? FROM pending_action; " +
+        "UPDATE pending_action SET inserted=changes(); COMMIT",
         receipt, job, data)
 }
