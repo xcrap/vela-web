@@ -1,6 +1,6 @@
 # Persistent Vela Web worker
 
-Use this mode with trusted local applications on Apple Silicon or [Linux ARM64](../../../docs/linux.md). Each process handles one request at a time on `127.0.0.1`. Python builds and starts the worker. HTTP parsing, request dispatch and response writing run in the compiled process.
+Use this mode with trusted local applications on Apple Silicon or [Linux ARM64](https://github.com/xcrap/vela/blob/main/docs/linux.md). Each process handles one request at a time on `127.0.0.1`. Python builds and starts the worker. HTTP parsing, request dispatch and response writing run in the compiled process.
 
 On Linux ARM64, install the SQLite and llhttp development packages for the system compiler. The [Linux manifest](linux.link) supplies the adapter sources.
 
@@ -41,7 +41,7 @@ The supervisor replaces failed workers, delaying repeated replacements by up to 
 
 [server.vel](server.vel) imports the application as `main` and calls `main.dispatch(request)`. Provide `fn dispatch(request: web.Request) -> web.Response` in the app’s `main.vel`. Keep `fn main()` for ordinary CLI mode and route listing. The worker bypasses that entry point.
 
-Before starting the listener, each worker offers SQLite [72 KiB of process-local page storage](../../vela-sqlite/src/worker.c). SQLite can reuse the allocation across connections. Each query still opens the database, reads the current data and closes the statement and connection. The 16 slots hold typical 4 KiB pages plus metadata. SQLite allocates larger or excess pages on its heap and keeps its default allocator if the configuration is unavailable.
+Before starting the listener, each worker offers SQLite [72 KiB of process-local page storage](https://github.com/xcrap/vela-sqlite/blob/main/src/worker.c). SQLite can reuse the allocation across connections. Each query still opens the database, reads the current data and closes the statement and connection. The 16 slots hold typical 4 KiB pages plus metadata. SQLite allocates larger or excess pages on its heap and keeps its default allocator if the configuration is unavailable.
 
 [server.c](server.c) holds one accepted connection and two owned Vela strings for its decoded path and body. The handler receives its own references. The worker drops the originals and closes the socket after replying. A disconnected peer cannot terminate the worker through SIGPIPE.
 

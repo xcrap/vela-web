@@ -28,7 +28,7 @@ Open the notebook, visit `/api/notes` and open [the inspector](http://127.0.0.1:
 
 ### Checked route handlers
 
-For an extra route, replace the last return in `dispatch` in [main.vel](../starter/main.vel) with this block. It uses a [scoped callback](../../../docs/callbacks.md#scoped-captures).
+For an extra route, replace the last return in `dispatch` in [main.vel](../starter/main.vel) with this block. It uses a [scoped callback](https://github.com/xcrap/vela/blob/main/docs/callbacks.md#scoped-captures).
 
 ```vela
 group = routes.start(request, r)

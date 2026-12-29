@@ -1,5 +1,17 @@
 # Vela Web
 
+## Workspace checkout
+
+This repository is pinned at `packages/vela-web` in the [Vela workspace](https://github.com/xcrap/vela). Build and test from the workspace root so the compiler and shared fixtures match.
+
+```sh
+git clone --recurse-submodules https://github.com/xcrap/vela.git
+cd vela
+git -C packages/vela-web switch -c my-change
+```
+
+For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
+
 Vela Web runs full MVC applications on Apple Silicon and [GNU/Linux ARM64](LINUX.md). Routes, middleware, models, validation, templates and jobs live in `.vel` files. The [starter notebook](starter/) has a shared notes feed, a JSON API, account registration and private binary uploads. The native HTTP listener dispatches each handler to a supervised worker. The supervisor replaces a failed worker and returns a generic error if headers have not been sent. A failing stream closes early.
 
 See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable guides](https://xcrap.github.io/vela/docs/web/). For a deployment, read [Running a release](docs/deployment.md) and [Laravel Rust feature coverage](docs/coverage.md). The reference deployment runs behind a trusted HTTPS proxy on one host. The full framework, portable and concurrent starters have integration tests on both platforms. The framework is still under development.
@@ -12,11 +24,11 @@ See the [Vela Web homepage](https://xcrap.github.io/vela/web/) and [searchable g
 | [Concurrent notebook](PORTABLE.md#concurrent-starter) with `http.run`, isolated handlers and SQLite routes | `./vela web new APP --concurrent` | Apple Silicon macOS and Linux ARM64 |
 | [Portable notebook](PORTABLE.md) with Python transport and compiled SQLite handlers, or the native pool with `--native` | `./vela web --portable new APP` | Apple Silicon macOS and Linux ARM64 |
 
-On Linux, install the [native framework libraries](LINUX.md) first. A plain `web new` falls back to the portable starter if Clang or a compatible `gnustep-config` is missing. Portable projects have a `.vela-portable` marker. Keep it when moving an app. Run `./vela web --portable --help` to see the portable commands. The [server benchmarks](bench/README.md) continue to use [example/](example/) and the portable [llhttp worker](native/README.md) for all three languages. The [Linux guide](../../docs/linux.md) covers cross-building that worker.
+On Linux, install the [native framework libraries](LINUX.md) first. A plain `web new` falls back to the portable starter if Clang or a compatible `gnustep-config` is missing. Portable projects have a `.vela-portable` marker. Keep it when moving an app. Run `./vela web --portable --help` to see the portable commands. The [server benchmarks](bench/README.md) continue to use [example/](example/) and the portable [llhttp worker](native/README.md) for all three languages. The [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md) covers cross-building that worker.
 
 ## Run the notebook
 
-Use the [Vela toolchain](../../README.md) with Python 3.9 or newer. The default app uses the system SQLite library and needs no Python package installation. Run these commands from the workspace root with a new directory.
+Use the [Vela toolchain](https://github.com/xcrap/vela/blob/main/README.md) with Python 3.9 or newer. The default app uses the system SQLite library and needs no Python package installation. Run these commands from the workspace root with a new directory.
 
 ```sh
 app=.build/field-book

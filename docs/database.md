@@ -365,7 +365,7 @@ fn createPair(db: string) -> Result {
 }
 ```
 
-`orm.transaction(db, work)` begins a transaction, invokes the [checked callback](../../../docs/callbacks.md#scoped-captures) once with the database and returns the callback's result after commit. Returning failure or propagating an error with `?` rolls back that scope. A nested transaction uses a savepoint. Keep the transaction boundaries in the helper. External effects such as sending a message cannot be rolled back.
+`orm.transaction(db, work)` begins a transaction, invokes the [checked callback](https://github.com/xcrap/vela/blob/main/docs/callbacks.md#scoped-captures) once with the database and returns the callback's result after commit. Returning failure or propagating an error with `?` rolls back that scope. A nested transaction uses a savepoint. Keep the transaction boundaries in the helper. External effects such as sending a message cannot be rolled back.
 
 For manual control, call `orm.begin(db)?` and then `return orm.finish(db, writePair(db))`. Pass the entire result to `finish` so both paths reach it. Direct `commit(db)` and `rollback(db)` calls are also available. Nested calls to `begin` create savepoints, up to 32 levels including the outer transaction. A SQL failure blocks further statements at that level until rollback. The host discards connections with unfinished transactions after the handler returns. Keep schema operations outside data transactions on MySQL and MariaDB.
 

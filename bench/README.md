@@ -17,10 +17,10 @@ Each request opens a fresh TCP connection to an ephemeral port on 127.0.0.1. The
 SELECT id, title FROM notes ORDER BY id DESC LIMIT 20
 ```
 
-- [Vela](../example/main.vel) runs the full notebook router, controller, model and generic SQLite row encoder, built with [worker.build](../worker.py). Its [SQLite adapter](../../vela-sqlite/README.md) uses a private, synchronous `SQLITE_OPEN_NOMUTEX` connection per request and builds the returned Vela string directly. The shared transport validates each JSON response in all three implementations.
+- [Vela](../example/main.vel) runs the full notebook router, controller, model and generic SQLite row encoder, built with [worker.build](../worker.py). Its [SQLite adapter](https://github.com/xcrap/vela-sqlite/blob/main/README.md) uses a private, synchronous `SQLITE_OPEN_NOMUTEX` connection per request and builds the returned Vela string directly. The shared transport validates each JSON response in all three implementations.
 - [Blood](blood/main.blood) and [Rust](notes.rs) are optimized callbacks dedicated to this endpoint. Each checks the method and path, drives SQLite and serializes the known two-column schema. A [C bridge](callback.c) holds the request references, copies each title to a 120-byte stack slot and converts the finished JSON once to the transport's owned string format. The Vela runtime [library entry](runtime.vel) supplies the shared transport helpers.
 
-The Vela worker offers SQLite [16 reusable memory slots](../../vela-sqlite/src/worker.c) at startup for a total of 72 KiB per process. Blood and Rust use SQLite's default page allocator. Each language still opens and closes one connection per request and prepares and executes the same SQL every time. The page storage keeps no live statements or query results between requests.
+The Vela worker offers SQLite [16 reusable memory slots](https://github.com/xcrap/vela-sqlite/blob/main/src/worker.c) at startup for a total of 72 KiB per process. Blood and Rust use SQLite's default page allocator. Each language still opens and closes one connection per request and prepares and executes the same SQL every time. The page storage keeps no live statements or query results between requests.
 
 The comparison measures this route on a common server. It includes the cost of Vela's general-purpose MVC and query APIs. It does not evaluate rival web frameworks, TLS or HTTP keep-alive.
 
@@ -43,4 +43,4 @@ The [runner](run.py) shuffles all six permutations of the three languages in eac
 
 The primary metric is server process user plus system CPU per request. A [Darwin helper](usage.c) reads the live worker counters at batch boundaries. The runner checks the clock scale against the driver's own `getrusage` totals. Client wall time includes loopback I/O, Python and response checks. Raw batch totals are nanoseconds. Summary quartiles use per-request batch averages. Startup summaries are per launch.
 
-The [shared comparison](../../../bench/run.py) requires a median CPU reduction of at least 3% and a directionally aligned two-sided paired sign test at p ≤ 0.025 for each rival. The reverse rule indicates a loss. Other outcomes are inconclusive. The JSON report preserves the toolchains, build settings, source and fixture hashes, orders and measurements.
+The [shared comparison](https://github.com/xcrap/vela/blob/main/bench/run.py) requires a median CPU reduction of at least 3% and a directionally aligned two-sided paired sign test at p ≤ 0.025 for each rival. The reverse rule indicates a loss. Other outcomes are inconclusive. The JSON report preserves the toolchains, build settings, source and fixture hashes, orders and measurements.

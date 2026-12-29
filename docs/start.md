@@ -17,7 +17,7 @@ All three starters run on **macOS on Apple Silicon** and **[GNU/Linux ARM64](../
 On Apple Silicon, install Rust, the Xcode Command Line Tools and Python 3.9 or later. On Linux, clone the repository first and follow the [native installation guide](../LINUX.md) before running the Web commands. The first run builds the compiler. This walkthrough uses the full framework and the system SQLite library.
 
 ```sh
-git clone https://github.com/xcrap/vela.git
+git clone --recurse-submodules https://github.com/xcrap/vela.git
 cd vela
 ./vela web --framework new notes
 ./vela web test notes

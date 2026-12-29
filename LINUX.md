@@ -2,11 +2,11 @@
 
 Run the full framework on native GNU/Linux ARM64. The reference host is **Debian 13 on AArch64** with glibc 2.38 or newer and a mounted `/proc` filesystem. The supervisor uses `/proc/self/exe` to replace workers. Applications use the same Vela controllers, models, templates and jobs on Linux and Apple Silicon. Each process runs a native executable. Python handles the management commands.
 
-For a smaller notebook without the GNUstep dependencies, see [Portable Web](PORTABLE.md). The [compiler guide](../../docs/linux.md) explains the separate Linux cross-build workflow. Build full framework releases on the target operating system. Linux x86-64 and musl are unsupported.
+For a smaller notebook without the GNUstep dependencies, see [Portable Web](PORTABLE.md). The [compiler guide](https://github.com/xcrap/vela/blob/main/docs/linux.md) explains the separate Linux cross-build workflow. Build full framework releases on the target operating system. Linux x86-64 and musl are unsupported.
 
 ## Prepare Debian
 
-Install a current Rust compiler as described in the [Vela toolchain guide](../../docs/linux.md). From a Vela checkout, check the machine type and install the native build dependencies.
+Install a current Rust compiler as described in the [Vela toolchain guide](https://github.com/xcrap/vela/blob/main/docs/linux.md). From a Vela checkout, check the machine type and install the native build dependencies.
 
 ```sh
 uname -sm
@@ -78,7 +78,7 @@ Follow [Running a release](docs/deployment.md) to create the key, migrate persis
 
 ## Check the framework
 
-Run as an ordinary user. The complete package suite includes the smaller notebooks and needs `libllhttp-dev`, Cargo and the [concurrent transport](../vela-http/CONCURRENT.md#building-the-native-transport). Configure the [integration fixtures](docs/testing.md#framework-ci) for strict runs.
+Run as an ordinary user. The complete package suite includes the smaller notebooks and needs `libllhttp-dev` and the [concurrent transport](https://github.com/xcrap/vela-http/blob/main/CONCURRENT.md#build-and-test). Configure the [integration fixtures](docs/testing.md#framework-ci) for strict runs.
 
 ```sh
 python3 -B -W error packages/vela-web/ci.py --framework -v

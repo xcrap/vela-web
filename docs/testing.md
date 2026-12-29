@@ -171,13 +171,13 @@ Each file in `tests/browser/*.json` has its own server, database and browser. Ea
 
 ## Framework CI
 
-From the checkout root run `python3 -B packages/vela-web/ci.py -v`. This is the package test command. Use `--list` to inspect the suites without running them. Both Apple Silicon macOS and GNU/Linux ARM64 run portable CLI, native parser, process pool, concurrent HTTP, handler isolation and deployment plan checks. Both also run `framework_tests.py` with the application and adapter suites when the full host is available. Linux checks for Clang and a modern `gnustep-config` on PATH. Use `--framework` to require the host or `--portable-only` to select the smaller subset. A strict integration run requires the full host unless the portable scope was selected explicitly. See [Linux prerequisites](../../../docs/linux.md) and [the transport build](../../vela-http/CONCURRENT.md#building-the-native-transport). The multiplexed HTTP/2 isolation test uses two streams on one loopback socket. It runs on both platforms with the Python standard library. The portable native tests require llhttp. The concurrent build needs the locked Cargo transport or a compatible configured Linux archive.
+From the checkout root run `python3 -B packages/vela-web/ci.py -v`. This is the package test command. Use `--list` to inspect the suites without running them. Both Apple Silicon macOS and GNU/Linux ARM64 run portable CLI, native parser, process pool, concurrent HTTP, handler isolation and deployment plan checks. Both also run `framework_tests.py` with the application and adapter suites when the full host is available. Linux checks for Clang and a modern `gnustep-config` on PATH. Use `--framework` to require the host or `--portable-only` to select the smaller subset. A strict integration run requires the full host unless the portable scope was selected explicitly. See [Linux prerequisites](https://github.com/xcrap/vela/blob/main/docs/linux.md) and [the transport build](https://github.com/xcrap/vela-http/blob/main/CONCURRENT.md#build-and-test). The multiplexed HTTP/2 isolation test uses two streams on one loopback socket. It runs on both platforms with the Python standard library. The portable native tests require llhttp. The compiler embeds the pinned Vela HTTP sources.
 
 The [CI entry point](../ci.py) groups skipped checks by prerequisite. Any failed test exits nonzero. Add `--require NAME` repeatedly to fail on selected skips, or `--require-integrations` to fail on any skip in the platform's selected suites.
 
 | Name | Runner setup |
 | --- | --- |
-| `deploy` | Native Linux ARM64, or the [Linux cross-build](../../../docs/linux.md) toolchain with `VELA_LINUX_SYSROOT` on a Mac |
+| `deploy` | Native Linux ARM64, or the [Linux cross-build](https://github.com/xcrap/vela/blob/main/docs/linux.md) toolchain with `VELA_LINUX_SYSROOT` on a Mac |
 | `databases` | [PostgreSQL and MariaDB fixtures](database.md#driver-checks). Requiring this sets `VELA_WEB_TEST_SERVERS=1`. |
 | `mysql` | `VELA_TEST_MYSQL_HOME` for a private Oracle MySQL instance |
 | `redis` | `VELA_TEST_REDIS_SERVER` for a TLS-enabled Redis executable |
@@ -186,10 +186,10 @@ The [CI entry point](../ci.py) groups skipped checks by prerequisite. Any failed
 | `caddy` | `VELA_TEST_CADDY` for a local TLS proxy |
 | `libsodium` | Homebrew libsodium or Debian `libsodium-dev` for encryption checks |
 
-For a Mac with a prepared GNU/Linux ARM64 sysroot and cached Cargo dependencies, use the following command. If the matching Rust target lives outside the default toolchain, point `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` at its Rust sysroot using `--sysroot=/path/to/rust`. This is separate from the C and system library sysroot.
+On a Mac with a prepared GNU/Linux ARM64 sysroot, run the deployment check with the following command.
 
 ```sh
-VELA_LINUX_SYSROOT=/path/to/arm64-sysroot CARGO_NET_OFFLINE=true \
+VELA_LINUX_SYSROOT=/path/to/arm64-sysroot \
   python3 -B packages/vela-web/ci.py --portable-only --require deploy
 ```
 
@@ -211,7 +211,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - run: python3 -B packages/vela-web/ci.py --framework --require-integrations -v
-        env:
-          CARGO_NET_OFFLINE: "true"
 ```

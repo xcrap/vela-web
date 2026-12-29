@@ -6,7 +6,7 @@ Build a local MVC app with native Vela routes, controllers, views and SQLite que
 
 ## Start a project
 
-Use the [Vela toolchain](../../README.md) and Python 3.9 or newer. From the repository root, run
+Use the [Vela toolchain](https://github.com/xcrap/vela/blob/main/README.md) and Python 3.9 or newer. From the repository root, run
 
 ```sh
 ./vela web --portable new .build/notes
@@ -79,7 +79,7 @@ Use trusted apps and synthetic data. Other local processes can reach the server 
 
 ## Concurrent starter
 
-Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [Linux ARM64](../../docs/linux.md). Install Python 3 for the CLI and the [SQLite and llhttp development libraries](native/README.md) for the Web adapter. The [HTTP transport](../vela-http/CONCURRENT.md#build-and-test) builds from Vela source with the application. Start in a fresh project directory.
+Run the notebook with `http.run` and checked Vela handlers on Apple Silicon or [Linux ARM64](https://github.com/xcrap/vela/blob/main/docs/linux.md). Install Python 3 for the CLI and the [SQLite and llhttp development libraries](native/README.md) for the Web adapter. The [HTTP transport](https://github.com/xcrap/vela-http/blob/main/CONCURRENT.md#build-and-test) builds from Vela source with the application. Start in a fresh project directory.
 
 ```sh
 ./vela web new .build/parallel-notes --concurrent
@@ -109,7 +109,7 @@ The [bridge](concurrent/bridge.c) checks Host, Origin, method, content, form and
 | Callback exits during dispatch | The broker stops its application worker and frees the slot |
 | Abrupt HTTP process loss | The broker stops the pool. A guard pipe also interrupts workers if the broker dies. |
 
-Use `serve --handler-timeout-ms 8000` to change the deadline from the 5000 ms default, within 1–300000 ms. It starts at the application call and covers channel I/O and any necessary replacement. Network reads, admission and response writes have separate [transport limits](../vela-http/CONCURRENT.md#limits-and-shutdown). The broker discards a failed worker and starts a replacement when the slot is needed again. Other workers and other HTTP/2 streams continue. The broker never replays requests. A write may have committed before a crash, timeout or disconnect. Use application-level idempotency before retrying.
+Use `serve --handler-timeout-ms 8000` to change the deadline from the 5000 ms default, within 1–300000 ms. It starts at the application call and covers channel I/O and any necessary replacement. Network reads, admission and response writes have separate [transport limits](https://github.com/xcrap/vela-http/blob/main/CONCURRENT.md#limits-and-shutdown). The broker discards a failed worker and starts a replacement when the slot is needed again. Other workers and other HTTP/2 streams continue. The broker never replays requests. A write may have committed before a crash, timeout or disconnect. Use application-level idempotency before retrying.
 
 HTTP sessions, pending transfers and direct listeners are released at the end of each invocation. A process can retain other native state. Process separation protects against application exits and traps. It provides no sandbox against malicious code and cannot recover a fatal error in the HTTP process itself. Use trusted applications, protect diagnostic logs and keep the listener on loopback.
 
@@ -130,11 +130,11 @@ if left.status != 200 || right.status != 200 { return web.error(502, "Provider r
 return web.html(200, escapeHtml(left.body) + escapeHtml(right.body))
 ```
 
-Each call occupies a worker until it returns. Use the async HTTP client inside these handlers. The fork-based [reactor job pool](../../docs/jobs.md) requires a single-threaded parent and is unsuitable for a process with a supervisor watcher thread.
+Each call occupies a worker until it returns. Use the async HTTP client inside these handlers. The fork-based [reactor job pool](https://github.com/xcrap/vela/blob/main/docs/jobs.md) requires a single-threaded parent and is unsuitable for a process with a supervisor watcher thread.
 
 ### GNU/Linux ARM64 deployment plan
 
-Generate a directory for review. On Apple Silicon use Zig and supply an [ARM64 sysroot with SQLite and llhttp](../../docs/linux.md#from-macos). On a native GNU/Linux ARM64 host omit `--sysroot`.
+Generate a directory for review. On Apple Silicon use Zig and supply an [ARM64 sysroot with SQLite and llhttp](https://github.com/xcrap/vela/blob/main/docs/linux.md#from-macos). On a native GNU/Linux ARM64 host omit `--sysroot`.
 
 ```sh
 ./vela web deploy:plan .build/parallel-notes -o .build/notes-linux \
