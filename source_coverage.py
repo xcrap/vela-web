@@ -27,7 +27,7 @@ def arguments(suite, percentage):
 
 def parser(work, src):
     # Compile a position reader against the compiler's own grammar and scanner.
-    for name in ("ast.rs", "parse.rs", "parse"):
+    for name in ("ast.rs", "tree.rs", "parse.rs", "parse"):
         (work / name).symlink_to(src / name)
     for name in ("lexer.rs", "lexer"):
         if (src / "parse" / name).exists():
@@ -36,7 +36,9 @@ def parser(work, src):
     flags = ["-D_vela_scan_word=vela_scan_word", "-D_vela_scan_trivia=vela_scan_trivia"] if sys.platform == "linux" else []
     subprocess.run(["cc", "-x", "assembler-with-cpp", *flags, "-c", src / "scan.s", "-o", scan], check=True)
     shutil.copyfile(TOOLS / "positions.rs", work / "positions.rs")
-    subprocess.run(["rustc", "--edition", "2021", "-A", "dead_code", "-C", f"link-arg={scan}",
+    # Vela 0.8 adds two leaf statements. Keep exhaustive matching on both trees.
+    syntax = ["--cfg", "web_loop_control"] if "pub const BREAK:" in (src / "tree.rs").read_text() else []
+    subprocess.run(["rustc", "--edition", "2021", *syntax, "-A", "dead_code", "-C", f"link-arg={scan}",
                     work / "positions.rs", "-o", exe], check=True)
     return exe
 

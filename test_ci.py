@@ -3,10 +3,25 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import ci
+
+
+class Runtime(unittest.TestCase):
+    def test_linux_build_includes_sqlite_and_sockets(self):
+        # Exercise the actual runtime selection on both hosts without requiring GNUstep.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "linux").mkdir()
+            (work / "linux/entry.c").write_text(
+                '#include "core.c"\nvoid probe(void) { (void)&vx_sql; (void)&vx_net_new; }\n'
+            )
+            source = ci.HERE.parent / "vela/src"
+            ci.linux_build.runtime(work, work, source, work)
 
 
 class Policy(unittest.TestCase):

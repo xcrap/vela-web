@@ -32,11 +32,11 @@ def compiler(native):
 def runtime(work, cache, source, native):
     # core.c includes the runtime and package implementations as a single unit.
     # Cache only complete compilations and invalidate on changes to any input.
-    cc = ["clang", "-O2", "-fPIE", "-ffunction-sections", "-fdata-sections", "-DVX_full", "-I", str(source)]
+    cc = ["clang", "-O2", "-fPIE", "-ffunction-sections", "-fdata-sections", "-DVX_dbserver", "-I", str(source)]
     entry = native / "linux/entry.c"
     digest = sha256(repr(cc).encode())
     for directory in (source, source / "runtime", *(source.parents[1] / ("vela-" + package) / "src"
-                      for package in ("sqlite", "json", "http"))):
+                      for package in ("sqlite", "json"))):
         for path in sorted(directory.glob("*.[ch]")):
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
