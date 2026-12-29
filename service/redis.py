@@ -9,7 +9,7 @@ import socket
 import ssl
 import time
 
-from . import redis_cluster as cluster
+from . import calendar_jobs, redis_cluster as cluster
 
 
 def read_reply(stream, *, routing=False):
@@ -142,7 +142,7 @@ def raw(*args, key=None):
 def install():
     root = Path(__file__).parent
     library = "\n".join((root / (name + ".lua")).read_text()
-                        for name in ("queue", "batches", "workflow", "dispatch"))
+                        for name in ("queue", "calendar", "cache", "batches", "workflow", "dispatch"))
     client = Client()
     targets = client.nodes
     if len(targets) > 1:
@@ -165,6 +165,8 @@ def namespace():
 
 
 def call(operation, *args):
+    if operation == "schedule:run" and not args:
+        return calendar_jobs.tick_remote(call)
     prefix = namespace()
     keys = [prefix + k for k in ("state", "ready", "reserved", "failed", "schedule", "runs", "history", "flags")]
     return raw("FCALL", "vela_queue_v1", len(keys), *keys, operation, *args, key=keys[0])

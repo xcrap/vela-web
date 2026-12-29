@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
+from datetime import datetime
 import io
 import json
 import os
@@ -14,7 +15,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from service import redis
+from service import calendar_jobs, redis
 from test_services import HERE, SCRATCH, fixture
 from test_services_production import certificates, secure_redis, PROGRAM
 import release
@@ -32,8 +33,34 @@ class Distributed(unittest.TestCase):
         app = cls.root / "source"
         cls.bundle = cls.root / "bundle"
         shutil.copytree(HERE / "starter", app)
-        (app / "main.vel").write_text("import batches\nimport json\n" + PROGRAM.replace("    op = arg(1)", """
+        (app / "main.vel").write_text("import batches\nimport json\nimport schedule\nimport cache\n" + PROGRAM.replace("    op = arg(1)", """
     op = arg(1)
+    if op == "--job-stdin" && arg(2) == "cacheRefresh" {
+        cache.revalidate(arg(4), services.jobInput()?, fn[](key) {
+            if services.jobAttempt() == 1 { return failure("force retry") }
+            return success("refreshed")
+        })?
+        return
+    }
+    if op == "flex" {
+        print(cache.flexible(arg(2), "report", 60, 600, "cacheRefresh", fn[](key) { return success(arg(3)) })?)
+    }
+    if op == "lookup" {
+        item = cache.lookup(arg(2), "report", 30)?
+        print(item.value + "|" + item.lease)
+    }
+    if op == "cache-set" { cache.store(arg(2), "report", arg(3), 60, 600)? }
+    if op == "cache-drop" { cache.forget(arg(2), "report")? }
+    if op == "cache-release" { cache.release(arg(2), "report", arg(3))? }
+    if op == "cache-refresh" {
+        if cache.refresh(arg(2), "report", arg(3), arg(4), 60, 600)? { print("stored") }
+    }
+    if op == "cache-add" { print(text(cache.increment(arg(2), "report", 1, 120)?)) }
+    if op == "cache-sub" { print(text(cache.decrement(arg(2), "report", 2, 60)?)) }
+    if op == "cache-count" { print(text(cache.counter(arg(2), "report")?)) }
+    if op == "cache-reset" { cache.resetCounter(arg(2), "report")? }
+    if op == "at" { schedule.daily(arg(2), "islands", "count", arg(3), arg(4), "Atlantic/Azores")? }
+    if op == "unregister" { schedule.remove(arg(2), "islands")? }
     if op == "chain-jobs" { batches.chain(arg(2), arg(3), arg(4))? }
     if op == "extend-jobs" { batches.add(arg(2), arg(3), "part", arg(4))? }
     if op == "after-jobs" { batches.after(arg(2), arg(3), arg(4), "count")? }
@@ -172,9 +199,13 @@ class Distributed(unittest.TestCase):
             # The seed owns demo:other, node 2 owns demo:many, node 3 owns demo:default.
             for queue in ("other", "many", "default"):
                 with patch.dict(os.environ, VELA_QUEUE=queue):
+                    self.assertEqual(self.invoke(self.a, "flex", queue), queue)
+                    self.assertEqual(self.invoke(self.b, "lookup"), queue + "|")
+                    self.invoke(self.a, "at", queue, "00:30")
+                    self.assertEqual(self.calendar_tick("2024-10-27T00:30"), 1)
                     self.invoke(self.a, "once", json.dumps({"recipient": "ana", "message": queue}))
                     self.assertEqual(json.loads(self.web(self.b, "queue:stats")),
-                                     [{"state": "ready", "count": 1}])
+                                     [{"state": "ready", "count": 2}])
                     self.web(self.b, "queue:work")
             inbox = json.loads(self.web(self.b, "notifications:list", "ana"))
             self.assertEqual(sorted(msg["message"] for msg in inbox), ["default", "many", "other"])
@@ -301,6 +332,132 @@ class Distributed(unittest.TestCase):
             with ThreadPoolExecutor(4) as pool:
                 results = list(pool.map(lambda v: self.invoke(v, "count"), [self.a, self.b] * 4))
             self.assertEqual(sorted(results), list("12345678"))
+
+    def calendar_tick(self, stamp, workers=1):
+        # Keep the real Redis clock fence, but convert the zones at a fixed
+        # instant so the transition tests do not depend on the CI wall clock.
+        now = int(datetime.fromisoformat(stamp + '+00:00').timestamp())
+        convert = calendar_jobs.local_times
+        with patch.object(calendar_jobs, "local_times", lambda zones, _: convert(zones, now)):
+            with ThreadPoolExecutor(workers) as pool:
+                return sum(map(int, pool.map(redis.call, ["schedule:run"] * workers)))
+
+    def test_refresh_is_atomic_with_redis_job_and_retries(self):
+        state = redis.namespace() + "swr:report"
+        with self.server():
+            with ThreadPoolExecutor(4) as pool:
+                reads = list(pool.map(lambda p: self.invoke(*p), [(self.a, "flex", "a"), (self.b, "flex", "b")]))
+            self.assertEqual(len(set(reads)), 1)
+            self.assertIn(reads[0], ("a", "b"))
+            redis.raw("HSET", state, "fresh", 0)
+            with ThreadPoolExecutor(4) as pool:
+                stale = list(pool.map(lambda v: self.invoke(v, "flex", "wrong"), [self.a, self.b] * 4))
+            self.assertEqual(stale, [reads[0]] * 8)
+            self.assertEqual(json.loads(self.web(self.a, "queue:stats")), [{"state": "ready", "count": 1}])
+            self.web(self.b, "queue:work", "--limit", "1", error=True)
+            self.assertEqual(self.invoke(self.a, "flex"), reads[0])
+            ready = redis.namespace() + "ready"
+            self.assertEqual(redis.raw("ZCARD", ready), "1")
+            job = redis.raw("EVAL", "return redis.call('ZRANGE',KEYS[1],0,0)[1]", 1, ready)
+            redis.raw("ZADD", ready, 0, job)
+            self.web(self.a, "queue:work")
+            self.assertEqual(self.invoke(self.b, "flex"), "refreshed")
+            self.assertEqual(self.web(self.b, "queue:stats"), "[]")
+            self.assertGreater(int(redis.raw("TTL", state)), 600)
+            with sqlite3.connect(self.a / "app.sqlite3") as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='_vx_swr'").fetchone())
+            db.close()
+
+    def test_abandoned_refresh_cannot_overwrite_a_new_value(self):
+        with self.server():
+            state = redis.namespace() + "swr:report"
+            self.invoke(self.a, "cache-set", "stale")
+            redis.raw("HSET", state, "fresh", 0)
+            self.assertEqual(self.invoke(self.b, "flex"), "stale")
+            self.invoke(self.a, "cache-set", "published")
+            # The first attempt of the test loader always fails. The worker
+            # should see its lost lease before it ever calls that loader.
+            self.web(self.b, "queue:work")
+            self.assertEqual(self.web(self.a, "queue:stats"), "[]")
+            self.assertEqual(self.invoke(self.a, "lookup"), "published|")
+
+    def test_cache_lease_fencing_and_counter_precision(self):
+        state = redis.namespace() + "swr:report"
+        tally = redis.namespace() + "tally:report"
+        with self.server():
+            self.invoke(self.a, "cache-set", "")
+            self.assertEqual(self.invoke(self.b, "lookup"), "|")
+            redis.raw("HSET", state, "fresh", 0)
+            old = self.invoke(self.a, "lookup")[1:]
+            self.assertRegex(old, "^[0-9a-f]{32}$")
+            self.assertEqual(self.invoke(self.b, "lookup"), "|")
+            redis.raw("HSET", state, "until", 0)
+            lease = self.invoke(self.b, "lookup")[1:]
+            self.assertNotEqual(old, lease)
+            self.invoke(self.a, "cache-release", old)
+            self.assertEqual(self.invoke(self.a, "cache-refresh", old, "bad"), "")
+            self.assertEqual(self.invoke(self.b, "cache-refresh", lease, "São Miguel"), "stored")
+            self.assertEqual(self.invoke(self.a, "lookup"), "São Miguel|")
+            self.assertEqual(self.invoke(self.a, "cache-add"), "1")
+            self.assertEqual(self.invoke(self.b, "cache-sub"), "-1")
+            self.assertGreater(int(redis.raw("TTL", tally)), 60)
+            self.invoke(self.a, "cache-drop")
+            self.assertIn("cache miss", self.invoke(self.b, "lookup", error=True))
+            self.assertEqual(self.invoke(self.b, "cache-count"), "-1")
+            redis.raw("SET", tally, 9223372036854775806)
+            self.assertEqual(self.invoke(self.a, "cache-add"), "9223372036854775807")
+            self.assertIn("overflow", self.invoke(self.b, "cache-add", error=True))
+            self.assertEqual(self.invoke(self.a, "cache-count"), "9223372036854775807")
+            self.invoke(self.b, "cache-reset")
+            self.assertEqual(self.invoke(self.a, "cache-count"), "0")
+
+    def test_calendar_atomic_dispatch_and_dst_across_hosts(self):
+        with self.server():
+            self.invoke(self.a, "at", "private", "00:30")
+            self.web(self.b, "schedule:at", "another", "count", "month", "00:30",
+                     "--days", "5", "--day-of-month", "1")
+            rows = json.loads(self.web(self.b, "schedule:list"))
+            self.assertEqual([row["task"] for row in rows], ["another", "islands"])
+            self.assertTrue(all("payload" not in row for row in rows))
+            self.assertEqual(self.calendar_tick("2024-03-31T00:30"), 0)
+            self.assertEqual(self.calendar_tick("2024-10-27T00:30", 5), 1)
+            self.web(self.b, "queue:work")
+            self.invoke(self.b, "at", "changed", "00:30")
+            self.assertEqual(self.calendar_tick("2024-10-27T01:30"), 0)
+            self.assertEqual(json.loads(self.web(self.a, "schedule:list"))[1]["last_day"], "2024-10-27")
+            self.assertEqual(self.calendar_tick("2024-11-01T00:30", 2), 1)
+            self.assertEqual(self.calendar_tick("2024-11-01T01:30", 2), 1)
+            self.web(self.b, "queue:work")
+            rows = json.loads(self.web(self.b, "notifications:list", "count"))
+            self.assertCountEqual([row["message"] for row in rows], ["private", "month", "changed"])
+            self.web(self.a, "schedule:remove-at", "another")
+            self.invoke(self.b, "unregister")
+            self.assertEqual(self.web(self.a, "schedule:list"), "[]")
+            with sqlite3.connect(self.a / "app.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM _vx_calendar").fetchone()[0], 0)
+            db.close()
+
+    def test_calendar_retry_and_clock_fencing(self):
+        with self.server():
+            self.invoke(self.a, "at", "first", "00:30")
+            self.invoke(self.b, "at", "bad", "24:00", error=True)
+            self.web(self.b, "schedule:at", "other", "count", "bad", "12:00", "--days", "9", error=True)
+            self.web(self.a, "schedule:add", "count", "interval", "--every", "3600")
+            self.assertEqual(redis.call("schedule:run", 0, "{}"), "stale")
+            self.assertEqual(redis.call("queue:stats"), "[]")
+            self.assertEqual(self.calendar_tick("2024-10-27T00:30", 3), 2)
+            jobs = [json.loads(redis.call("queue:reserve")) for _ in range(2)]
+            for job in jobs:
+                error = "retry" if job["payload"] == "first" else ""
+                redis.call("queue:finish", job["id"], job["lease"], error)
+            self.assertEqual(self.calendar_tick("2024-10-28T01:30"), 0)
+            job = next(item for item in jobs if item["payload"] == "first")
+            redis.raw("ZADD", redis.namespace() + "ready", 0, job["id"])
+            retry = json.loads(redis.call("queue:reserve"))
+            self.assertEqual((retry["id"], retry["attempts"]), (job["id"], 2))
+            redis.call("queue:finish", retry["id"], retry["lease"], "")
+            self.assertEqual(self.calendar_tick("2024-10-28T01:30"), 0)
+            self.assertEqual(self.calendar_tick("2024-10-29T01:30"), 1)
 
     def test_scheduler_queues_events_and_flags(self):
         with self.server():

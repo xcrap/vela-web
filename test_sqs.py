@@ -59,13 +59,16 @@ class Queue:
         self.now, self.serial, self.maximum = 0, 0, 2
         self.lock = Lock()
         self.failure = None
+        self.reject, self.sources, self.moves = set(), [], []
 
     def close(self):
         pass
 
     def __getattr__(self, method):
         if method not in ("get_queue_attributes", "send_message", "receive_message",
-                          "change_message_visibility", "delete_message"):
+                          "change_message_visibility", "delete_message", "send_message_batch",
+                          "list_dead_letter_source_queues", "start_message_move_task",
+                          "list_message_move_tasks", "cancel_message_move_task"):
             raise AttributeError(method)
 
         def call(**fields):
@@ -79,12 +82,34 @@ class Queue:
             self.actions.append((op, fields))
             if self.failure == op:
                 raise RuntimeError("private receipt or credential")
-            if op == "SendMessage":
-                self.serial += 1
-                item = dict(MessageId=f"example-{self.serial}", Body=fields["MessageBody"],
-                            Attempts=0, Due=self.now + fields.get("DelaySeconds", 0))
-                self.items.append(item)
-                return {"MessageId": item["MessageId"]}
+            if op in ("SendMessage", "SendMessageBatch"):
+                accepted, rejected = [], []
+                for entry in fields.get("Entries", [fields]):
+                    if entry.get("Id") in self.reject:
+                        rejected.append({"Id": entry["Id"], "SenderFault": True,
+                                         "Code": "Invalid", "Message": "private rejection"})
+                        continue
+                    self.serial += 1
+                    item = dict(MessageId=f"example-{self.serial}", Body=entry["MessageBody"],
+                                Attempts=0, Due=self.now + entry.get("DelaySeconds", 0))
+                    self.items.append(item)
+                    if op == "SendMessage":
+                        return {"MessageId": item["MessageId"]}
+                    accepted.append({"Id": entry["Id"], "MessageId": item["MessageId"]})
+                return {"Successful": accepted, "Failed": rejected}
+            if op == "ListDeadLetterSourceQueues":
+                return {"queueUrls": self.sources}
+            if op == "StartMessageMoveTask":
+                self.moves.append(dict(fields, Status="RUNNING", TaskHandle="private-handle",
+                                       StartedTimestamp=1720000000000, ApproximateNumberOfMessagesMoved=4))
+                return {"TaskHandle": "private-handle"}
+            if op == "ListMessageMoveTasks":
+                return {"Results": self.moves}
+            if op == "CancelMessageMoveTask":
+                if fields["TaskHandle"] != self.moves[-1]["TaskHandle"]:
+                    raise RuntimeError("Unknown task")
+                self.moves[-1]["Status"] = "CANCELLING"
+                return {"ApproximateNumberOfMessagesMoved": 4}
             if op == "GetQueueAttributes":
                 counts = {"ApproximateNumberOfMessages": str(sum(i["Due"] <= self.now for i in self.items)),
                           "ApproximateNumberOfMessagesNotVisible": "0",
@@ -255,6 +280,55 @@ class SQS(unittest.TestCase):
         self.cli("queue:work")
         self.assertEqual(len(self.backend.dead), 1)
         self.assertEqual(len(self.backend.items), 0)
+
+    def test_batch_partial_acceptance_and_validation(self):
+        jobs = [{"name": "receipt", "payload": "one"}, {"name": "receipt", "payload": "two", "delay": 12}]
+        report = json.loads(self.cli("queue:push-many", json.dumps(jobs)))
+        self.assertEqual(report, {"sent": {"0": "example-1", "1": "example-2"}, "failed": []})
+        self.assertEqual([msg["Due"] for msg in self.backend.items], [0, 12])
+        self.backend.reject = {"0"}
+        parsed = self.parser.parse_args(["queue:push-many", str(self.home), json.dumps(jobs)])
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(ValueError, "rejected"):
+            services.run(parsed, self.home, self.db)
+        self.assertEqual(json.loads(output.getvalue()), {"sent": {"1": "example-3"}, "failed": [0]})
+        for invalid in [[], jobs * 6, [jobs[0], {"name":"invalid job"}], [{"name":"x", "delay":True}]]:
+            with self.assertRaises(ValueError):
+                self.cli("queue:push-many", json.dumps(invalid))
+        self.assertEqual([op for op, _ in self.backend.actions], ["SendMessageBatch"] * 2)
+        self.assertEqual(len(self.backend.items), 3)
+
+    def test_batch_fifo_and_ambiguous_reply(self):
+        with patch.dict(os.environ, VELA_SQS_QUEUE_URL=self.url + ".fifo", VELA_SQS_GROUP_ID="shop"):
+            jobs = [{"name":"receipt", "unique":"same"}] * 2
+            with self.assertRaisesRegex(ValueError, "repeated"):
+                self.cli("queue:push-many", json.dumps(jobs))
+            self.backend.failure = "SendMessageBatch"
+            with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                self.cli("queue:push-many", json.dumps(jobs[:1]))
+            self.assertEqual(len(self.backend.actions), 1)
+            entry = self.backend.actions[0][1]["Entries"][0]
+            self.assertEqual((entry["MessageGroupId"], entry["MessageDeduplicationId"]), ("shop", "same"))
+
+    def test_dead_letter_move_controls(self):
+        self.backend.sources = [self.url, self.url + "-other"]
+        with self.assertRaisesRegex(ValueError, "dedicated"):
+            self.cli("queue:redrive")
+        self.backend.sources = [self.url]
+        with self.assertRaisesRegex(ValueError, "rate"):
+            self.cli("queue:redrive", "--rate", "501")
+        self.assertEqual(self.backend.moves, [])
+        self.assertIn("Started", self.cli("queue:redrive", "--rate", "9"))
+        row = self.backend.moves[0]
+        self.assertEqual(row["DestinationArn"], "arn:aws:sqs:us-east-1:123456789012:jobs")
+        self.assertEqual(row["SourceArn"], "arn:aws:sqs:us-east-1:123456789012:dlq")
+        status = self.cli("queue:redrive-status")
+        self.assertNotIn("private-handle", status)
+        self.assertEqual(json.loads(status)[0]["MaxNumberOfMessagesPerSecond"], 9)
+        self.assertIn("cancellation", self.cli("queue:redrive-cancel"))
+        self.assertEqual(json.loads(self.cli("queue:redrive-status"))[0]["Status"], "CANCELLING")
+        with self.assertRaisesRegex(ValueError, "running move"):
+            self.cli("queue:redrive-cancel")
+        self.assertEqual(sum(op == "CancelMessageMoveTask" for op, _ in self.backend.actions), 1)
 
     def test_fifo_and_rejections(self):
         self.native("once", "order", error=True)

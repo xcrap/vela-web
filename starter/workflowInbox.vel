@@ -1,0 +1,51 @@
+import crypto
+import json
+import services
+import url
+import web
+import workflow
+
+// Signed GET links that deliver one fixed named signal into a run's inbox.
+struct Delivery {
+    run: string
+    signal: string
+    payload: string
+}
+
+// Path is the local route that calls respond. The payload is visible to the link holder.
+fn link(database: string, path: string, key: string, signal: string, payload: string, seconds: u64) -> Result {
+    if key == "" || signal == "" || seconds == 0 { return failure("invalid workflow link") }
+    if !services.distributed() {
+        live = workflow.awaits(database, key, signal)?
+        if !live { return failure("Unknown or completed wait") }
+    }
+    target = url.query(path, "run", key)?
+    target = url.query(target, "signal", signal)?
+    target = url.query(target, "payload", payload)?
+    return crypto.signedUrl(target, seconds)
+}
+
+// Verify the active signed GET and deliver its signal. Each entry is accepted once.
+fn accept(database: string) -> Result<Delivery> {
+    if !crypto.validSignature() { return failure("invalid or expired workflow link") }
+    run = web.query("run")
+    signal = web.query("signal")
+    if run == "" || signal == "" { return failure("invalid workflow link") }
+    payload = web.query("payload")
+    sent = workflow.resume(database, run, signal, payload)
+    if !sent.ok {
+        held = workflow.entry(database, run, signal)
+        if held.ok { return failure("workflow signal already delivered") }
+        return failure(sent.error)
+    }
+    return success(Delivery(run, signal, payload))
+}
+
+fn respond(request: web.Request) -> web.Response {
+    if request.method != "GET" { return web.error(405, "Method not allowed") }
+    if !crypto.validSignature() { return web.error(403, "invalid or expired workflow link") }
+    delivery = accept(request.database)
+    if !delivery.ok { return web.error(409, delivery.error) }
+    d = delivery.value
+    return web.data(200, "{\"run\":" + json.quote(d.run) + ",\"signal\":" + json.quote(d.signal) + "}")
+}

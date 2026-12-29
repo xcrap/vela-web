@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from build import HERE, SCRATCH, compile_app
+from service import calendar_jobs
 import services
 
 
@@ -91,3 +92,26 @@ fn main() {
                 self.cli('schedule:at', 'bad', 'notify', 'x', clock, '--timezone', zone, '--days', days)
             result = subprocess.run([self.program, self.database, clock, zone, days], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_remote_tick_only_retries_explicitly_stale_samples(self):
+        requests = []
+
+        def call(op, *args):
+            requests.append((op, *args))
+            if op == "schedule:clock":
+                return '{"now":60,"zones":{"UTC":true}}'
+            return "stale" if len(requests) == 2 else "1"
+
+        self.assertEqual(calendar_jobs.tick_remote(call), "1")
+        self.assertEqual([r[0] for r in requests], ["schedule:clock", "schedule:run"] * 2)
+        self.assertIn("00:01", requests[1][2])
+        requests.clear()
+
+        def ambiguous(op, *args):
+            if op == "schedule:clock":
+                return call(op)
+            raise TimeoutError("no response")
+
+        with self.assertRaises(TimeoutError):
+            calendar_jobs.tick_remote(ambiguous)
+        self.assertEqual(requests, [("schedule:clock",)])

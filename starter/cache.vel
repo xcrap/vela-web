@@ -3,8 +3,10 @@ import json
 import scan
 import services
 
-// Public: stale-while-revalidate entries, request memos and windowed counters
-// in the app database. Tables are created on first use.
+// Public: stale-while-revalidate entries, request memos and windowed counters.
+// Use the configured Redis queue's shared entries, or the app's local tables.
+
+extern fn redisQueue() -> u64
 
 const maxSeconds = 31_536_000
 const leaseSeconds = 300
@@ -58,11 +60,28 @@ fn checkWindow(key: string, fresh: u64, stale: u64) -> Result<bool> {
     return success(true)
 }
 
-fn signed(doc: string, field: string) -> Result<i64> {
-    raw = json.get(doc, field)?
+fn window(fresh: u64, stale: u64) -> string {
+    return "[" + text(fresh) + "," + text(stale) + "," + text(leaseSeconds) + "]"
+}
+
+fn remoteLookup(key: string, lease: u64) -> Result<Entry> {
+    row = services.queueCall("cache:lookup", key, "", text(lease), "")?
+    if row.len == 0 { return failure("invalid Redis cache entry") }
+    if row[0] == 'F' || row[0] == 'S' {
+        return success(Entry(slice(row, 1, row.len)?, row[0] == 'F', ""))
+    }
+    if row[0] != 'L' || row.len < 33 { return failure("invalid Redis cache lease") }
+    return success(Entry(slice(row, 33, row.len)?, false, slice(row, 1, 33)?))
+}
+
+fn integer(raw: string) -> Result<i64> {
     n = scan.integer(raw, 0)
     if raw == "" || n.end != raw.len { return failure("invalid cache number") }
     return success(n.value)
+}
+
+fn signed(doc: string, field: string) -> Result<i64> {
+    return integer(json.get(doc, field)?)
 }
 
 fn whole(doc: string, field: string) -> Result<u64> {
@@ -76,6 +95,7 @@ fn whole(doc: string, field: string) -> Result<u64> {
 fn lookup(database: string, key: string, lease: u64) -> Result<Entry> {
     if !validKey(key) { return failure("invalid cache key") }
     if lease == 0 || lease > 86_400 { return failure("invalid cache lease") }
+    if redisQueue() == 1 { return remoteLookup(key, lease) }
     rows = sqlite.batch(database, entries() +
         "SELECT value, fresh_until>unixepoch() AS fresh FROM _vx_swr WHERE key=? AND stale_until>unixepoch()", key)?
     if rows == "[]" { return failure("cache miss") }
@@ -100,6 +120,7 @@ fn lookup(database: string, key: string, lease: u64) -> Result<Entry> {
 // be served stale for stale more.
 fn store(database: string, key: string, value: string, fresh: u64, stale: u64) -> Result {
     checkWindow(key, fresh, stale)?
+    if redisQueue() == 1 { return services.queueCall("cache:store", key, "", value, window(fresh, stale)) }
     return sqlite.batch(database, entries() +
         "BEGIN IMMEDIATE; DELETE FROM _vx_swr WHERE stale_until<=unixepoch(); " +
         "INSERT INTO _vx_swr(key,value,fresh_until,stale_until) VALUES (?,?,unixepoch()+" + text(fresh) +
@@ -113,6 +134,9 @@ fn store(database: string, key: string, value: string, fresh: u64, stale: u64) -
 fn refresh(database: string, key: string, lease: string, value: string, fresh: u64, stale: u64) -> Result<bool> {
     checkWindow(key, fresh, stale)?
     if !validLease(lease) { return failure("invalid cache lease") }
+    if redisQueue() == 1 {
+        return success(services.queueCall("cache:refresh", key, lease, value, window(fresh, stale))? == "1")
+    }
     rows = sqlite.batch(database, entries() +
         "UPDATE _vx_swr SET value=?, fresh_until=unixepoch()+" + text(fresh) + ", stale_until=unixepoch()+" +
         text(fresh + stale) + ", lease=NULL, lease_until=0 WHERE key=? AND lease=? " +
@@ -124,16 +148,19 @@ fn refresh(database: string, key: string, lease: string, value: string, fresh: u
 // Give up a lease so the next stale reader can claim it.
 fn release(database: string, key: string, lease: string) -> Result {
     if !validKey(key) || !validLease(lease) { return failure("invalid cache lease") }
+    if redisQueue() == 1 { return services.queueCall("cache:release", key, lease, "", "") }
     return sqlite.batch(database, entries() +
         "UPDATE _vx_swr SET lease=NULL, lease_until=0 WHERE key=? AND lease=?", key, lease)
 }
 
 fn forget(database: string, key: string) -> Result {
+    if redisQueue() == 1 { return services.queueCall("cache:forget", key, "", "", "") }
     return sqlite.batch(database, entries() + "DELETE FROM _vx_swr WHERE key=?", key)
 }
 
 // Insert a computed miss unless a live entry appeared, then return the winner.
 fn fillMiss(database: string, key: string, value: string, fresh: u64, stale: u64) -> Result {
+    if redisQueue() == 1 { return services.queueCall("cache:fill", key, "", value, window(fresh, stale)) }
     rows = sqlite.batch(database, entries() +
         "BEGIN IMMEDIATE; DELETE FROM _vx_swr WHERE stale_until<=unixepoch(); " +
         "INSERT INTO _vx_swr(key,value,fresh_until,stale_until) VALUES (?,?,unixepoch()+" + text(fresh) +
@@ -151,7 +178,16 @@ fn flexible(database: string, key: string, fresh: u64, stale: u64, handler: stri
     load: scoped fn(string) -> Result) -> Result {
     checkWindow(key, fresh, stale)?
     if !validHandler(handler) { return failure("invalid refresh handler") }
-    if services.distributed() { return failure("Cache refresh jobs require the SQLite queue") }
+    if services.distributed() && redisQueue() == 0 {
+        return failure("Cache refresh jobs require the SQLite or Redis queue")
+    }
+    if redisQueue() == 1 && services.serviceFake("queue") != 1 {
+        // The Redis function claims a lease and enqueues its job together.
+        hit = services.queueCall("cache:flexible", key, "", handler, window(fresh, stale))
+        if hit.ok || hit.error != "cache miss" { return hit }
+        computed = load(key)?
+        return fillMiss(database, key, computed, fresh, stale)
+    }
     found = lookup(database, key, leaseSeconds)
     if found.ok {
         entry = found.value
@@ -180,10 +216,14 @@ fn revalidate(database: string, payload: string, load: scoped fn(string) -> Resu
     stale = whole(payload, "stale")?
     checkWindow(key, fresh, stale)?
     if !validLease(lease) { return failure("invalid cache lease") }
-    active = sqlite.batch(database, entries() +
-        "SELECT 1 FROM _vx_swr WHERE key=? AND lease=? AND lease_until>unixepoch() AND stale_until>unixepoch()",
-        key, lease)?
-    if active == "[]" { return success(false) }
+    if redisQueue() == 1 {
+        if services.queueCall("cache:active", key, lease, "", "")? != "1" { return success(false) }
+    } else {
+        active = sqlite.batch(database, entries() +
+            "SELECT 1 FROM _vx_swr WHERE key=? AND lease=? AND lease_until>unixepoch() AND stale_until>unixepoch()",
+            key, lease)?
+        if active == "[]" { return success(false) }
+    }
     value = load(key)?
     return refresh(database, key, lease, value, fresh, stale)
 }
@@ -218,12 +258,19 @@ fn memoForget(mut seen: dict, key: string) {
     if hasKey(seen, key) { seen[key] = 0 }
 }
 
+fn remoteCount(operation: string, key: string, by: i64, ttl: u64) -> Result<i64> {
+    raw = services.queueCall(operation, key, text(by), text(ttl), "")?
+    if raw == "overflow" { return failure("cache counter overflow") }
+    return integer(raw)
+}
+
 // Add by atomically and return the new total. The ttl window starts with the
 // first increment and later increments keep its deadline. Overflow fails
 // without changing the counter.
 fn increment(database: string, key: string, by: i64, ttl: u64) -> Result<i64> {
     if !validKey(key) { return failure("invalid cache key") }
     if ttl == 0 || ttl > maxSeconds { return failure("invalid cache TTL") }
+    if redisQueue() == 1 { return remoteCount("cache:add", key, by, ttl) }
     result = sqlite.batch(database, counters() +
         "BEGIN IMMEDIATE; DELETE FROM _vx_cache_counters WHERE expires_at<=unixepoch(); " +
         "INSERT INTO _vx_cache_counters(key,value,expires_at) VALUES (?,?,unixepoch()+" + text(ttl) + ") " +
@@ -247,6 +294,7 @@ fn decrement(database: string, key: string, by: i64, ttl: u64) -> Result<i64> {
 // An absent or expired counter reads as zero.
 fn counter(database: string, key: string) -> Result<i64> {
     if !validKey(key) { return failure("invalid cache key") }
+    if redisQueue() == 1 { return remoteCount("cache:counter", key, 0, 0) }
     rows = sqlite.batch(database, counters() +
         "SELECT value FROM _vx_cache_counters WHERE key=? AND expires_at>unixepoch()", key)?
     if rows == "[]" { return success(i64(0)) }
@@ -254,5 +302,6 @@ fn counter(database: string, key: string) -> Result<i64> {
 }
 
 fn resetCounter(database: string, key: string) -> Result {
+    if redisQueue() == 1 { return services.queueCall("cache:reset", key, "", "", "") }
     return sqlite.batch(database, counters() + "DELETE FROM _vx_cache_counters WHERE key=?", key)
 }

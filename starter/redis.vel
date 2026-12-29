@@ -1,0 +1,111 @@
+import json
+import scan
+
+// One namespace and one scope per request. A plan is an array of commands.
+// The native adapter checks every row before sending the batch.
+extern fn redisData(scope: string, plan: string, atomic: u64) -> Result
+
+fn pipeline(scope: string, plan: string) -> Result {
+    return redisData(scope, plan, 0)
+}
+
+fn transaction(scope: string, plan: string) -> Result {
+    return redisData(scope, plan, 1)
+}
+
+fn one(scope: string, op: string, key: string, tail: string) -> Result {
+    rows = pipeline(scope, "[[" + json.quote(op) + "," + json.quote(key) + tail + "]]")?
+    if rows == "[null]" { return failure("Redis value missing") }
+    return json.at(rows, 0)
+}
+
+fn argText(value: string) -> string {
+    return "," + json.quote(value)
+}
+
+fn count(scope: string, op: string, key: string, tail: string) -> Result<u64> {
+    raw = one(scope, op, key, tail)?
+    n = scan.integer(raw, 0)
+    if raw == "" || n.end != raw.len || n.value < 0 { return failure("invalid Redis count") }
+    return success(u64(n.value))
+}
+
+fn hset(scope: string, key: string, field: string, value: string) -> Result<u64> {
+    return count(scope, "HSET", key, argText(field) + argText(value))
+}
+
+fn hget(scope: string, key: string, field: string) -> Result {
+    return one(scope, "HGET", key, argText(field))
+}
+
+fn hdel(scope: string, key: string, field: string) -> Result<u64> {
+    return count(scope, "HDEL", key, argText(field))
+}
+
+fn hgetall(scope: string, key: string) -> Result {
+    return one(scope, "HGETALL", key, "")
+}
+
+fn lpush(scope: string, key: string, value: string) -> Result<u64> {
+    return count(scope, "LPUSH", key, argText(value))
+}
+
+fn rpush(scope: string, key: string, value: string) -> Result<u64> {
+    return count(scope, "RPUSH", key, argText(value))
+}
+
+fn lpop(scope: string, key: string) -> Result {
+    return one(scope, "LPOP", key, "")
+}
+
+fn rpop(scope: string, key: string) -> Result {
+    return one(scope, "RPOP", key, "")
+}
+
+fn bounds(first: i64, last: i64) -> string {
+    return argText(text(first)) + argText(text(last))
+}
+
+fn lrange(scope: string, key: string, first: i64, last: i64) -> Result {
+    return one(scope, "LRANGE", key, bounds(first, last))
+}
+
+fn sadd(scope: string, key: string, member: string) -> Result<u64> {
+    return count(scope, "SADD", key, argText(member))
+}
+
+fn srem(scope: string, key: string, member: string) -> Result<u64> {
+    return count(scope, "SREM", key, argText(member))
+}
+
+fn sismember(scope: string, key: string, member: string) -> Result<bool> {
+    return success(count(scope, "SISMEMBER", key, argText(member))? == 1)
+}
+
+fn smembers(scope: string, key: string) -> Result {
+    return one(scope, "SMEMBERS", key, "")
+}
+
+fn zadd(scope: string, key: string, score: i64, member: string) -> Result<u64> {
+    return count(scope, "ZADD", key, argText(text(score)) + argText(member))
+}
+
+fn zrem(scope: string, key: string, member: string) -> Result<u64> {
+    return count(scope, "ZREM", key, argText(member))
+}
+
+fn zscore(scope: string, key: string, member: string) -> Result {
+    return one(scope, "ZSCORE", key, argText(member))
+}
+
+fn zrange(scope: string, key: string, first: i64, last: i64) -> Result {
+    return one(scope, "ZRANGE", key, bounds(first, last))
+}
+
+fn expire(scope: string, key: string, seconds: u64) -> Result<bool> {
+    return success(count(scope, "EXPIRE", key, argText(text(seconds)))? == 1)
+}
+
+fn forget(scope: string, key: string) -> Result<u64> {
+    return count(scope, "DEL", key, "")
+}

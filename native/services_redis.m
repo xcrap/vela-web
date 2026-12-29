@@ -109,6 +109,10 @@ static int receive(Redis *client, char *s, size_t n) {
     return 1;
 }
 
+int VWRedisReceive(void *client, char *bytes, size_t count) {
+    return receive(client, bytes, count);
+}
+
 static int request(Redis *client, char line[REDIS_LINE], size_t count, const char **args) {
     char prefix[40];
     int size = snprintf(prefix, sizeof prefix, "*%zu\r\n", count);
@@ -129,12 +133,12 @@ static int request(Redis *client, char line[REDIS_LINE], size_t count, const cha
     return 0;
 }
 
-static vx_result read_value(Redis *client, const char *header) {
+static vx_result read_value(Redis *client, const char *header, size_t limit) {
     if (!strcmp(header, "$-1\r\n")) return vx_error("cache miss");
     if (header[0] != '$' || header[1] < '0' || header[1] > '9') return vx_error("Redis command failed");
     char *tail;
     unsigned long n = strtoul(header + 1, &tail, 10);
-    if (strcmp(tail, "\r\n") || n > CACHE_BYTES) return vx_error("invalid Redis length");
+    if (strcmp(tail, "\r\n") || n > limit) return vx_error("invalid Redis length");
     char *data = malloc(n + 2);
     if (!data) return vx_error("cache allocation failed");
     int valid = receive(client, data, n + 2) && !memcmp(data + n, "\r\n", 2);
@@ -155,10 +159,10 @@ static const char *exchange(Redis *client, size_t count, const char **args, cons
         if (!request(client, line, 1, ask) || strcmp(line, "+OK\r\n"))
             return "Redis Cluster rejected ASKING";
     }
-    return request(client, line, count, args) ? NULL : "Redis I/O failed";
+    return !count || request(client, line, count, args) ? NULL : "Redis I/O failed";
 }
 
-vx_result VWRedisCall(size_t count, const char **args) {
+static vx_result redis_call(size_t count, const char **args, size_t limit, const VWRedisBatch *batch) {
     if (!count || count > 128 || !args) return vx_error("invalid Redis arguments");
     for (size_t i = 0; i < count; ++i)
         if (!args[i] || strlen(args[i]) > CACHE_BYTES) return vx_error("invalid Redis argument");
@@ -203,7 +207,8 @@ vx_result VWRedisCall(size_t count, const char **args) {
             node = (node + 1) % peers.count;
         }
         char line[REDIS_LINE];
-        const char *error = exchange(&client, count, args, user, password, asking, line);
+        const char *error = exchange(&client, batch && peers.count == 1 ? 0 : count,
+                                     args, user, password, asking, line);
         if (error) {
             curl_easy_cleanup(client.handle);
             return vx_error(error);
@@ -213,11 +218,22 @@ vx_result VWRedisCall(size_t count, const char **args) {
             asking = line[1] == 'A';
             if (!redis_redirect(line, slot, &peers, &node, asking))
                 return vx_error("invalid or unapproved Redis Cluster redirect");
+            if (batch && asking) return vx_error("Redis slot is moving, batch was not sent");
             continue;
+        }
+        if (batch) {
+            if (peers.count > 1 && strcmp(line, ":0\r\n") && strcmp(line, ":1\r\n")) {
+                curl_easy_cleanup(client.handle);
+                return vx_error("Redis cluster routing failed");
+            }
+            vx_result result = send_all(&client, batch->wire, batch->bytes)
+                ? VWRedisBatchReply(&client, batch) : vx_error("Redis batch delivery unconfirmed");
+            curl_easy_cleanup(client.handle);
+            return result;
         }
         vx_result result = (*line == '+' || *line == ':')
             ? vx_ok(line + 1, strlen(line) - 3)
-            : read_value(&client, line);
+            : read_value(&client, line, limit);
         curl_easy_cleanup(client.handle);
         if (peers.count > 1 && !asking && !*result.error) {
             last = peers.nodes[node];
@@ -226,6 +242,15 @@ vx_result VWRedisCall(size_t count, const char **args) {
         return result;
     }
     return vx_error("too many Redis Cluster redirects");
+}
+
+vx_result VWRedisCall(size_t count, const char **args) {
+    return redis_call(count, args, CACHE_BYTES, NULL);
+}
+
+vx_result VWRedisRunBatch(const char *route, const VWRedisBatch *batch) {
+    const char *args[] = {"EXISTS", route};
+    return redis_call(2, args, CACHE_BYTES, batch);
 }
 
 vx_result vx_ext_redisCommand(const char *op, const char *key, const char *value, uint64_t ttl) {
@@ -264,12 +289,18 @@ uint64_t vx_ext_queueRemote(void) {
     return driver && strcmp(driver, "sqlite") != 0;
 }
 
+uint64_t vx_ext_redisQueue(void) {
+    const char *driver = setting("VELA_QUEUE_DRIVER");
+    return driver && !strcmp(driver, "redis");
+}
+
 static int valid_scope(const char *s) {
     return s && *s && strlen(s) <= 64 &&
            strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(s);
 }
 
 vx_result VWSQSPush(const char *name, const char *payload, const char *delay, const char *unique);
+const char *vx_ext_leaseOwner(void);
 
 vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const char *c, const char *d) {
     // The transport accepts C strings. A key must reach Redis byte-for-byte.
@@ -291,6 +322,25 @@ vx_result vx_ext_queueCall(const char *op, const char *a, const char *b, const c
     for (int i = 0; i < 8; ++i) {
         snprintf(keys[i], sizeof keys[i], "vela:{%s:%s}:%s", scope, queue, names[i]);
         args[i + 3] = keys[i];
+    }
+    if (!strncmp(op, "cache:", 6)) {
+        if (!*a || vx_len(a) > 1024) return vx_error("invalid cache key");
+        int counter = !strcmp(op, "cache:add") || !strcmp(op, "cache:counter") || !strcmp(op, "cache:reset");
+        char entry[1200];
+        snprintf(entry, sizeof entry, "vela:{%s:%s}:%s:%s", scope, queue, counter ? "tally" : "swr", a);
+        const char *owner = (!strcmp(op, "cache:lookup") || !strcmp(op, "cache:flexible")) ? vx_ext_leaseOwner() : NULL;
+        args[2] = "9";
+        args[11] = entry;
+        args[12] = op;
+        args[13] = a;
+        args[14] = owner ? owner : b;
+        args[15] = c;
+        args[16] = d;
+        // A stale cache read carries a status byte and optional 32-byte lease.
+        size_t framing = !strcmp(op, "cache:lookup") ? 33 : 0;
+        vx_result reply = redis_call(17, args, CACHE_BYTES + framing, NULL);
+        if (owner) vx_release(owner);
+        return reply;
     }
     int debounce = !strcmp(op, "queue:debounce");
     args[11] = debounce ? "queue:push" : op;

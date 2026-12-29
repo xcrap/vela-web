@@ -56,16 +56,17 @@ local function flags(k, a)
 end
 
 redis.register_function("vela_queue_v1", function(k, a)
-    if #k ~= 8 then return problem("Expected Vela queue keys") end
     local now = tonumber(redis.call("TIME")[1])
     local op = a[1]
+    if op:match("^cache:") then return cache(k, a, now) end
+    if #k ~= 8 then return problem("Expected Vela queue keys") end
     if op == "queue:pause" then redis.call("HSET", k[1], "paused", 1)
     elseif op == "queue:resume" then redis.call("HDEL", k[1], "paused")
     elseif op == "queue:restart" then redis.call("HINCRBY", k[1], "restart", 1)
     elseif op == "queue:generation" then return redis.call("HGET", k[1], "restart") or "0"
     elseif op:match("^batch:") then return batches(k, a, now)
     elseif op:match("^queue:") then return jobs(k, a, now)
-    elseif op:match("^schedule:") then return schedules(k, a, now)
+    elseif op:match("^schedule:") then return calendar(k, a, now)
     elseif op:match("^workflow:") then return flows(k, a, now)
     elseif op:match("^event:") then return events(k, a, now)
     elseif op:match("^flag:") then return flags(k, a)

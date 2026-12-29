@@ -36,6 +36,11 @@ def add_commands(subparsers):
     push.add_argument("--debounce", action="store_true", help="replace a unique job before it starts")
     push.add_argument("--tries", type=positive, help="attempts for local and Redis jobs (default 3)")
     push.add_argument("--timeout", type=positive, default=30)
+    command("queue:push-many", "send up to ten SQS jobs in one request", "plan")
+    redrive = command("queue:redrive", "move failed SQS jobs from a dedicated dead-letter queue")
+    redrive.add_argument("--rate", type=positive, default=10, help="messages per second, up to 500")
+    command("queue:redrive-status", "show recent SQS redrive tasks")
+    command("queue:redrive-cancel", "stop the running SQS redrive task")
     queue = command("queue:work", "run queued jobs and workflow steps")
     queue.add_argument("--concurrency", type=positive, default=1, help="execute up to 32 jobs concurrently")
     command("queue:install", "install the configured Redis queue functions")
@@ -123,13 +128,23 @@ def mail(args, db):
             raise ValueError("Only failed items or uncertain items reconciled with --confirmed can be retried")
 
 
+def schedule(command, db=None):
+    while True:
+        count = tick(db) if db is not None else int(redis.call("schedule:run"))
+        if count or command == "schedule:run":
+            print(f"Queued {count} scheduled job(s)", flush=True)
+        if command == "schedule:run":
+            return
+        time.sleep(1)
+
+
 def run(args, app, database, program=None):
     cmd = args.command
     driver = os.getenv("VELA_QUEUE_DRIVER") or "sqlite"
     if driver not in ("sqlite", "redis", "sqs"):
         raise ValueError("Expected VELA_QUEUE_DRIVER=sqlite, redis or sqs")
-    if driver != "sqlite" and cmd in ("schedule:at", "schedule:remove-at"):
-        raise ValueError("Calendar jobs require the SQLite queue")
+    if driver != "sqs" and (cmd == "queue:push-many" or cmd.startswith("queue:redrive")):
+        raise ValueError("Set VELA_QUEUE_DRIVER=sqs for this command")
     if driver == "sqs" and cmd.startswith("batch:"):
         raise ValueError("Job batches require the SQLite or Redis queue")
     if driver == "redis" and cmd.startswith("batch:"):
@@ -147,8 +162,9 @@ def run(args, app, database, program=None):
     if cmd == "queue:work":
         return work(app, database, program, args, remote)
     if remote and cmd.startswith(("queue:", "schedule:", "workflow:", "event:", "flag:")):
-        if cmd not in ("schedule:run", "schedule:work"):
-            return distributed.action(args)
+        if cmd in ("schedule:run", "schedule:work"):
+            return schedule(cmd)
+        return distributed.action(args)
     with closing(sqlite3.connect(database)) as db, db:
         if cmd.startswith("batch:"):
             batches.run(args, db)
@@ -208,13 +224,7 @@ def run(args, app, database, program=None):
             else:
                 listing(db.execute("SELECT name, period, next_at FROM _vx_schedules ORDER BY name"))
         elif cmd in ("schedule:run", "schedule:work"):
-            while True:
-                count = int(redis.call("schedule:run")) if remote else tick(db)
-                if count or cmd == "schedule:run":
-                    print(f"Queued {count} scheduled job(s)", flush=True)
-                if cmd == "schedule:run":
-                    break
-                time.sleep(1)
+            schedule(cmd, db)
         elif cmd == "event:listen":
             db.execute("INSERT INTO _vx_listeners VALUES (?,?) ON CONFLICT DO NOTHING", (args.event, args.name))
         elif cmd == "event:forget":

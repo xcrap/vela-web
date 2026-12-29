@@ -1,7 +1,7 @@
 """Remote workers execute only registered local app handlers, never Redis-supplied code."""
 
 import json
-from . import redis, workflows
+from . import calendar_jobs, redis, workflows
 from .queue import execute
 from .steps import perform
 
@@ -22,6 +22,12 @@ def action(args):
         redis.call(cmd, args.name, args.payload, args.every)
     elif cmd == "schedule:remove":
         redis.call(cmd, args.name)
+    elif cmd == "schedule:at":
+        calendar_jobs.timezone(args.timezone)
+        config = [args.clock, args.timezone, args.days, args.day_of_month]
+        redis.call(cmd, args.task, args.name, args.payload, json.dumps(config))
+    elif cmd == "schedule:remove-at":
+        redis.call(cmd, args.task)
     elif cmd == "workflow:start":
         redis.call(cmd, args.key, workflows.canonical(args.plan))
     elif cmd == "workflow:resume":

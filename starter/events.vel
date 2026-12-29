@@ -1,20 +1,192 @@
 import services
 import sqlite
+import json
+import testing
 
+const maxDelay = 31_536_000
+const maxStaged = 256
+
+// Names starting with # are reserved for fake selection markers.
+fn validEvent(event: string) -> bool {
+    return event.len > 0 && event.len <= 100 && event[0] != '#'
+}
+
+fn ruleTable() -> string {
+    return "CREATE TABLE IF NOT EXISTS _vx_event_rules (" +
+        "event TEXT NOT NULL CHECK(length(event) BETWEEN 1 AND 100), " +
+        "handler TEXT NOT NULL CHECK(length(handler) BETWEEN 1 AND 80), " +
+        "delay INTEGER NOT NULL CHECK(delay BETWEEN 1 AND 31536000), PRIMARY KEY(event, handler))"
+}
+
+// Creates the debounce table. debounce() also runs it, so calling this is only
+// needed to provision the table ahead of time.
+fn prepare(database: string) -> Result {
+    return sqlite.exec(database, ruleTable())
+}
+
+fn rules(database: string) -> Result<bool> {
+    rows = sqlite.query(database,
+        "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='_vx_event_rules'")?
+    first = json.at(rows, 0)
+    return success(first.ok)
+}
+
+// Registers a plain listener. Re-registering a debounced one removes its window.
 fn listen(database: string, event: string, job: string) -> Result {
     if services.distributed() { return services.queueCall("event:listen", event, job, "", "") }
+    if rules(database)? {
+        sqlite.batch(database, "BEGIN IMMEDIATE; " +
+            "INSERT INTO _vx_listeners(event,handler) VALUES (?,?) ON CONFLICT DO NOTHING; " +
+            "DELETE FROM _vx_event_rules WHERE event=? AND handler=?; COMMIT", event, job, event, job)?
+        return success("")
+    }
     return sqlite.exec(database, "INSERT INTO _vx_listeners(event,handler) VALUES (?,?) ON CONFLICT DO NOTHING", event, job)
+}
+
+// Each emission replaces the payload of a pending job of this listener with the same
+// key and moves its due time to the end of the window. Requires the SQLite queue.
+fn debounce(database: string, event: string, job: string, seconds: u64) -> Result {
+    if !validEvent(event) { return failure("invalid event name") }
+    if seconds == 0 || seconds > maxDelay { return failure("invalid debounce window") }
+    if services.distributed() { return failure("debounced listeners require VELA_QUEUE_DRIVER=sqlite") }
+    sqlite.batch(database, ruleTable() + "; " +
+        "CREATE TEMP TABLE args AS SELECT ? AS event, ? AS handler, CAST(? AS INTEGER) AS delay; BEGIN IMMEDIATE; " +
+        "INSERT INTO _vx_listeners(event,handler) SELECT event,handler FROM args WHERE true ON CONFLICT DO NOTHING; " +
+        "INSERT INTO _vx_event_rules(event,handler,delay) SELECT event,handler,delay FROM args WHERE true " +
+        "ON CONFLICT(event,handler) DO UPDATE SET delay=excluded.delay; COMMIT", event, job, text(seconds))?
+    return success("")
 }
 
 fn forget(database: string, event: string, job: string) -> Result {
     if services.distributed() { return services.queueCall("event:forget", event, job, "", "") }
+    if rules(database)? {
+        sqlite.batch(database, "BEGIN IMMEDIATE; DELETE FROM _vx_listeners WHERE event=? AND handler=?; " +
+            "DELETE FROM _vx_event_rules WHERE event=? AND handler=?; COMMIT", event, job, event, job)?
+        return success("")
+    }
     return sqlite.exec(database, "DELETE FROM _vx_listeners WHERE event=? AND handler=?", event, job)
+}
+
+// Fake only the named event. Other events still reach their listeners. Call once
+// per event. This narrows an earlier testing.fake("event") to the selection.
+fn fakeOnly(event: string) -> Result {
+    if !validEvent(event) { return failure("invalid event name") }
+    if services.serviceFake("event") != 1 { testing.fake("event")? }
+    return services.serviceRecord("event", "#only", event, "")
+}
+
+// "" when no event is faked, "*" when all are, otherwise the selection markers.
+fn selection() -> Result {
+    if services.serviceFake("event") != 1 { return success("") }
+    rows = testing.recorded("event", "#only")?
+    first = json.at(rows, 0)
+    if !first.ok { return success("*") }
+    return success(rows)
+}
+
+fn selected(fakes: string, event: string) -> Result<bool> {
+    if fakes == "" { return success(false) }
+    if fakes == "*" { return success(true) }
+    i = 0
+    row = json.at(fakes, 0)
+    while row.ok {
+        target = json.getString(row.value, "target")?
+        if target == event { return success(true) }
+        i = i + 1
+        row = json.at(fakes, i)
+    }
+    return success(false)
+}
+
+fn faked(event: string) -> Result<bool> {
+    return selected(selection()?, event)
+}
+
+// Adds one emission to a dispatch. Nothing is queued or recorded until commit.
+// A key scopes debouncing, seconds delays every listener of this emission.
+fn stage(mut pending: stringVector, event: string, payload: string, key: string, seconds: u64) -> Result {
+    if !validEvent(event) { return failure("invalid event name") }
+    if key.len > 64 || seconds > maxDelay { return failure("invalid event key or delay") }
+    if pending.len >= 4 * maxStaged { return failure("too many staged events") }
+    push(mut pending, event)
+    push(mut pending, payload)
+    push(mut pending, key)
+    push(mut pending, text(seconds))
+    return success("")
+}
+
+fn dispatchSql(debounced: bool) -> string {
+    dedupe = "NULL"
+    delay = ""
+    join = ""
+    if debounced {
+        dedupe = "CASE WHEN r.handler IS NULL THEN NULL ELSE 'event:'||length(l.event)||':'||l.event||':'||" +
+            "l.handler||':'||json_extract(e.value,'$[2]') END"
+        delay = "+coalesce(r.delay,0)"
+        join = " LEFT JOIN _vx_event_rules r ON r.event=l.event AND r.handler=l.handler"
+    }
+    return "INSERT INTO _vx_jobs(name,payload,dedupe,available_at) SELECT l.handler,json_extract(e.value,'$[1]')," +
+        dedupe + ",unixepoch()+json_extract(e.value,'$[3]')" + delay +
+        " FROM json_each(?) e JOIN _vx_listeners l ON l.event=json_extract(e.value,'$[0]')" + join +
+        " WHERE true ORDER BY e.key,l.handler ON CONFLICT DO UPDATE SET payload=excluded.payload," +
+        "available_at=excluded.available_at WHERE attempts=0 AND name=excluded.name"
+}
+
+fn fakeTarget(key: string, seconds: string) -> string {
+    if key == "" && seconds == "0" { return "" }
+    return key + "@" + seconds
+}
+
+// One SQL statement queues every listener of every staged emission, or none.
+// Faked events are recorded only after that statement succeeds. Clears pending.
+fn commit(database: string, mut pending: stringVector) -> Result {
+    fakes = selection()?
+    flags = vector()
+    real = stringVector()
+    plain = 0
+    for i in 0..pending.len / 4 {
+        at = i * 4
+        fake = selected(fakes, pending[at])?
+        if fake {
+            push(mut flags, 1)
+        } else {
+            push(mut flags, 0)
+            plain = at
+            push(mut real, "[" + json.quote(pending[at]) + "," + json.quote(pending[at + 1]) + "," +
+                json.quote(pending[at + 2]) + "," + pending[at + 3] + "]")
+        }
+    }
+    if real.len > 0 {
+        if services.distributed() {
+            if real.len != 1 || pending[plain + 2] != "" || pending[plain + 3] != "0" {
+                return failure("keyed, delayed and multi-event dispatch require VELA_QUEUE_DRIVER=sqlite")
+            }
+            services.queueCall("event:emit", pending[plain], pending[plain + 1], "", "")?
+        } else {
+            sqlite.exec(database, dispatchSql(rules(database)?), "[" + joinText(real, ",") + "]")?
+        }
+    }
+    for j in 0..flags.len {
+        if flags[j] == 1 {
+            at = j * 4
+            services.serviceRecord("event", pending[at], fakeTarget(pending[at + 2], pending[at + 3]), pending[at + 1])?
+        }
+    }
+    clear(mut pending)
+    return success("")
+}
+
+fn dispatch(database: string, event: string, payload: string, key: string, seconds: u64) -> Result {
+    pending = stringVector()
+    stage(mut pending, event, payload, key, seconds)?
+    return commit(database, mut pending)
 }
 
 // One SQL statement queues all listeners or none.
 fn emit(database: string, event: string, payload: string) -> Result {
-    if services.serviceFake("event") == 1 { return services.serviceRecord("event", event, "", payload) }
-    if services.distributed() { return services.queueCall("event:emit", event, payload, "", "") }
-    return sqlite.exec(database, "INSERT INTO _vx_jobs(name,payload) SELECT handler,? " +
-        "FROM _vx_listeners WHERE event=? ORDER BY handler", payload, event)
+    return dispatch(database, event, payload, "", 0)
+}
+
+fn emitLater(database: string, event: string, payload: string, seconds: u64) -> Result {
+    return dispatch(database, event, payload, "", seconds)
 }
