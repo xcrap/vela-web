@@ -1,7 +1,9 @@
 // Set defaults in middleware. Later values replace earlier entries with
-// the same name. The adapter only accepts supported metadata and links.
+// the same name and an empty value removes one. The adapter only accepts
+// supported metadata and links.
 extern fn headSet(kind: string, key: string, value: string) -> Result
 extern fn headTags() -> string
+extern fn headText(field: string, value: string) -> string
 
 fn meta(name: string, content: string) -> Result {
     return headSet("meta", name, escapeHtml(content))
@@ -9,6 +11,31 @@ fn meta(name: string, content: string) -> Result {
 
 fn link(relation: string, url: string) -> Result {
     return headSet("link", relation, url)
+}
+
+// Kind is script, style, font, image or fetch. Each URL adds one hint.
+fn preload(kind: string, url: string) -> Result {
+    return headSet("preload", kind, url)
+}
+
+// One link per locale, or "x-default" for the language picker.
+fn alternate(locale: string, url: string) -> Result {
+    return headSet("alternate", locale, url)
+}
+
+fn forget(kind: string, key: string) -> Result {
+    return headSet(kind, key, "")
+}
+
+// Used when a page passes an empty title or description.
+fn defaults(title: string, description: string) -> Result {
+    headSet("page", "title", title)?
+    return headSet("page", "description", description)
+}
+
+// "%s · Notes" wraps each rendered title. Pass "" to remove it.
+fn titleTemplate(template: string) -> Result {
+    return headSet("page", "template", template)
 }
 
 fn social(title: string, description: string) -> Result {
@@ -24,9 +51,10 @@ fn structured(name: string, document: string) -> Result {
 }
 
 fn render(title: string, description: string) -> string {
-    tags = "<title>" + escapeHtml(title) + "</title>"
-    if description != "" {
-        tags = tags + "<meta name='description' content='" + escapeHtml(description) + "'>"
+    tags = "<title>" + escapeHtml(headText("title", title)) + "</title>"
+    summary = headText("description", description)
+    if summary != "" {
+        tags = tags + "<meta name='description' content='" + escapeHtml(summary) + "'>"
     }
     return tags + headTags()
 }

@@ -15,6 +15,18 @@ fn marker(source: string, start: u64, byte: u64) -> u64 {
     return source.len
 }
 
+// {{%raw}} keeps trusted template text literal until the next {{%endraw}}.
+fn verbatim(source: string, open: u64, end: u64, after: u64) -> Result<u64> {
+    if slice(source, open + 3, end)? != "raw" { return failure("Unknown template block") }
+    close = "{{%endraw}}"
+    i = marker(source, after, '{')
+    while i + close.len <= source.len {
+        if slice(source, i, i + close.len)? == close { return success(i) }
+        i = marker(source, i + 1, '{')
+    }
+    return failure("Missing {{%endraw}}")
+}
+
 fn opens(kind: u64) -> bool {
     return kind == '#' || kind == '^' || kind == '?' || kind == '+'
 }
@@ -54,6 +66,8 @@ fn section(source: string, start: u64, kind: u64, key: string, depth: u64) -> Re
             }
             split = open
             alternate = i
+        } else if token == '%' {
+            i = verbatim(source, open, end, i)? + 11
         } else if opens(token) {
             nested = section(source, i, token, slice(source, open + 3, end)?, depth + 1)?
             i = nested.after
@@ -112,14 +126,22 @@ fn renderIn(source: string, s: fields.Scope, depth: u64) -> Result {
             if !valid(include) { return failure("Invalid include") }
             part = readFile("views/" + include + ".html")?
             html = html + renderIn(part, s, depth + 1)?
+        } else if kind == '%' {
+            close = verbatim(source, open, end, i)?
+            html = html + slice(source, i, close)?
+            i = close + 11
         } else if opens(kind) {
             key = slice(source, open + 3, end)?
             block = section(source, i, kind, key, depth + 1)?
             html = html + expand(block, kind, key, s, depth + 1)?
             i = block.after
-        } else {
+        } else if kind != '!' {
             key = slice(source, open + 2, end)?
-            html = html + escapeHtml(fields.resolve(s, key, false)?)
+            if fields.cut(key, '|') < key.len {
+                html = html + fields.output(s, key)?
+            } else {
+                html = html + escapeHtml(fields.resolve(s, key, false)?)
+            }
         }
     }
     return success(html)

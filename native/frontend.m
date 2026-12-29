@@ -65,11 +65,17 @@ static BOOL partial(NSString *component) {
            [VWHeader(@"x-inertia-partial-component") isEqual:component];
 }
 
+// Like Laravel, a partial reload applies the only list and then the except
+// list. A partial visit naming neither list reloads every prop.
 static BOOL requested(NSString *component, NSString *field) {
     if (!partial(component)) return NO;
-    NSSet *except = selection(@"x-inertia-partial-except");
-    if (except.count) return ![except containsObject:field];
-    return [selection(@"x-inertia-partial-data") containsObject:field];
+    NSSet *only = selection(@"x-inertia-partial-data");
+    return (!only.count || [only containsObject:field]) &&
+           ![selection(@"x-inertia-partial-except") containsObject:field];
+}
+
+static NSArray *sortedKeys(NSDictionary *values) {
+    return [values.allKeys sortedArrayUsingSelector:@selector(compare:)];
 }
 
 uint64_t vx_ext_pageRequested(const char *component, const char *field) {
@@ -95,6 +101,11 @@ vx_result vx_ext_pageOption(const char *op, const char *field, const char *value
         settings(@(op))[key] = data;
     } else if (!strcmp(op, "merge") || !strcmp(op, "prepend") || !strcmp(op, "deepMerge")) {
         settings(@"merge")[key] = [@(op) stringByAppendingString:@"Props"];
+    } else if (!strcmp(op, "optional") || !strcmp(op, "always")) {
+        settings(@(op))[key] = @YES;
+    } else if (!strcmp(op, "match")) {
+        if (!VWMatch(@(value), @"[A-Za-z0-9_-]{1,100}")) return vx_error("Invalid match key");
+        settings(@"match")[[NSString stringWithFormat:@"%@.%s", key, value]] = key;
     } else if (!strcmp(op, "history") && ([key isEqual:@"encryptHistory"] || [key isEqual:@"clearHistory"])) {
         settings(@"history")[key] = @(!strcmp(value, "true"));
     } else return vx_error("Invalid page option");
@@ -108,11 +119,13 @@ vx_result vx_ext_pageData(const char *name, const char *json, const char *versio
     NSMutableDictionary *props = [settings(@"share") mutableCopy];
     [props addEntriesFromDictionary:document];
     BOOL reload = partial(component);
-    BOOL selected = selection(@"x-inertia-partial-data").count || selection(@"x-inertia-partial-except").count;
-    if (reload && selected) {
+    if (reload) {
         for (NSString *key in props.allKeys)
-            if (!requested(component, key)) [props removeObjectForKey:key];
+            if (!requested(component, key) && !settings(@"always")[key]) [props removeObjectForKey:key];
     }
+    // Optional props never reach a full visit, even when the app built them.
+    for (NSString *key in settings(@"optional"))
+        if (!requested(component, key)) [props removeObjectForKey:key];
     NSMutableDictionary *page = [@{@"component":component, @"url":VWCurrent().target ?: @"/",
                                    @"version":@(version), @"props":props} mutableCopy];
     [page addEntriesFromDictionary:settings(@"history")];
@@ -128,12 +141,16 @@ vx_result vx_ext_pageData(const char *name, const char *json, const char *versio
     if (!reload && deferred.count) page[@"deferredProps"] = deferred;
     if (!props[@"errors"]) props[@"errors"] = @{};
     NSSet *reset = selection(@"x-inertia-reset");
-    for (NSString *key in settings(@"merge")) {
-        NSString *root = [key componentsSeparatedByString:@"."].firstObject;
-        if (!props[root] || [reset containsObject:root]) continue;
-        NSString *label = settings(@"merge")[key];
-        if (!page[label]) page[label] = [NSMutableArray array];
-        [page[label] addObject:key];
+    // A reset prop replaces the client's value, so it loses merge and match hints.
+    for (NSString *group in @[@"merge", @"match"]) {
+        for (NSString *key in sortedKeys(settings(group))) {
+            NSString *field = [group isEqual:@"match"] ? settings(group)[key] : key;
+            NSString *root = [field componentsSeparatedByString:@"."].firstObject;
+            if (!props[root] || [reset containsObject:root] || [reset containsObject:field]) continue;
+            NSString *label = [group isEqual:@"match"] ? @"matchPropsOn" : settings(group)[key];
+            if (!page[label]) page[label] = [NSMutableArray array];
+            [page[label] addObject:key];
+        }
     }
     for (NSString *key in settings(@"scroll")) {
         if (!props[key]) continue;
