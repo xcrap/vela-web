@@ -578,7 +578,57 @@ Let the helper manage the outer transaction. Use ordinary nested `orm.transactio
 
 The returned `Sync` holds the callback's `value`, a JSON array of accepted `receipts` and a JSON array of `failed` string IDs. Check both arrays. A search failure leaves the database change committed. Retry just the key with `ormsearch.sync(public, "public_essays", "id, title", id)?` outside a transaction. This returns the provider receipt or reports the error directly. Never replay a committed write to repair search.
 
-Use stable, canonical IDs and a unique primary key named `id`. The helper tracks up to 100 successful single inserts, including single related inserts, and single-row changes with an explicit top-level `id` equality filter. For generated IDs use SQLite integer primary keys, PostgreSQL defaults or MySQL/MariaDB auto-increment keys. Keep bulk operations, raw SQL, asynchronous writes and changes to other models separate. Use explicit sync for their affected IDs, saving keys before a bulk delete. A provider call can block the worker. Use small transactions and a transactional outbox for durable or serialized delivery across workers. The [loopback tests](../test_orm_search.py) cover projection, commit visibility, rollback, removal and repair.
+Use stable, canonical IDs and a unique primary key named `id`. The helper tracks up to 100 successful single inserts, including single related inserts, and single-row changes with an explicit top-level `id` equality filter. For generated IDs use SQLite integer primary keys, PostgreSQL defaults or MySQL/MariaDB auto-increment keys. Keep bulk operations, raw SQL, asynchronous writes and changes to other models separate. Use explicit sync for their affected IDs, saving keys before a bulk delete. A provider call can block the worker. Use small transactions or the [durable search outbox](#durable-search-outbox). The [loopback tests](../test_orm_search.py) cover projection, commit visibility, rollback, removal and repair.
+
+### Durable search outbox
+
+Use `ormsearch.durable` to commit a model change and a record of the pending search update together. Install the table once with `ormsearch.install(database)?` outside a transaction. Use a persistent database with transactional tables. The writer needs the selected provider name but no provider credentials. Only the worker makes network calls.
+
+```vela
+import orm
+import ormsearch
+
+fn visible(database: string) -> orm.Query {
+    return orm.where(orm.table(database, "essays"), "state", "ready")
+}
+
+fn publish(database: string, id: string) -> Result {
+    return ormsearch.durable(visible(database), "public_essays", "id, title", fn[id](db) {
+        row = orm.where(orm.table(db, "essays"), "id", id)
+        return orm.update(row, "{\"state\":\"ready\"}")
+    })
+}
+
+fn run(database: string, name: string, input: string) -> Result {
+    db = orm.connection(database)
+    if name == "search:install" { return ormsearch.install(db) }
+    if name == "search:drain" {
+        result = ormsearch.drain(visible(db), "public_essays", "id, title", 4)?
+        return success(text(result.succeeded) + " succeeded, " + text(result.pending) +
+            " pending, " + text(result.failed) + " failed")
+    }
+    return failure("Unknown application command")
+}
+```
+
+Authorize the edit before calling `publish`. Use the same database as the worker. Add the two command branches to [commands.vel](../starter/commands.vel), preserving your existing commands. Run the installer before enabling writers. Start a [recurring command](development.md#run-a-recurring-command) with the worker's search credentials.
+
+```sh
+./vela web call "$app" search:install
+./vela web tick:work "$app" search:drain --interval-ms 1000 --immediate
+```
+
+The same [single-row tracking rules](#synchronize-models-after-commit) apply. The callback's result is returned after commit. A failed outbox write rolls back the model changes. Savepoint rollback discards the corresponding IDs. For bulk edits, call `ormsearch.enqueue(visible(db), "public_essays", "id, title", id)?` for each affected ID inside the same ORM transaction. Save the IDs before deleting rows.
+
+Repeated edits to one key share one pending row. For a busy record, replace `durable` with `debounced` to wait for five quiet seconds, capped at one minute from the first edit. This sets the earliest delivery time. A worker must still run. The outbox holds the document ID, a fingerprint of the provider, index, model, filters and column list, and delivery state. It omits record contents, credentials and filter text. Keep the exact scope, endpoint and index prefix stable across processes. Drain outstanding work before changing them.
+
+Each `drain` call examines 1–100 eligible rows outside a transaction. Workers claim individual keys with 30-second leases. Keep host clocks synchronized. The worker rereads the public projection and replaces or removes the document. An interrupted worker leaves a recoverable lease. A superseded response cannot clear a newer revision. Delivery is at least once. After a lost reply or an expired lease the provider may receive the same operation again.
+
+- `succeeded` counts completed writes. Meilisearch and Algolia require a successful task lookup. Typesense and Turbopuffer report completion inline.
+- `pending` counts accepted tasks, work still processing and superseded attempts in this pass. The worker polls accepted tasks after one second. A failed poll retains the task ID.
+- `failed` counts failed reads, transfers and terminal task failures in this pass. Retries wait one second, then five seconds, then 30 seconds. A failed or canceled task triggers a fresh read on retry. Inspect IDs after ten failures with `ormsearch.parked(visible(db), "public_essays", "id, title", 100)?`. Fix the cause and call `enqueue` for the ID. A new tracked edit also resets the retry count.
+
+The [outbox tests](../test_orm_search_outbox.py) use separate writer and worker processes, SQLite, a test clock and a loopback search service.
 
 ### Algolia and Typesense indexes
 
