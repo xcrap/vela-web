@@ -197,6 +197,32 @@ class Isolation(unittest.TestCase):
                 if cycle == 0:
                     self.assertEqual(self.request("/trap")[0], 500)
 
+    def test_full_wave_waits_for_the_broker(self):
+        # Stop just the broker so all 32 submissions need space at once.
+        # Neither the listener nor the application workers are stopped.
+        with self.serving(workers=32, deadline=6000) as server, ThreadPoolExecutor(32) as clients:
+            initial = self.worker_pids()
+            self.assertEqual(len(initial), 32)
+            target = os.fsencode(f" --vela-broker {self.database} 32")
+            [broker] = [pid for pid, parent, cmd in self.processes()
+                        if parent == server.pid and cmd.endswith(target)]
+            os.kill(broker, signal.SIGSTOP)
+            try:
+                calls = [clients.submit(self.request, "/sessions") for _ in range(32)]
+                until = time.monotonic() + 3
+                while time.monotonic() < until:
+                    if any(call.done() for call in calls):
+                        break
+                    if sum(parent == server.pid and pid != broker for pid, parent, _ in self.processes()) == 32:
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("32 callbacks did not reach the paused broker")
+            finally:
+                os.kill(broker, signal.SIGCONT)
+            self.assertEqual([call.result() for call in calls], [(200, b"ok")] * 32)
+            self.assertEqual(initial, self.worker_pids())
+
     def test_four_prewarmed_workers_route_overlapping_replies(self):
         with self.serving(workers=4), ThreadPoolExecutor(4) as clients:
             initial = self.worker_pids()

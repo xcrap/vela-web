@@ -95,6 +95,19 @@ vx_result vx_ext_startHandlers(uint64_t workers, uint64_t timeout, const char *d
     int queue[2], watch[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, queue))
         return vx_error("Cannot create handler queue");
+    // Each admitted HTTP callback submits a descriptor with its deadline.
+    // Darwin's 4 KiB default fits only 22 SCM_RIGHTS datagrams. Reserve room
+    // for the entire 32-call admission window before the broker can run.
+    // Keep a larger system buffer intact, including on Linux.
+    int space = 0;
+    socklen_t len = sizeof space;
+    const int window = 32 * 512;
+    if (getsockopt(queue[1], SOL_SOCKET, SO_RCVBUF, &space, &len) ||
+        (space < window && setsockopt(queue[1], SOL_SOCKET, SO_RCVBUF, &window, sizeof window))) {
+        close(queue[0]);
+        close(queue[1]);
+        return vx_error("Cannot size handler queue");
+    }
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, watch)) {
         close(queue[0]);
         close(queue[1]);
