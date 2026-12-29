@@ -1,0 +1,69 @@
+import json
+import orm
+import router
+import routes
+import web
+
+// The application selects both names. Only the segment value comes from
+// the request. Use a unique lookup column within the authorized scope.
+struct Key {
+    parameter: string
+    column: string
+}
+
+fn valid(action: routes.Action, query: orm.Query, key: Key) -> bool {
+    return action.database == query.database && query.ordering == "" && query.number == 0 &&
+        query.size == 0 && router.validKey(key.parameter) && router.validKey(key.column)
+}
+
+fn lookup(action: routes.Action, query: orm.Query, key: Key) -> orm.Binding {
+    field = json.getString(action.params, key.parameter)
+    if !field.ok || field.value == "" || contains(field.value, "/") || contains(field.value, "\\") {
+        return orm.Binding(400, "")
+    }
+    if key.column == "id" { return orm.bind(query, key.column, field.value) }
+
+    // A duplicated slug must not silently select the first matching row.
+    selected = orm.where(query, key.column, field.value)
+    rows = orm.all(orm.page(selected, 1, 2))
+    if !rows.ok { return orm.Binding(500, "") }
+    if rows.value == "[]" { return orm.Binding(404, "") }
+    first = json.at(rows.value, 0)
+    extra = json.at(rows.value, 1)
+    if !first.ok || extra.ok { return orm.Binding(500, "") }
+    return orm.Binding(200, first.value)
+}
+
+fn reject(status: u64) -> web.Response {
+    if status == 400 { return web.error(400, "Invalid route parameter") }
+    if status == 404 { return web.error(404, "Record not found") }
+    return web.error(500, "Could not resolve route model")
+}
+
+// Public: invoke the checked handler only for an authorized, matching row.
+fn bind(action: routes.Action, query: orm.Query, key: Key,
+    handler: scoped fn(routes.Action, string) -> web.Response) -> web.Response {
+    if !valid(action, query, key) { return reject(500) }
+    found = lookup(action, query, key)
+    if found.status != 200 { return reject(found.status) }
+    return handler(action, found.row)
+}
+
+// Public: keep both caller-supplied scopes. The child's foreign key must
+// match the parent's stored ID, even when the route uses a public slug.
+fn nested(action: routes.Action, parents: orm.Query, parentKey: Key,
+    children: orm.Query, childKey: Key, foreignKey: string,
+    handler: scoped fn(routes.Action, string, string) -> web.Response) -> web.Response {
+    if !valid(action, parents, parentKey) || !valid(action, children, childKey) ||
+        parentKey.parameter == childKey.parameter || !router.validKey(foreignKey) {
+        return reject(500)
+    }
+    parent = lookup(action, parents, parentKey)
+    if parent.status != 200 { return reject(parent.status) }
+    id = orm.referenceId(parent.row)
+    if !id.ok { return reject(500) }
+    scoped = orm.whereIn(children, foreignKey, "[" + id.value + "]")
+    child = lookup(action, scoped, childKey)
+    if child.status != 200 { return reject(child.status) }
+    return handler(action, parent.row, child.row)
+}

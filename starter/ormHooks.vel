@@ -1,0 +1,180 @@
+import json
+import orm
+import scan
+import strings
+
+// Validate both the caller's draft and the hook's replacement before use.
+// SQL column names and scalar bindings still go through the ordinary ORM.
+fn draft(fields: string, updating: bool) -> Result {
+    names = dict()
+    json.index(fields, mut names)?
+    if names.len > 64 { return failure("Expected up to 64 model fields") }
+    for i in 0..names.len {
+        key = strings.lower(keyAt(names, i))?
+        if updating && (key == "id" || key == "rowid" || key == "_rowid_" || key == "oid") {
+            return failure("A model update cannot change its ID")
+        }
+        start = valueAt(names, i)
+        if fields[start] == '{' || fields[start] == '[' { return failure("Expected scalar model fields") }
+    }
+    return success(fields)
+}
+
+fn insertRow(database: string, model: string, fields: string, creating: scoped fn(string) -> Result) -> Result {
+    prepared = creating(draft(fields, false)?)?
+    saved = orm.insert(database, model, draft(prepared, false)?)?
+    if saved != "1" { return failure("Expected to create one model") }
+    return success(saved)
+}
+
+// Public: return the complete insert object from creating, or fail to veto.
+fn create(database: string, model: string, fields: string, creating: scoped fn(string) -> Result) -> Result {
+    orm.begin(database)?
+    return orm.finish(database, insertRow(database, model, fields, creating))
+}
+
+fn checkScope(query: orm.Query) -> Result {
+    if query.ordering != "" || query.number != 0 || query.size != 0 {
+        return failure("Expected an unordered, unpaged model scope")
+    }
+    return success("")
+}
+
+fn checkLimit(query: orm.Query, limit: u64) -> Result {
+    if query.filters == "" || query.ordering == "" || query.number != 0 || query.size != 0 ||
+        limit == 0 || limit > 100 {
+        return failure("Expected a filtered, ordered, unpaged query and a limit of 1 to 100")
+    }
+    return success("")
+}
+
+// The read fixes the set before a hook can change its order. Retain all
+// original filters on each write, even if a hook changes a row's visibility.
+fn updateRows(query: orm.Query, id: string, limit: u64, fields: string,
+    updating: scoped fn(string, string) -> Result) -> Result {
+    draft(fields, true)?
+    selection = query
+    if id != "" { selection = orm.where(query, "id", id) }
+    rows = orm.forUpdate(orm.page(selection, 1, limit))?
+    scope = query
+    scope.ordering = ""
+    count = 0
+    i = json.skip(rows, 1)
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        row = slice(rows, i, end)?
+        orm.referenceId(row)?
+        key = json.get(row, "id")?
+        if id != "" && key != id { return failure("Expected one canonical model ID") }
+        prepared = updating(row, fields)?
+        changed = orm.update(orm.where(scope, "id", key), draft(prepared, true)?)?
+        if changed != "1" { return failure("Expected to update one model") }
+        count = count + 1
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    return success(text(count))
+}
+
+// Public: pass the locked row and proposed changes to updating. Only the
+// returned changes are written. A missing or out-of-scope model returns zero.
+fn update(query: orm.Query, id: string, fields: string, updating: scoped fn(string, string) -> Result) -> Result {
+    checkScope(query)?
+    if id == "" { return failure("Missing model ID") }
+    orm.begin(query.database)?
+    return orm.finish(query.database, updateRows(query, id, 1, fields, updating))
+}
+
+// Public: update the first 1–100 scoped matches in the given order.
+fn updateFirst(query: orm.Query, limit: u64, fields: string,
+    updating: scoped fn(string, string) -> Result) -> Result {
+    checkLimit(query, limit)?
+    orm.begin(query.database)?
+    return orm.finish(query.database, updateRows(query, "", limit, fields, updating))
+}
+
+// Validate the entire list before running a hook. The database may compare
+// keys more loosely than their canonical form, so check the returned IDs too.
+fn keys(ids: string, mut requested: dict) -> Result {
+    problem = "Expected 1 to 100 distinct integer or text model IDs"
+    if ids.len > 65536 { return failure(problem) }
+    json.parse(ids)?
+    start = json.skip(ids, 0)
+    if ids[start] != '[' { return failure(problem) }
+    i = json.skip(ids, start + 1)
+    while i < ids.len && ids[i] != ']' {
+        if requested.len >= 100 { return failure(problem) }
+        end = json.next(ids, i)
+        id = slice(ids, i, end)?
+        if ids[i] == '"' {
+            id = json.stringAt(ids, i)?
+        } else {
+            number = scan.integer(id, 0)
+            if number.end != id.len || text(number.value) != id { return failure(problem) }
+        }
+        if id == "" || hasKey(requested, id) { return failure(problem) }
+        requested[id] = 1
+        i = json.skip(ids, end)
+        if i < ids.len && ids[i] == ',' { i = json.skip(ids, i + 1) }
+    }
+    if requested.len == 0 { return failure(problem) }
+    return success(ids)
+}
+
+fn removeRows(query: orm.Query, ids: string, limit: u64, deleting: scoped fn(string) -> Result) -> Result {
+    requested = dict()
+    selection = query
+    size = limit
+    if limit == 0 {
+        selection = orm.whereIn(query, "id", keys(ids, mut requested)?)
+        size = requested.len + 1
+    }
+    rows = orm.forUpdate(orm.page(selection, 1, size))?
+    scope = query
+    scope.ordering = ""
+    count = 0
+    i = json.skip(rows, 1)
+    while i < rows.len && rows[i] != ']' {
+        end = json.next(rows, i)
+        row = slice(rows, i, end)?
+        orm.referenceId(row)?
+        id = json.get(row, "id")?
+        if limit == 0 {
+            if requested[id] != 1 { return failure("Expected distinct canonical model IDs") }
+            requested[id] = 0
+        }
+        deleting(row)?
+        removed = orm.delete(orm.where(scope, "id", id))?
+        if removed != "1" { return failure("Expected to delete one model") }
+        count = count + 1
+        i = json.skip(rows, end)
+        if i < rows.len && rows[i] == ',' { i = json.skip(rows, i + 1) }
+    }
+    return success(text(count))
+}
+
+// Public: lock scoped matches in ID order, then run one hook and one ordinary
+// delete per row. A veto or failed write rolls back the entire set.
+fn destroyWith(query: orm.Query, ids: string, deleting: scoped fn(string) -> Result) -> Result {
+    checkScope(query)?
+    orm.begin(query.database)?
+    return orm.finish(query.database, removeRows(query, ids, 0, deleting))
+}
+
+// Public: delete known models individually so observers and active search
+// transactions see each affected key. Missing or excluded IDs are skipped.
+fn destroy(query: orm.Query, ids: string) -> Result {
+    return destroyWith(query, ids, fn[](row) { return success("") })
+}
+
+// Public: the single-ID version of destroyWith.
+fn delete(query: orm.Query, id: string, deleting: scoped fn(string) -> Result) -> Result {
+    return destroyWith(query, "[" + json.quote(id) + "]", deleting)
+}
+
+// Public: delete the first 1–100 scoped matches in the given order.
+fn deleteFirst(query: orm.Query, limit: u64, deleting: scoped fn(string) -> Result) -> Result {
+    checkLimit(query, limit)?
+    orm.begin(query.database)?
+    return orm.finish(query.database, removeRows(query, "", limit, deleting))
+}
