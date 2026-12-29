@@ -144,3 +144,7 @@ Run `python3 -B -W error packages/vela-web/ci.py -v` from the workspace root. Us
 Python handles project generation, building, migration management, the test client and service commands. `web serve` replaces the launcher process with the native executable. Background workers run their own job process per attempt.
 
 `serve` and `dev` bind to loopback. Portable and concurrent projects have a separate [Linux deployment plan](PORTABLE.md#gnulinux-arm64-deployment-plan) with systemd and Docker files. Keep development accounts synthetic. For a relocatable bundle use `./vela web release "$app" -o .build/field-book-release`. Its `web` launcher manages migrations, background workers and a private production listener. Review [the deployment guide](docs/deployment.md) before exposing any application.
+
+## License
+
+Vela Web is available under the [MIT License](LICENSE).
