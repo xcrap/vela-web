@@ -53,6 +53,8 @@ static uint64_t nanoseconds(void) {
     // the original error without replaying the transaction.
     [self close];
     if (_depth) [_events removeObjectsInRange:NSMakeRange(_eventStarts[0], _events.count - _eventStarts[0])];
+    _searchKeys = nil;
+    _searchModel = nil;
     _depth = 0;
     _failed = NO;
     return NO;
@@ -72,6 +74,7 @@ static uint64_t nanoseconds(void) {
                                : _mysql ? @"START TRANSACTION" : _postgres ? @"BEGIN" : @"BEGIN IMMEDIATE";
         if (![self control:sql error:error]) return NO;
         _eventStarts[_depth] = _events.count;
+        _searchStarts[_depth] = _searchKeys.count;
         _depth++;
         return YES;
     }
@@ -95,6 +98,13 @@ static uint64_t nanoseconds(void) {
     _depth--;
     NSUInteger start = _eventStarts[_depth];
     if (!commit) [_events removeObjectsInRange:NSMakeRange(start, _events.count - start)];
+    if (!_depth) {
+        _searchKeys = nil;
+        _searchModel = nil;
+    } else if (!commit && _searchKeys) {
+        NSUInteger first = _searchStarts[_depth];
+        [_searchKeys removeObjectsInRange:NSMakeRange(first, _searchKeys.count - first)];
+    }
     return YES;
 }
 @end

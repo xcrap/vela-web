@@ -7,6 +7,7 @@
 @interface VWConnection : NSObject
 {
     NSUInteger _eventStarts[32];
+    NSUInteger _searchStarts[32];
 }
 @property(copy) NSString *database;
 @property(assign) void *handle;
@@ -20,6 +21,8 @@
 @property(strong) NSMutableDictionary *lookups;
 @property(strong) NSMutableSet<NSString *> *observed;
 @property(strong) NSMutableArray<NSDictionary *> *events;
+@property(copy) NSString *searchModel;
+@property(strong) NSMutableArray<NSString *> *searchKeys;
 - (void)close;
 - (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read error:(NSString **)error;
 - (id)query:(NSString *)sql values:(NSArray *)values read:(BOOL)read lookup:(NSString *)model error:(NSString **)error;
@@ -63,6 +66,7 @@ id vwParse(NSString *text);
 id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString *filters,
               NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error);
 id vwInsertRows(VWConnection *connection, NSString *table, NSArray *rows, NSString **error);
+id vwSearchInsert(VWConnection *db, NSString *table, NSDictionary *row, NSString **error);
 id vwUpsert(VWConnection *connection, NSString *table, NSArray *args, NSString **error);
 id vwCursor(VWConnection *connection, NSString *model, NSString *order, NSMutableArray *clauses,
             NSMutableArray *values, NSString *token, uint64_t size, NSString **error);

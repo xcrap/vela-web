@@ -1,7 +1,8 @@
 #import "orm.h"
 
 // All rows share one column list and one atomic INSERT statement.
-static id insert(VWConnection *connection, NSString *table, NSArray *rows, NSString *suffix, NSString **error) {
+static id insert(VWConnection *connection, NSString *table, NSArray *rows, NSString *suffix,
+                 BOOL returning, NSString **error) {
     if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 128 ||
         ![rows.firstObject isKindOfClass:NSDictionary.class])
         return vwDatabaseError(error, @"Expected a nonempty array of objects");
@@ -29,11 +30,36 @@ static id insert(VWConnection *connection, NSString *table, NSArray *rows, NSStr
     NSString *sql = [NSString stringWithFormat:@"INSERT INTO %@ (%@) VALUES %@", table,
                      [columns componentsJoinedByString:@", "], [groups componentsJoinedByString:@", "]];
     if (suffix) sql = [sql stringByAppendingString:suffix];
-    return [connection query:sql values:values read:NO error:error];
+    if (returning) sql = [sql stringByAppendingString:@" RETURNING id"];
+    return [connection query:sql values:values read:returning error:error];
 }
 
 id vwInsertRows(VWConnection *db, NSString *table, NSArray *rows, NSString **error) {
-    return insert(db, table, rows, nil, error);
+    return insert(db, table, rows, nil, NO, error);
+}
+
+// Get generated IDs on the same connection, before any other insert. The
+// ordinary mutation result and observer payload stay unchanged.
+id vwSearchInsert(VWConnection *db, NSString *table, NSDictionary *row, NSString **error) {
+    if (![row isKindOfClass:NSDictionary.class]) return vwDatabaseError(error, @"Expected a model object");
+    id key = row[@"id"];
+    if (db.postgres) {
+        NSArray *saved = insert(db, table, @[row], nil, YES, error);
+        if (!saved) return nil;
+        if (!saved.count) return @0;
+        key = saved.firstObject[@"id"];
+    } else {
+        id result = vwInsertRows(db, table, @[row], error);
+        if (![result longLongValue]) return result;
+        if (!key || key == NSNull.null) {
+            NSString *sql = db.mysql ? @"SELECT LAST_INSERT_ID() AS id" : @"SELECT last_insert_rowid() AS id";
+            NSArray *saved = [db query:sql values:@[] read:YES error:error];
+            if (!saved) return nil;
+            key = saved.firstObject[@"id"];
+        }
+    }
+    [db.searchKeys addObject:[key description]];
+    return @1;
 }
 
 static NSArray *fields(NSString *list, NSDictionary *row, NSMutableSet *seen) {
@@ -94,5 +120,5 @@ id vwUpsert(VWConnection *db, NSString *table, NSArray *args, NSString **error) 
     NSString *action = db.mysql ? @" ON DUPLICATE KEY UPDATE " :
         [NSString stringWithFormat:@" ON CONFLICT (%@) DO UPDATE SET ", conflict];
     NSString *suffix = [action stringByAppendingString:[updates componentsJoinedByString:@", "]];
-    return insert(db, table, rows, suffix, error) ? @(rows.count) : nil;
+    return insert(db, table, rows, suffix, NO, error) ? @(rows.count) : nil;
 }

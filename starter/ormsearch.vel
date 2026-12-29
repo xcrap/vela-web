@@ -9,6 +9,7 @@ extern fn ormSearch(operation: string, index: string, value: string, offset: u64
 extern fn ormSearchHosted(service: string, operation: string, index: string, value: string,
     offset: u64, limit: u64) -> Result
 extern fn ormSearchProvider() -> Result
+extern fn ormSearchScope(database: string, model: string, columns: string, action: string) -> Result
 
 struct Entry {
     key: string
@@ -204,6 +205,68 @@ fn replace(index: string, documents: string) -> Result {
 // Include id in columns. Call once per nonempty page after the SQL commit.
 fn indexPage(query: orm.Query, index: string, columns: string) -> Result {
     return replace(index, orm.select(query, columns)?)
+}
+
+// A committed callback and the independent search deliveries have separate
+// outcomes. Retain the failed keys for explicit repair, never the input rows.
+struct Sync {
+    value: string
+    receipts: string
+    failed: string
+}
+
+fn checkScope(query: orm.Query, index: string, columns: string, action: string) -> Result {
+    if !searchName(index) || query.number != 0 || query.size != 0 || query.ordering != "" {
+        return failure("Expected an index and an unordered, unpaged search scope")
+    }
+    return ormSearchScope(query.database, query.model, columns, action)
+}
+
+// Public: repair one known ID after a bulk write or a failed delivery.
+// A failed read must never be treated as a missing record.
+fn sync(query: orm.Query, index: string, columns: string, id: string) -> Result {
+    checkScope(query, index, columns, "check")?
+    if !searchName(id) { return failure("Invalid search document ID") }
+    target = orm.where(query, "id", id)
+    rows = orm.select(orm.page(target, 1, 2), columns)?
+    if rows == "[]" { return delete(index, id) }
+    row = json.at(rows, 0)?
+    other = json.at(rows, 1)
+    if other.ok || json.get(row, "id")? != id { return failure("Expected one canonical search ID") }
+    return replace(index, row)
+}
+
+// Public: collect single-row mutations during work and publish only their
+// final state once the outer transaction commits. No automatic write retries.
+fn transaction(query: orm.Query, index: string, columns: string,
+    work: scoped fn(string) -> Result) -> Result<Sync> {
+    checkScope(query, index, columns, "begin")?
+    result = work(query.database)
+    if !result.ok {
+        ormSearchScope(query.database, query.model, columns, "rollback")?
+        return failure(result.error)
+    }
+    keys = ormSearchScope(query.database, query.model, columns, "commit")?
+    seen = dict()
+    receipts = stringVector()
+    failed = stringVector()
+    i = 0
+    item = json.at(keys, i)
+    while item.ok {
+        id = item.value
+        if !hasKey(seen, id) {
+            seen[id] = 1
+            receipt = sync(query, index, columns, id)
+            if receipt.ok {
+                push(mut receipts, receipt.value)
+            } else {
+                push(mut failed, json.quote(id))
+            }
+        }
+        i = i + 1
+        item = json.at(keys, i)
+    }
+    return success(Sync(result.value, "[" + joinText(receipts, ",") + "]", "[" + joinText(failed, ",") + "]"))
 }
 
 fn delete(index: string, id: string) -> Result {

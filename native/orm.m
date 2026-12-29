@@ -28,6 +28,8 @@ NSString *vwBind(NSMutableArray *values, id value, BOOL postgres) {
 id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString *filters,
               NSString *order, uint64_t page, uint64_t size, NSString *fields, NSString **error) {
     BOOL postgres = connection.postgres, mysql = connection.mysql;
+    if (connection.searchModel && connection.depth == 1 && [@[@"commit", @"rollback"] containsObject:op])
+        return vwDatabaseError(error, @"Leave the outer transaction to ormsearch");
     if ([@[@"begin", @"commit", @"rollback"] containsObject:op])
         return [connection transaction:op error:error] ? @0 : nil;
     if ([@[@"observe", @"mute", @"events", @"nextEvent", @"statements"] containsObject:op])
@@ -66,10 +68,22 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
     if (!read && (order.length || page || size || (insert && pairs.count)))
         return vwDatabaseError(error, @"Invalid filters, order or page on a write");
     BOOL observed = !read && [connection.observed containsObject:model];
+    BOOL tracked = !read && [connection.searchModel isEqual:model];
+    NSString *searchKey = nil;
+    if (tracked && !insert) {
+        for (id pair in pairs) {
+            if ([pair isKindOfClass:NSArray.class] && [pair count] == 3 && [pair[0] isEqual:@"id"] &&
+                [pair[1] isEqual:@"="] && [pair[2] isKindOfClass:NSString.class]) searchKey = pair[2];
+        }
+    }
+    if (tracked && (searchKey || [op isEqual:@"insert"] || [op isEqual:@"insertRelated"]) &&
+        connection.searchKeys.count >= 100)
+        return vwDatabaseError(error, @"Too many searchable writes in one transaction");
     if (observed && connection.events.count + connection.reservedEvents >= 1024)
         return vwDatabaseError(error, @"Drain pending model events before writing");
     if (joined) {
         id result = vwUpdateFrom(connection, model, pairs, vwParse(fields), op, error);
+        if (searchKey && [result longLongValue] == 1) [connection.searchKeys addObject:searchKey];
         return observed ? vwMutation(connection, op, model, nil, pairs, result) : result;
     }
 
@@ -103,7 +117,10 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
             }
             data = linked;
         }
-        id result = vwInsertRows(connection, table, [op isEqual:@"insert"] ? @[data] : data, error);
+        NSArray *rows = [op isEqual:@"insert"] ? @[data] : data;
+        BOOL single = tracked && ![op isEqual:@"insertMany"] && [rows count] == 1;
+        id result = single ? vwSearchInsert(connection, table, rows.firstObject, error)
+                           : vwInsertRows(connection, table, rows, error);
         if (observed && [op isEqual:@"insertRelated"] && [data count] == 1) data = [data firstObject];
         return observed ? vwMutation(connection, op, model, data, pairs, result) : result;
     } else if (increment) {
@@ -112,6 +129,8 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
             return vwDatabaseError(error, @"Expected increment column and amount");
         NSString *column = vwIdentifier(args[0], mysql);
         if (!column) return vwDatabaseError(error, @"Invalid increment column");
+        if (tracked && !vwWritableColumn(connection, column))
+            return vwDatabaseError(error, @"Cannot change a searchable ID");
         [sql appendFormat:@"UPDATE %@ SET %@ = %@ + %@", table, column, column, vwBind(values, args[1], postgres)];
     } else if (update) {
         NSDictionary *data = vwParse(fields);
@@ -120,6 +139,8 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
         NSMutableArray *marks = [NSMutableArray array];
         for (NSString *key in [data.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             NSString *column = vwIdentifier(key, mysql);
+            if (tracked && !vwWritableColumn(connection, column))
+                return vwDatabaseError(error, @"Cannot change a searchable ID");
             NSString *mark = vwBind(values, data[key], postgres);
             if (!column || !mark) return vwDatabaseError(error, @"Invalid column or non-scalar value");
             [marks addObject:[NSString stringWithFormat:@"%@ = %@", column, mark]];
@@ -203,6 +224,7 @@ id vwRunModel(VWConnection *connection, NSString *model, NSString *op, NSString 
     if (first) return [result firstObject] ?: NSNull.null;
     if (exists) return [NSNumber numberWithBool:[result count] != 0];
     if (aggregate) return [result firstObject][@"total"];
+    if (searchKey && [result longLongValue] == 1) [connection.searchKeys addObject:searchKey];
     if (observed) return vwMutation(connection, op, model, nil, pairs, result);
     return result;
 }

@@ -32,7 +32,7 @@ NSString *vwJoinCondition(VWConnection *db, id definition, NSString *left, NSStr
     return condition(db, vwParse(definition), left, right, 0, &leaves);
 }
 
-static BOOL writable(VWConnection *db, NSString *column) {
+BOOL vwWritableColumn(VWConnection *db, NSString *column) {
     if (!column) return NO;
     for (NSString *key in @[@"id", @"rowid", @"_rowid_", @"oid"])
         if ([column caseInsensitiveCompare:vwIdentifier(key, db.mysql)] == NSOrderedSame) return NO;
@@ -65,7 +65,7 @@ id vwUpdateFrom(VWConnection *db, NSString *model, NSArray *pairs, NSArray *args
     if (!db.postgres && bindings) [values addObjectsFromArray:[values subarrayWithRange:NSMakeRange(0, bindings)]];
     if ([op isEqual:@"updateFromSum"]) {
         NSString *field = vwIdentifier(args[3], db.mysql), *amount = vwIdentifier(args[5], db.mysql);
-        if (!writable(db, field) || !amount || ![@[@"=", @"+", @"-"] containsObject:args[4]])
+        if (!vwWritableColumn(db, field) || !amount || ![@[@"=", @"+", @"-"] containsObject:args[4]])
             return vwDatabaseError(error, @"Invalid sum assignment");
         NSString *prior = [args[4] isEqual:@"="] ? @"" :
             [NSString stringWithFormat:@"%@.%@ %@ ", target, field, args[4]];
@@ -83,7 +83,7 @@ id vwUpdateFrom(VWConnection *db, NSString *model, NSArray *pairs, NSArray *args
     NSMutableArray *changes = [NSMutableArray array];
     for (NSArray *pair in fields) {
         NSString *field = pair[1];
-        if (!writable(db, field)) return vwDatabaseError(error, @"Cannot update model identity");
+        if (!vwWritableColumn(db, field)) return vwDatabaseError(error, @"Cannot update model identity");
         if (db.mysql) field = [target stringByAppendingFormat:@".%@", field];
         [changes addObject:[NSString stringWithFormat:@"%@ = %@.%@", field, source, pair[0]]];
     }

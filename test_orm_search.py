@@ -1,10 +1,12 @@
 """Loopback Meilisearch-compatible fixture with synthetic, index-scoped keys."""
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -22,7 +24,82 @@ SOURCE = r'''import orm
 import ormsearch
 import json
 
+fn writeBooks(db: string) -> Result {
+    orm.insert(db, "books", "{\"title\":\"Draft\",\"private\":\"sensitive\"}")?
+    first = orm.where(orm.table(db, "books"), "id", "1")
+    orm.begin(db)?
+    orm.update(first, "{\"title\":\"Final\"}")?
+    orm.commit(db)?
+    orm.begin(db)?
+    orm.insert(db, "books", "{\"id\":9,\"title\":\"Discarded\"}")?
+    orm.rollback(db)?
+    orm.insertMany(db, "books", "[{\"id\":2,\"title\":\"Hide\"},{\"id\":3,\"title\":\"Remove\"}]")?
+    orm.update(orm.where(orm.table(db, "books"), "id", "2"), "{\"visible\":0}")?
+    orm.delete(orm.where(orm.table(db, "books"), "id", "3"))?
+    orm.delete(orm.where(orm.table(db, "books"), "id", "4"))?
+    return success("saved")
+}
+
+fn synchronize(op: string, index: string, db: string) -> Result {
+    orm.schema(db, "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, private TEXT, visible INTEGER DEFAULT 1)")?
+    table = orm.table(db, "books")
+    public = orm.where(table, "visible", "1")
+    if op == "auto" {
+        orm.observe(db, "books")?
+        batch = ormsearch.transaction(public, index, "id, title", writeBooks)?
+        return success("[" + json.quote(batch.value) + "," + batch.receipts + "," + batch.failed + "," + orm.events(db)? + "]")
+    }
+    if op == "rollback" {
+        batch = ormsearch.transaction(public, index, "id, title", fn[](path) {
+            orm.insert(path, "books", "{\"id\":1,\"title\":\"Undo\"}")?
+            return failure("roll back")
+        })
+        if batch.ok || batch.error != "roll back" { return failure("Lost callback error") }
+        broken = ormsearch.transaction(public, index, "id, title", fn[](path) {
+            orm.insert(path, "books", "{\"id\":1,\"title\":\"Undo\"}")?
+            ignored = orm.insert(path, "books", "{\"id\":1,\"title\":\"Conflict\"}")
+            return success("ignored")
+        })
+        if broken.ok { return failure("Committed a failed transaction") }
+        orm.begin(db)?
+        nested = ormsearch.transaction(public, index, "id, title", writeBooks)
+        repair = ormsearch.sync(public, index, "id, title", "1")
+        orm.rollback(db)?
+        if nested.ok || repair.ok { return failure("Allowed premature search") }
+        return orm.count(table)
+    }
+    if op == "reject-scope" {
+        invalid = ormsearch.transaction(public, index, "title", writeBooks)
+        paged = ormsearch.transaction(orm.page(public, 2, 1), index, "id, title", writeBooks)
+        renamed = ormsearch.transaction(public, index, "id, title", fn[](path) {
+            orm.insert(path, "books", "{\"id\":1,\"title\":\"Stay\"}")?
+            return orm.update(orm.where(orm.table(path, "books"), "id", "1"), "{\"id\":2}")
+        })
+        overflow = ormsearch.transaction(public, index, "id, title", fn[](path) {
+            for i in 0..101 { orm.insert(path, "books", "{\"title\":\"bounded\"}")? }
+            return success("")
+        })
+        if invalid.ok || paged.ok || renamed.ok || overflow.ok { return failure("Invalid search scope") }
+        return orm.count(table)
+    }
+    if op == "read-error" {
+        outcome = ormsearch.transaction(public, index, "id, missing", fn[](path) {
+            return orm.insert(path, "books", "{\"id\":5,\"title\":\"Saved\"}")
+        })?
+        return success("[" + outcome.failed + "," + orm.count(table)? + "]")
+    }
+    batch = ormsearch.transaction(public, index, "id, title", fn[](path) {
+        return orm.insert(path, "books", "{\"id\":7,\"title\":\"Retry\"}")
+    })?
+    direct = ormsearch.sync(public, index, "id, title", "7")
+    if direct.ok { return failure("Lost provider error") }
+    return success("[" + batch.value + "," + batch.receipts + "," + batch.failed + "," + orm.count(table)? + "]")
+}
+
 fn run(op: string, index: string, input: string) -> Result {
+    if op == "auto" || op == "rollback" || op == "reject-scope" || op == "sync-error" || op == "read-error" {
+        return synchronize(op, index, input)
+    }
     if op == "page" { return ormsearch.page(index, input, 1, 2) }
     if op == "search" { return ormsearch.search(index, input, 1) }
     if op == "task" { return ormsearch.task(index, input) }
@@ -75,6 +152,9 @@ class Fixture(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length", "0"))
         body = json.loads(self.rfile.read(n)) if n else None
         self.server.calls.append((self.command, self.path, body))
+        if getattr(self.server, "database", None):
+            with closing(sqlite3.connect(self.server.database, timeout=1)) as db:
+                self.server.snapshots.append(db.execute("SELECT id,title,visible FROM books ORDER BY id").fetchall())
         search = self.path.endswith("/search")
         required = READ if search else ADMIN
         if self.headers.get("Authorization") != "Bearer " + required:
@@ -132,6 +212,8 @@ class Search(unittest.TestCase):
 
     def setUp(self):
         self.server.calls = []
+        self.server.database = None
+        self.server.snapshots = []
 
     def invoke(self, op, value="", *, index="books", ok=True, **environment):
         result = subprocess.run([self.exe, op, index, value], env=dict(self.env, **environment),
@@ -140,6 +222,33 @@ class Search(unittest.TestCase):
         for token in (READ, ADMIN):
             self.assertNotIn(token, result.stdout + result.stderr)
         return json.loads(result.stdout) if ok else result.stderr
+
+    def test_search_after_outer_commit(self):
+        self.server.database = str(self.base / "visible.sqlite")
+        value, receipts, failed, events = self.invoke("auto", self.server.database)
+        self.assertEqual(value, "saved")
+        self.assertEqual([item["taskUid"] for item in receipts], [16] * 3)
+        self.assertEqual(failed, [])
+        self.assertEqual([event["operation"] for event in events], ["insert", "update", "insertMany", "update", "delete"])
+        self.assertEqual(self.server.calls, [
+            ("POST", "/indexes/books/documents?primaryKey=id", [{"id": 1, "title": "Final"}]),
+            ("DELETE", "/indexes/books/documents/2", None),
+            ("DELETE", "/indexes/books/documents/3", None),
+        ])
+        self.assertEqual(self.server.snapshots, [[(1, "Final", 1), (2, "Hide", 0)]] * 3)
+
+    def test_rollback_and_invalid_search_scope_do_not_publish(self):
+        for op in ("rollback", "reject-scope"):
+            self.assertEqual(self.invoke(op, ":memory:"), 0)
+        self.assertEqual(self.server.calls, [])
+
+    def test_search_failure_is_separate_from_committed_write(self):
+        self.assertEqual(self.invoke("read-error", ":memory:"), [["5"], 1])
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.invoke("sync-error", ":memory:", index="bad"), [1, [], ["7"], 1])
+        self.assertEqual(self.server.calls, [
+            ("POST", "/indexes/bad/documents?primaryKey=id", [{"id": 7, "title": "Retry"}]),
+        ] * 2)
 
     def test_scoped_projection_and_receipts(self):
         self.assertEqual(self.invoke("publish"), {"uid": 16, "indexUid": "books", "status": "succeeded"})

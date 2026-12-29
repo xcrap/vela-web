@@ -21,6 +21,7 @@ NSString *vwJoinCondition(VWConnection *db, id definition, NSString *left, NSStr
 NSString *vwJSONCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);
 NSString *vwDateCondition(VWConnection *db, NSString *column, NSString *op, NSArray *args, NSMutableArray *values);
 NSString *vwSameValue(VWConnection *db, NSString *a, NSString *b);
+BOOL vwWritableColumn(VWConnection *db, NSString *column);
 NSArray *vwProjection(VWConnection *db, NSString *fields, BOOL aliases, NSMutableArray *names);
 NSString *vwFilteredTable(VWConnection *db, NSString *model, NSArray *pairs, NSMutableArray *values);
 id vwUpdateFrom(VWConnection *db, NSString *model, NSArray *pairs, NSArray *args, NSString *op, NSString **error);
