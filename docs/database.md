@@ -108,7 +108,7 @@ The response is a pair such as `[[{"id":1,"title":"Pico"}],1]`. The two reads ca
 | Operation | How it runs |
 | --- | --- |
 | `all`, `select`, `firstOrFail`, `pluck`, `find`, `exists`, aggregates and grouped queries | The ordinary query builder validates the model and binds its filters. A missing required row fails at completion. |
-| Joins, unions, cursor pages, `eager`, `eagerOne`, `eagerCursor` and `load` | The ticket advances through the required statements. Each completed query supplies rows to the next step. |
+| Joins, unions, cursor pages, `eager`, `eagerOne`, `eagerCursor`, `eagerPaginate`, `eagerSimplePaginate` and `load` | The ticket advances through the required statements. Each completed query supplies rows to the next step. |
 | `insert`, `insertMany`, `upsert`, `update`, `updateFrom`, `increment`, `delete` and related inserts | One statement per ticket. Observe a model before submission and drain its events after completion. |
 | `firstOrCreate`, `updateOrCreate`, pivot operations and transaction batches | One isolated worker keeps the connection and any locks for the life of the transaction. |
 
@@ -128,6 +128,8 @@ fn bookshelf(path: string) -> Result {
 ```
 
 The eight-ticket limit includes SQL and model futures together. `db.both` expects exactly two live, unwatched tickets. A model ticket allows up to 64 statements and 4 MiB of combined statement results. Relationship limits still apply. The framework uses the same [driver tests](../test_database_futures.py) and [model tests](../test_orm_async.py) on SQLite, PostgreSQL, MariaDB and MySQL. SQLite needs a file.
+
+For a numbered page, replace the cursor call with `ormAsync.eagerPaginate(authors, books, 1, 20, 2000)?`. Its ticket reads the page, counts matching authors and loads books for the returned authors. `ormAsync.eagerSimplePaginate` skips the count. Both preserve the [pagination metadata](#numbered-pagination), accept 1–128 parents per page and fail the whole ticket on a relationship error. Cancel through `db.cancel` or the reactor that owns the watch.
 
 ### Atomic model batches
 
@@ -551,9 +553,32 @@ fn findEssays(words: string) -> Result {
 | `task(index, uid)` | [Read a task](https://www.meilisearch.com/docs/reference/api/async-task-management/get-task) using the decimal task ID from the receipt. The adapter checks both the returned index and task ID. |
 | `search(index, words, limit)`, `page(index, words, offset, limit)` | [Search with POST](https://www.meilisearch.com/docs/reference/api/search/search-with-post). Returns JSON with a `hits` array. Use a limit of 1–100 and an offset up to 1,000,000. Server limits also apply. |
 
-Write calls return an asynchronous receipt with `taskUid`, `indexUid` and `status`. A successful task lookup can report `failed` or `canceled`. Check for `succeeded` before assuming the change is searchable. The adapter omits upstream error messages and task details. Schedule index updates after database commit. Use a transactional outbox if changes must survive a process restart. SQL writes, rollbacks and model events do not automatically change the external index.
+Write calls return an asynchronous receipt with `taskUid`, `indexUid` and `status`. A successful task lookup can report `failed` or `canceled`. Check for `succeeded` before assuming the change is searchable. The adapter omits upstream error messages and task details. To opt in to automatic updates, use a [search transaction](#synchronize-models-after-commit).
 
 Index names and document IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Documents require distinct IDs within each request. Text queries accept up to 4,096 UTF-8 bytes. The client caps outgoing bodies at 512 KiB and replies at 1 MiB. It verifies HTTPS, disables redirects and proxies, and allows 1.5 seconds to connect and 4 seconds total. Only `VELA_ENV=testing` permits plain HTTP to `127.0.0.1` with an explicit port.
+
+### Synchronize models after commit
+
+Use `ormsearch.transaction` around a write to one searchable model. Give it an unordered, unpaged query describing which rows may be public, an application-owned index and a list of public columns including `id`. Authorize the write separately. The visibility query controls what reaches search.
+
+```vela
+import orm
+import ormsearch
+
+fn publish(database: string, id: string) -> Result<ormsearch.Sync> {
+    public = orm.where(orm.table(database, "essays"), "state", "ready")
+    return ormsearch.transaction(public, "public_essays", "id, title", fn[id](db) {
+        row = orm.where(orm.table(db, "essays"), "id", id)
+        return orm.update(row, "{\"state\":\"ready\"}")
+    })
+}
+```
+
+Let the helper manage the outer transaction. Use ordinary nested `orm.transaction` calls for savepoints. A rollback discards the keys recorded in that scope. Only after a successful outer commit does the worker reread each distinct key through the visibility query. It replaces the projected document or removes it if the row is hidden or gone. A read error leaves the existing document alone. The helper leaves [model events](#model-events) available to the caller.
+
+The returned `Sync` holds the callback's `value`, a JSON array of accepted `receipts` and a JSON array of `failed` string IDs. Check both arrays. A search failure leaves the database change committed. Retry just the key with `ormsearch.sync(public, "public_essays", "id, title", id)?` outside a transaction. This returns the provider receipt or reports the error directly. Never replay a committed write to repair search.
+
+Use stable, canonical IDs and a unique primary key named `id`. The helper tracks up to 100 successful single inserts, including single related inserts, and single-row changes with an explicit top-level `id` equality filter. For generated IDs use SQLite integer primary keys, PostgreSQL defaults or MySQL/MariaDB auto-increment keys. Keep bulk operations, raw SQL, asynchronous writes and changes to other models separate. Use explicit sync for their affected IDs, saving keys before a bulk delete. A provider call can block the worker. Use small transactions and a transactional outbox for durable or serialized delivery across workers. The [loopback tests](../test_orm_search.py) cover projection, commit visibility, rollback, removal and repair.
 
 ### Algolia and Typesense indexes
 
@@ -670,6 +695,12 @@ fn archive(db: string, restricted: bool, ceiling: string) -> Result {
 ```
 
 The scan reads the highest matching ID once, then pages by ascending ID. Records can leave the filter during the scan without shifting later batches. New IDs above the initial maximum stay out of this run. Keep IDs stable. Other changes within the original range can affect later pages. Each batch performs its own read. Use a transaction around the scan if its database changes must commit together.
+
+For [model futures](#asynchronous-model-queries), use `ormAsync.chunkById(query, size, visit, 5000)?` for ascending IDs or `ormAsync.chunkByIdDesc(query, size, visit, 5000)?` for descending IDs. Each awaits a ticket for the initial maximum or minimum, then one per cursor page. Other unwatched tickets can progress during the waits. Each visitor finishes before the next page starts.
+
+To load relationships on each page, use `ormAsync.eagerChunkById(authors, books, 50, visit, 5000)?` or `ormAsync.eagerChunkByIdDesc` with the same arguments. Choose at most 128 parents per page. A failed relationship query stops the scan before the visitor receives that page.
+
+One deadline of 1–30,000 milliseconds covers the scan. The synchronous visitor counts against the deadline and runs to completion. A timeout cannot undo its writes. Use the same ID and size constraints as the synchronous scan. To cancel individual tickets directly, use `ormAsync.cursor` or `ormAsync.eagerCursor`.
 
 ### Route model binding
 
