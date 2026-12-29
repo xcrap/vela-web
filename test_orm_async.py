@@ -16,6 +16,84 @@ import json
 import orm
 import ormAsync
 
+fn numbered(authors: orm.Query, relation: orm.Relation) -> Result {
+    before = orm.queryCount()
+    full = ormAsync.eagerPaginate(authors, relation, 1, 1, 5000)?
+    simple = ormAsync.eagerSimplePaginate(authors, relation, 1, 1, 5000)?
+    pages = db.both(full, simple)?
+    if orm.queryCount() != before + 5 { return failure("Unexpected eager page query count") }
+    print(pages.left)
+    print(pages.right)
+    empty = ormAsync.eagerPaginate(authors, relation, 3, 1, 5000)?
+    print(db.await(empty)?)
+    wide = ormAsync.eagerPaginate(authors, relation, 1, 129, 5000)
+    zero = ormAsync.eagerSimplePaginate(authors, relation, 0, 1, 5000)
+    if wide.ok || zero.ok { return failure("Invalid page accepted") }
+    missing = orm.children("missing_books", "author_id")
+    failed = db.await(ormAsync.eagerPaginate(authors, missing, 1, 1, 5000)?)
+    if failed.ok { return failure("Returned a partial eager page") }
+    return db.cancel(ormAsync.eagerSimplePaginate(authors, relation, 1, 1, 5000)?)
+}
+
+fn archive(path: string, rows: string) -> Result {
+    print(rows)
+    first = json.get(json.at(rows, 0)?, "id")?
+    if first == "4" {
+        orm.insert(path, "books", "{\"id\":12,\"author_id\":1}")?
+    }
+    id = orm.where(orm.table(path, "books"), "id", first)
+    return db.await(ormAsync.dissociate(id, "author_id", 5000)?)
+}
+
+fn stop(path: string, rows: string) -> Result {
+    return failure("Stop here")
+}
+
+fn withBooks(authors: orm.Query, relation: orm.Relation) -> Result {
+    large = ormAsync.eagerChunkById(authors, relation, 129, stop, 5000)
+    if large.ok { return failure("Too many parents") }
+    count = ormAsync.eagerChunkByIdDesc(authors, relation, 1, fn[](path, rows) {
+        row = json.at(rows, 0)?
+        books = json.raw(row, "books")?
+        if json.get(row, "id")? == "1" {
+            if json.get(json.at(books, 0)?, "id")? != "7" { return failure("Missing child") }
+        } else if books != "[]" { return failure("Wrong parent") }
+        print(json.get(row, "id")?)
+        return success("")
+    }, 5000)?
+    if count != "2" { return failure("Expected two eager pages") }
+    bad = ormAsync.eagerChunkById(authors, orm.children("missing_books", "author_id"), 1, stop, 5000)
+    if bad.ok || bad.error == "Stop here" || db.pending() != 0 { return failure("Partial eager scan") }
+    return success("")
+}
+
+fn chunks(books: orm.Query) -> Result {
+    extra = "[{\"id\":4,\"author_id\":1},{\"id\":6,\"author_id\":2},{\"id\":9,\"author_id\":1}]"
+    orm.insertMany(books.database, "books", extra)?
+    scope = orm.where(books, "author_id", "1")
+    sibling = ormAsync.count(scope, 5000)?
+    rejected = ormAsync.chunkById(scope, 1, stop, 5000)
+    if rejected.ok || rejected.error != "Stop here" || db.pending() != 1 || db.await(sibling)? != "3" {
+        return failure("Visitor failure affected another ticket")
+    }
+    empty = orm.where(scope, "id", "6")
+    if ormAsync.chunkById(empty, 1, stop, 5000)? != "0" { return failure("Empty scan") }
+    before = orm.queryCount()
+    ordered = ormAsync.chunkById(orm.orderBy(books, "id", true), 1, stop, 5000)
+    paged = ormAsync.chunkByIdDesc(orm.page(books, 1, 2), 1, stop, 5000)
+    wide = ormAsync.chunkById(books, 1001, stop, 5000)
+    expired = ormAsync.chunkById(books, 1, stop, 0)
+    if ordered.ok || paged.ok || wide.ok || expired.ok || orm.queryCount() != before {
+        return failure("Invalid scan accepted")
+    }
+    if ormAsync.chunkByIdDesc(scope, 2, fn[](path, rows) {
+        print(rows)
+        return success("")
+    }, 5000)? != "2" { return failure("Descending scan") }
+    if ormAsync.chunkById(scope, 1, archive, 5000)? != "3" { return failure("Skipped or appended rows") }
+    return orm.pluck(scope, "id")
+}
+
 fn main() {
     path = arg(1)
     orm.schema(path, "CREATE TABLE authors (id INTEGER PRIMARY KEY, label VARCHAR(100), score INTEGER)")?
@@ -64,6 +142,9 @@ fn main() {
     print(results.left)
     print(results.right)
     db.cancel(ormAsync.eager(ordered, relation, 5000)?)?
+    numbered(ordered, relation)?
+    withBooks(authors, relation)?
+    print(chunks(books)?)
     print(db.pending())
 }
 '''
@@ -123,4 +204,16 @@ class AsyncModels(unittest.TestCase):
         self.assertEqual(rows[8]["data"], [dict(rows[1][0], score=5)])
         self.assertEqual(rows[9:12], [[], None, None])
         self.assertEqual([event["operation"] for event in rows[12]], ["insertMany", "increment"])
-        self.assertEqual(rows[13:], [2, [{"n": 12}], 0])
+        self.assertEqual(rows[13:15], [2, [{"n": 12}]])
+        full, simple, empty = rows[15:18]
+        self.assertEqual(full["data"], rows[8]["data"])
+        self.assertEqual((full["total"], full["last_page"], full["next_page"]), (2, 2, 2))
+        self.assertEqual(simple["data"], full["data"])
+        self.assertEqual(simple["next_page"], 2)
+        self.assertTrue(simple["has_more_pages"])
+        self.assertNotIn("total", simple)
+        self.assertEqual((empty["data"], empty["total"]), ([], 2))
+        self.assertEqual(rows[18:20], [2, 1])
+        self.assertEqual([[book["id"] for book in batch] for batch in rows[20:25]],
+                         [[9, 7], [4], [4], [7], [9]])
+        self.assertEqual(rows[25:], [[12], 0])

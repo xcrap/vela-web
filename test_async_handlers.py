@@ -58,6 +58,28 @@ CUSTOM = r'''
     }
     if name == "custom" {
         op = json.getString(input, "op")?
+        if op == "model" {
+            notes = orm.table(database, "notes")
+            id = json.getString(input, "id")?
+            row = ormAsync.firstOrFail(orm.where(notes, "id", id), 2000)?
+            count = ormAsync.count(notes, 2000)
+            if !count.ok {
+                db.cancel(row)?
+                return failure(count.error)
+            }
+            pair = db.both(row, count.value)
+            if db.pending() != 0 { return failure("Leaked a model ticket") }
+            if !pair.ok {
+                if pair.error == "Model not found" { return success(web.error(404, "Missing note")) }
+                return failure(pair.error)
+            }
+            values = pair.value
+            return success(web.data(200, "[" + values.left + "," + values.right + "]"))
+        }
+        if op == "model-crash" {
+            db.await(ormAsync.insert(database, "notes", "{\"title\":\"saved once\"}", 2000)?)?
+            fail("private details")
+        }
         if op == "empty" { return success(web.noContent()) }
         if op == "nested" {
             blocked = tasks.run(tasks.process("echo", "nested"), 1000)
@@ -132,7 +154,8 @@ class AsyncHandlers(unittest.TestCase):
         handlers = cls.app / "handlers.vel"
         source = handlers.read_text()
         marker = '    if name == "preview"'
-        handlers.write_text("import sqlite\nimport tasks\nimport orm\n" + source.replace(marker, CUSTOM + marker, 1))
+        imports = "import sqlite\nimport tasks\nimport orm\nimport db\nimport ormAsync\n"
+        handlers.write_text(imports + source.replace(marker, CUSTOM + marker, 1))
         cls.program = cls.app / "server"
         compile_app(cls.app, cls.program)
 
@@ -154,6 +177,18 @@ class AsyncHandlers(unittest.TestCase):
 
     def ticket(self):
         return json.loads(self.post("/ticket", 201)[1])
+
+    def test_handler_model_futures_and_committed_write_after_fatal_exit(self):
+        self.post("/custom", 500, op="model-crash")
+        missing = self.post("/custom", 404, op="model", id="999")[1]
+        self.assertEqual(json.loads(missing), {"error": "Missing note"})
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        saved = db.execute("SELECT id FROM notes WHERE title='saved once'").fetchall()
+        self.assertEqual(len(saved), 1)
+        note, count = json.loads(self.post("/custom", op="model", id=str(saved[0][0]))[1])
+        self.assertEqual((note["id"], note["title"]), (saved[0][0], "saved once"))
+        self.assertEqual(count, db.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
 
     def test_typed_responses(self):
         response, output = self.post("/preview", title="Pico & <script>")

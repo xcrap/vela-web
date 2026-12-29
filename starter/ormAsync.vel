@@ -2,6 +2,7 @@ import db
 import json
 import orm
 import ormBatch
+import scan
 
 // Build the same model queries as orm. Each terminal operation owns one
 // db.Future until it is consumed, including a page or a relation graph.
@@ -235,6 +236,79 @@ fn cursor(query: orm.Query, token: string, size: u64, ms: u64) -> Result<db.Futu
     return execute(next, "cursor", token, ms)
 }
 
+// A scan drives one model ticket at a time. Consume it before invoking the
+// visitor so a failed callback cannot strand a prefetched page.
+fn chunks(query: orm.Query, size: u64, descending: bool, visit: scoped fn(string, string) -> Result, ms: u64,
+    fetch: scoped fn(orm.Query, string, u64, u64) -> Result<db.Future>) -> Result {
+    if size == 0 || size > 1000 { return failure("Expected a chunk size from 1 to 1000") }
+    if query.ordering != "" || query.number != 0 || query.size != 0 {
+        return failure("Expected an unordered, unpaged query for chunkById")
+    }
+    if ms == 0 || ms > 30000 { return failure("Invalid database deadline") }
+    end = db.dbClock() + ms
+    op = "max"
+    comparison = "<="
+    if descending {
+        op = "min"
+        comparison = ">="
+    }
+    limit = db.await(execute(query, op, "id", ms)?)?
+    if db.dbClock() >= end { return failure("Database deadline expired") }
+    if limit == "null" { return success("0") }
+    number = scan.integer(limit, 0)
+    if number.end != limit.len || text(number.value) != limit {
+        return failure("chunkById requires signed integer IDs")
+    }
+    bounded = orm.orderBy(orm.whereCompare(query, "id", comparison, limit), "id", descending)
+    token = ""
+    batches = 0
+    more = true
+    while more {
+        now = db.dbClock()
+        if now >= end { return failure("Database deadline expired") }
+        page = db.await(fetch(bounded, token, size, end - now)?)?
+        rows = json.raw(page, "data")?
+        firstRow = json.at(rows, 0)
+        if db.dbClock() >= end { return failure("Database deadline expired") }
+        if firstRow.ok {
+            visit(query.database, rows)?
+            batches = batches + 1
+        }
+        more = json.raw(page, "next_cursor")? != "null"
+        if more { token = json.getString(page, "next_cursor")? }
+    }
+    if db.dbClock() >= end { return failure("Database deadline expired") }
+    return success(text(batches))
+}
+
+fn chunkById(query: orm.Query, size: u64, visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
+    return chunks(query, size, false, visit, ms, cursor)
+}
+
+fn chunkByIdDesc(query: orm.Query, size: u64, visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
+    return chunks(query, size, true, visit, ms, cursor)
+}
+
+fn eagerChunks(query: orm.Query, relation: orm.Relation, size: u64, descending: bool,
+    visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
+    if size > 128 { return failure("Eager loading accepts up to 128 parents per page") }
+    name = relation.name
+    definition = relation.definition
+    return chunks(query, size, descending, visit, ms, fn[name, definition](bounded, token, limit, remaining) {
+        return eagerCursor(bounded, orm.Relation(name, definition), token, limit, remaining)
+    })
+}
+
+fn eagerChunkById(query: orm.Query, relation: orm.Relation, size: u64,
+    visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
+    return eagerChunks(query, relation, size, false, visit, ms)
+}
+
+fn eagerChunkByIdDesc(query: orm.Query, relation: orm.Relation, size: u64,
+    visit: scoped fn(string, string) -> Result, ms: u64) -> Result {
+    return eagerChunks(query, relation, size, true, visit, ms)
+}
+
 fn include(query: orm.Query, operation: string, fields: string, relation: orm.Relation, ms: u64) -> Result<db.Future> {
     options = "[" + json.quote(relation.name) + "," + relation.definition + "]"
     return submit(query, operation, fields, options, ms)
@@ -250,6 +324,14 @@ fn eager(query: orm.Query, relation: orm.Relation, ms: u64) -> Result<db.Future>
 
 fn eagerOne(query: orm.Query, relation: orm.Relation, ms: u64) -> Result<db.Future> {
     return include(query, "eagerOne", "", relation, ms)
+}
+
+fn eagerPaginate(query: orm.Query, relation: orm.Relation, number: u64, size: u64, ms: u64) -> Result<db.Future> {
+    return include(orm.page(query, number, size), "eagerPaginate", "", relation, ms)
+}
+
+fn eagerSimplePaginate(query: orm.Query, relation: orm.Relation, number: u64, size: u64, ms: u64) -> Result<db.Future> {
+    return include(orm.page(query, number, size), "eagerSimplePaginate", "", relation, ms)
 }
 
 fn eagerCursor(query: orm.Query, relation: orm.Relation, token: string, size: u64, ms: u64) -> Result<db.Future> {

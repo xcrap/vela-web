@@ -30,6 +30,15 @@
 }
 @end
 
+// All three operations preserve their pagination envelope and replace only
+// the page's data. The simple paginator discards its lookahead row first.
+static NSString *eagerPageOperation(NSString *operation) {
+    if ([operation isEqual:@"eagerCursor"]) return @"cursor";
+    if ([operation isEqual:@"eagerPaginate"]) return @"paginate";
+    if ([operation isEqual:@"eagerSimplePaginate"]) return @"simplePaginate";
+    return nil;
+}
+
 @interface VWModelTask : VWDBTask
 @property(strong) VWModelPlan *plan;
 @property(copy) NSString *model, *operation, *filters, *ordering, *fields;
@@ -48,21 +57,23 @@
 - (id)build:(NSString **)error {
     if ([_operation isEqual:@"missingParent"]) return NSNull.null;
     BOOL eager = [_operation isEqual:@"eager"], one = [_operation isEqual:@"eagerOne"];
-    BOOL cursor = [_operation isEqual:@"eagerCursor"], load = [_operation isEqual:@"load"];
-    NSString *op = eager ? @"all" : one ? @"first" : cursor ? @"cursor" :
-                   [_operation isEqual:@"firstOrFail"] ? @"first" : _operation;
+    BOOL load = [_operation isEqual:@"load"];
+    NSString *pagination = eagerPageOperation(_operation);
+    NSString *op = pagination ?: _operation;
+    if (eager) op = @"all";
+    if (one || [_operation isEqual:@"firstOrFail"]) op = @"first";
     id result = load ? vwParse(_fields) : vwRunModel(_plan, _model, op, _filters, _ordering,
                                                    _page, _size, _fields, error);
     if (!result) return nil;
     if (result == NSNull.null && [_operation isEqual:@"firstOrFail"])
         return vwDatabaseError(error, @"Model not found");
-    if (!eager && !one && !cursor && !load) return result;
+    if (!eager && !one && !pagination && !load) return result;
     if (one && result == NSNull.null) return result;
-    NSArray *rows = one ? @[result] : cursor ? result[@"data"] : result;
+    NSArray *rows = one ? @[result] : pagination ? result[@"data"] : result;
     NSArray *loaded = vwLoad(_plan, rows, _relation[0], _relation[1], error);
     if (!loaded) return nil;
     if (one) return loaded.firstObject;
-    if (!cursor) return loaded;
+    if (!pagination) return loaded;
     NSMutableDictionary *page = [result mutableCopy];
     page[@"data"] = loaded;
     return page;
@@ -164,7 +175,9 @@ vx_result vx_ext_modelSubmit(const char *dsn, const char *table, const char *fil
                @"nextEvent", @"statements", @"forUpdate"] containsObject:op])
             return vx_error("Operation requires a pinned session");
         NSArray *relation = request[2];
-        if ([@[@"eager", @"eagerOne", @"eagerCursor", @"load"] containsObject:op] &&
+        NSString *pagination = eagerPageOperation(op);
+        if (pagination && size > 128) return vx_error("Eager loading accepts up to 128 parents per page");
+        if ((pagination || [@[@"eager", @"eagerOne", @"load"] containsObject:op]) &&
             (relation.count != 2 || ![relation[0] isKindOfClass:NSString.class] ||
              ![relation[1] isKindOfClass:NSArray.class]))
             return vx_error("Invalid model relationship");
