@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - channel: main
-            parent: c7d3ecd8909d5c06e1a41bee8945aad2b05a7932
+            parent: 4a5c8bf2a9f94966ea469e6b4063a969a3ac4350
           - channel: dev/0.8
             parent: 3cd3404d62a7829c8b398087bf14ad549191a8b7
     runs-on: ubuntu-24.04-arm

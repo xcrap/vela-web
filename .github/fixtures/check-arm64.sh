@@ -8,7 +8,9 @@ export NODE_PATH="$VELA_TEST_CLIENTS/node_modules"
 "$VELA_TEST_MYSQL_HOME/bin/mysqld" --no-defaults --version
 "$VELA_TEST_CHROMIUM" --version
 node --version
-./vela --version
+# The reference compiler emits dependency metadata and creates temporary
+# files in its working directory. Only the build tree is writable here.
+(cd .build && VELA_DRIVER=reference ../vela --version)
 sh packages/vela-web/linux/runtime.sh "$HOME/runtime"
 export PATH="$HOME/runtime/bin:$PATH"
 fixtures=/work/packages/vela-web/.github/fixtures
