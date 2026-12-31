@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -10,10 +11,34 @@ import subprocess
 import tempfile
 from threading import Timer
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
+
+from web_compiler import compiler_environment
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB = [ROOT / "vela", "web"]
+
+
+class CompilerSelection(unittest.TestCase):
+    def test_web_driver_is_scoped_to_compiler_processes(self):
+        with tempfile.TemporaryDirectory() as work, patch("web_compiler.ROOT", Path(work)):
+            launcher = Path(work) / "tools/legacy.sh"
+            launcher.parent.mkdir()
+            for current in (False, True):
+                if current:
+                    launcher.touch()
+                for system, previous in (("darwin", None), ("linux", "reference")):
+                    driver = "legacy" if current else previous
+                    with self.subTest(system=system, current=current), patch("sys.platform", system):
+                        with patch.dict(os.environ, {}, clear=True):
+                            self.assertEqual(compiler_environment().get("VELA_DRIVER"), driver)
+                            self.assertNotIn("VELA_DRIVER", os.environ)
+                        env = {"VELA_DRIVER": "default"}
+                        self.assertEqual(compiler_environment(env)["VELA_DRIVER"], driver or "default")
+                        self.assertEqual(env["VELA_DRIVER"], "default")
+                        for choice in ("self-hosted", "reference", "legacy"):
+                            self.assertEqual(compiler_environment({"VELA_DRIVER": choice}), {"VELA_DRIVER": choice})
 
 
 class Framework(unittest.TestCase):

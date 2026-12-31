@@ -4,7 +4,7 @@ Run the full framework on native GNU/Linux ARM64. The reference host is **Debian
 
 For a smaller notebook without the GNUstep dependencies, see [Portable Web](PORTABLE.md). The [compiler guide](https://github.com/xcrap/vela/blob/main/docs/linux.md) explains the separate Linux cross-build workflow. Build full framework releases on the target operating system. Linux x86-64 and musl are unsupported.
 
-On versions of Vela that default to the self-hosted compiler, Web selects the reference driver for applications with native adapters. For a direct check use `VELA_DRIVER=reference ./vela check path/to/app/main.vel`. An explicit `VELA_DRIVER=self-hosted` still refuses commands outside the standalone compiler subset.
+Web selects the native adapter driver automatically. For a direct check with Vela 0.9, run `VELA_DRIVER=legacy ./vela check path/to/app/main.vel`. Linux workspaces on 0.8 call this driver `reference`. Web respects explicit choices such as `VELA_DRIVER=self-hosted`, which limits commands to the standalone compiler subset.
 
 ## Prepare Debian
 

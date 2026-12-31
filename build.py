@@ -8,20 +8,14 @@ import subprocess
 import sys
 import tempfile
 
+from web_compiler import compiler_environment
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 NATIVE = HERE / "native"
 INCLUDE = HERE.parent / "vela" / "src"
 SCRATCH = ROOT / ".build"
 CC = ["/usr/bin/clang", "-arch", "arm64", "-O2", "-fobjc-arc", "-Wall"]
-
-
-def compiler_environment():
-    """Web links native adapters, outside the standalone Linux compiler subset."""
-    env = os.environ.copy()
-    if sys.platform == "linux" and env.get("VELA_DRIVER", "default") == "default":
-        env["VELA_DRIVER"] = "reference"
-    return env
 
 
 def include_dir(compiler):

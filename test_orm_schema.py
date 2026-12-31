@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from build import compile_app
+from build import compile_app, compiler_environment
 from test_orm_blueprint import verify_blueprint
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,7 +55,8 @@ def verify_tools(test, database):
         test.assertEqual(out, "Fieldwork\n1\n")
 
         (app / "main.vel").write_text(MODEL.replace("i64(1)", '"1"', 1))
-        bad = subprocess.run([ROOT / "vela", "check", app / "main.vel", "--json"], env=env,
+        bad = subprocess.run([ROOT / "vela", "check", app / "main.vel", "--json"],
+                             env=compiler_environment(env),
                              capture_output=True, text=True, timeout=30)
         test.assertEqual(bad.returncode, 1)
         test.assertEqual(json.loads(bad.stdout)["code"], "type_mismatch")

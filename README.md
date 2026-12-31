@@ -53,6 +53,8 @@ On Linux, install the [native framework libraries](LINUX.md) first. A plain `web
 
 ## Run the notebook
 
+Install the [native adapter toolchain](https://github.com/xcrap/vela/blob/main/docs/bootstrap.md#legacy-compiler), including Rust. Vela Web uses the legacy compiler for framework, portable and concurrent apps in a 0.9 workspace. It selects the driver only for its compiler processes and respects an explicit `VELA_DRIVER` choice.
+
 Use the [Vela toolchain](https://github.com/xcrap/vela/blob/main/README.md) with Python 3.9 or newer. The default app uses the system SQLite library and needs no Python package installation. Run these commands from the workspace root with a new directory.
 
 ```sh
@@ -139,7 +141,7 @@ Run `python3 -B -W error packages/vela-web/ci.py -v` from the workspace root. Us
 (cd "$app" && ../field-book-server --serve 8000 "$PWD/storage/app.sqlite3")
 ```
 
-[build.py](build.py) invokes `vela asm` and Clang. It links Apple frameworks on macOS or the [GNUstep host](LINUX.md) on Linux. The linked [host](native/server.m) accepts concurrent connections and calls the compiled Vela entry point once per request. `web.request()` and `web.send()` access the active worker's request and response. HTTP data never passes through process arguments. Run the binary from the application directory so it can find `views/`. Use `web build` for linking native adapters. Ordinary `vela check` and `vela map` work on the source.
+[build.py](build.py) invokes `vela asm` and Clang. It links Apple frameworks on macOS or the [GNUstep host](LINUX.md) on Linux. The linked [host](native/server.m) accepts concurrent connections and calls the compiled Vela entry point once per request. `web.request()` and `web.send()` access the active worker's request and response. HTTP data never passes through process arguments. Run the binary from the application directory so it can find `views/`. Use `web build` for linking native adapters. For a direct source check in Vela 0.9, run `VELA_DRIVER=legacy ./vela check "$app/main.vel"` from the workspace. Use the same prefix for `./vela map "$app/main.vel" --json`.
 
 Python handles project generation, building, migration management, the test client and service commands. `web serve` replaces the launcher process with the native executable. Background workers run their own job process per attempt.
 

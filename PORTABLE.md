@@ -6,7 +6,7 @@ Build a local MVC app with native Vela routes, controllers, views and SQLite que
 
 ## Start a project
 
-Use the [Vela toolchain](https://github.com/xcrap/vela/blob/main/README.md) and Python 3.9 or newer. From the repository root, run
+Install the [native adapter toolchain](https://github.com/xcrap/vela/blob/main/docs/bootstrap.md#legacy-compiler) and Python 3.9 or newer. Web selects the compatible driver for both the SQLite handler and the native workers. Run these commands from the workspace root.
 
 ```sh
 ./vela web --portable new .build/notes

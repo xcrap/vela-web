@@ -11,6 +11,7 @@ import sys
 from types import SimpleNamespace
 
 import pool
+from web_compiler import compiler_environment
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -51,7 +52,8 @@ def build_linked(app, work, sysroot, output, *, concurrent=False, quiet=False):
         link = CONCURRENT / ('apple.link' if apple else 'worker.link')
     # Runtime errors name source files as given here. Leave the copy's folder out.
     subprocess.run([ROOT / 'vela', 'build', entry.name, *target, '--native', link, '-o', output.absolute()],
-                   cwd=entry.parent, check=True, stdout=subprocess.DEVNULL if quiet else None)
+                   cwd=entry.parent, env=compiler_environment(), check=True,
+                   stdout=subprocess.DEVNULL if quiet else None)
 
 
 def build(app, program, *, concurrent=False):
@@ -61,7 +63,8 @@ def build(app, program, *, concurrent=False):
         return
     entry = _entry(app, work)
     assembly = work / 'worker.s'
-    subprocess.run([ROOT / 'vela', 'asm', entry.name, '-o', assembly.absolute()], cwd=entry.parent, check=True)
+    subprocess.run([ROOT / 'vela', 'asm', entry.name, '-o', assembly.absolute()],
+                   cwd=entry.parent, env=compiler_environment(), check=True)
     lib = Path('/opt/homebrew/opt/llhttp')
     if not (lib / 'include/llhttp.h').is_file():
         raise ValueError('Native mode needs the Homebrew llhttp package')

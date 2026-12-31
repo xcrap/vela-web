@@ -5,7 +5,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from build import HERE, ROOT, SCRATCH
+from build import HERE, ROOT, SCRATCH, compiler_environment
 from openapi import describe
 
 TEMPLATES = HERE / "api"
@@ -51,7 +51,8 @@ def run(args, app, program, *, portable=False):
             index = Path(tmp) / "operations.json"
             index.write_text(json.dumps(rows, ensure_ascii=False))
             text = subprocess.check_output([ROOT / "vela", "run", TEMPLATES / "catalog.vel", "--",
-                                            index, "vela" if client else "html"], text=True)
+                                            index, "vela" if client else "html"], text=True,
+                                           env=compiler_environment())
         if client:
             text = (TEMPLATES / "client.vel").read_text() + "\n" + text
         else:

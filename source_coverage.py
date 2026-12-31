@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from source_decisions import rewrite
-from build import HERE, ROOT, include_dir
+from build import HERE, ROOT, compiler_environment, include_dir
 
 
 TOOLS = HERE / "coverage"
@@ -23,6 +23,14 @@ def arguments(suite, percentage):
     suite.add_argument("--source-file", action="append", metavar="FILE", help="measure one app-relative .vel file (repeatable)")
     suite.add_argument("--min-lines", type=percentage, metavar="PERCENT")
     suite.add_argument("--min-branches", type=percentage, metavar="PERCENT")
+
+
+def rust_compiler():
+    # Match the workspace launcher without changing PATH for the application.
+    compiler = shutil.which("rustc") or shutil.which("rustc", path=str(Path.home() / ".cargo/bin"))
+    if not compiler:
+        raise ValueError("Source coverage requires rustc on PATH or in ~/.cargo/bin")
+    return compiler
 
 
 def parser(work, src):
@@ -38,13 +46,13 @@ def parser(work, src):
     shutil.copyfile(TOOLS / "positions.rs", work / "positions.rs")
     # Vela 0.8 adds two leaf statements. Keep exhaustive matching on both trees.
     syntax = ["--cfg", "web_loop_control"] if "pub const BREAK:" in (src / "tree.rs").read_text() else []
-    subprocess.run(["rustc", "--edition", "2021", *syntax, "-A", "dead_code", "-C", f"link-arg={scan}",
+    subprocess.run([rust_compiler(), "--edition", "2021", *syntax, "-A", "dead_code", "-C", f"link-arg={scan}",
                     work / "positions.rs", "-o", exe], check=True)
     return exe
 
 
 def application(compiler, app):
-    data = subprocess.check_output([compiler, "map", app / "main.vel", "--json"])
+    data = subprocess.check_output([compiler, "map", app / "main.vel", "--json"], env=compiler_environment())
     files = {}
     graph = json.loads(data)
     for module in graph["modules"]:

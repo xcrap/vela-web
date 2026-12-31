@@ -29,7 +29,8 @@ def environment():
     def version(*args):
         return run(*args, capture=True).splitlines()[0]
 
-    files = [ROOT / "vela", ROOT / "bench/run.py", WEB / "worker.py", WEB / "pool.py", WEB / "migrations.py"]
+    files = [ROOT / "vela", ROOT / "bench/run.py", WEB / "web_compiler.py",
+             WEB / "worker.py", WEB / "pool.py", WEB / "migrations.py"]
     for folder, patterns in [
         (HERE, ["*.py", "*.rs", "*.c", "*.vel", "blood/*.blood"]),
         (APP, ["*.vel", "migrations/*.sql"]),

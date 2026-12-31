@@ -6,8 +6,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from build import ROOT, SCRATCH
+from source_coverage import rust_compiler
 
 
 MODULE = '''fn label(name: string) -> string {
@@ -37,6 +39,21 @@ fn main() {
     if r.method != "--routes" { web.send(routes.finish(g)) }
 }
 '''
+
+
+class CoverageTools(unittest.TestCase):
+    def test_find_rustc_without_modifying_path(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, HOME=work, PATH=work):
+            with self.assertRaisesRegex(ValueError, "rustc"):
+                rust_compiler()
+            local = Path(work) / ".cargo/bin/rustc"
+            local.parent.mkdir(parents=True)
+            local.touch(mode=0o755)
+            self.assertEqual(rust_compiler(), str(local))
+            preferred = Path(work) / "rustc"
+            preferred.touch(mode=0o755)
+            self.assertEqual(rust_compiler(), str(preferred))
+            self.assertEqual(os.environ["PATH"], work)
 
 
 class Sources(unittest.TestCase):

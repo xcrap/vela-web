@@ -113,7 +113,7 @@ class TypedWrites(unittest.TestCase):
                 main.write_text("import books_record\nimport labels_record\nfn main() {\n"
                                 f"    books_record.{call}?\n}}\n")
                 result = subprocess.run([compiler, "check", main, "--json"], cwd=self.app, text=True,
-                                        capture_output=True, timeout=30)
+                                        env=compiler_environment(), capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["code"], "type_mismatch", result.stdout)
 
