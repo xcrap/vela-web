@@ -136,11 +136,13 @@ Each call occupies a worker until it returns. Use the async HTTP client inside t
 
 ### GNU/Linux ARM64 deployment plan
 
-Generate a directory for review. On Apple Silicon use Zig and supply an [ARM64 sysroot with SQLite and llhttp](https://github.com/xcrap/vela/blob/main/docs/linux.md#from-macos). On a native GNU/Linux ARM64 host omit `--sysroot`.
+Generate a directory for review. On Apple Silicon install Zig and prepare an [ARM64 sysroot with SQLite and llhttp](https://github.com/xcrap/vela/blob/main/docs/linux.md#from-macos). Native GNU/Linux ARM64 builds use the host libraries.
+
+Web looks for `usr/` under `~/.local/share/vela-sysroots/aarch64-linux-gnu`. An absolute `XDG_DATA_HOME` replaces `~/.local/share`. Set `VELA_LINUX_SYSROOT` to use another directory or pass `--sysroot DIR` to override it for one command.
 
 ```sh
 ./vela web deploy:plan .build/parallel-notes -o .build/notes-linux \
-  --sysroot /path/to/arm64-sysroot --workers 4 --port 8000 --handler-timeout-ms 5000
+  --workers 4 --port 8000 --handler-timeout-ms 5000
 ```
 
 The destination must be new. This command builds the isolated server and writes `plan.json`, regular project files from `migrations/*.sql`, `views/*.html` and `lang/*.json`, migration tools, checksums, a systemd unit, a Dockerfile and a target-specific runbook. Local app storage and environment files stay outside the bundle. Review the copied files, including SQL seed data. No service is installed, started or published by generation.
@@ -155,7 +157,7 @@ python3 packages/vela-web/concurrent/test_isolation.py
 python3 packages/vela-web/concurrent/test_plan.py
 ```
 
-The isolation suite exercises crashes after committed writes, deadlines, large replies, upstream overlap, session cleanup and shutdown. Its HTTP/2 check sends requests on two streams of one TCP socket, verifies the failure on one stream and only then lets the other complete. The deployment test cross-builds on Apple Silicon when `VELA_LINUX_SYSROOT` points to the GNU ARM64 sysroot. On native GNU/Linux ARM64 it builds directly.
+The isolation suite exercises crashes after committed writes, deadlines, large replies, upstream overlap, session cleanup and shutdown. Its HTTP/2 check sends requests on two streams of one TCP socket, verifies the failure on one stream and only then lets the other complete. The deployment test uses the same SDK lookup as `web deploy:plan` and `web build --target aarch64-linux-gnu`. On native GNU/Linux ARM64 it builds directly.
 
 ## Native process pool
 

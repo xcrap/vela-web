@@ -1,4 +1,4 @@
-"""Portable deployment checks. Cross-build with VELA_LINUX_SYSROOT on Apple Silicon."""
+"""Portable deployment checks using the CLI's Linux SDK selection."""
 from contextlib import closing
 import hashlib
 from http.client import HTTPConnection
@@ -15,7 +15,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 CLI = ROOT / "vela"
-SYSROOT = os.environ.get("VELA_LINUX_SYSROOT")
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from web_compiler import linux_sysroot
 
 
 class Plan(unittest.TestCase):
@@ -27,9 +29,9 @@ class Plan(unittest.TestCase):
         self.output = self.app.parent / "release"
         subprocess.run([CLI, "web", "new", self.app, "--concurrent"], check=True, stdout=subprocess.PIPE)
 
-    def plan(self, *args, error=False):
+    def plan(self, *args, error=False, env=None):
         result = subprocess.run([CLI, "web", "deploy:plan", self.app, "-o", self.output, *args],
-                                text=True, capture_output=True, timeout=360)
+                                text=True, capture_output=True, timeout=360, env=env)
         message = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, not error, message)
         return message
@@ -42,7 +44,8 @@ class Plan(unittest.TestCase):
                 self.assertIn(option, self.plan(option, value, error=True))
                 self.assertFalse(self.output.exists())
         if sys.platform != "linux":
-            self.assertIn("--sysroot", self.plan(error=True))
+            env = dict(os.environ, VELA_LINUX_SYSROOT="")
+            self.assertIn("--sysroot", self.plan(error=True, env=env))
         self.output.mkdir()
         (self.output / "server").write_text("preserve")
         self.assertIn("already exists", self.plan(error=True))
@@ -82,25 +85,24 @@ class Plan(unittest.TestCase):
                     proc.kill()
                     raise
 
-    @unittest.skipUnless(sys.platform == "linux" or SYSROOT, "Set VELA_LINUX_SYSROOT for GNU cross-build")
+    @unittest.skipUnless(sys.platform == "linux" or linux_sysroot(), "Set VELA_LINUX_SYSROOT for GNU cross-build")
     def test_compiled_plan(self):
-        flags = ["--sysroot", SYSROOT] if SYSROOT else []
         secret = self.app / ".env"
         secret.write_text("synthetic-secret")
         (self.app / "storage").mkdir()
         (self.app / "storage/app.sqlite3").write_text("synthetic-state")
         link = self.app / "migrations/099_link.sql"
         link.symlink_to(secret)
-        self.assertIn("regular SQL migration", self.plan(*flags, error=True))
+        self.assertIn("regular SQL migration", self.plan(error=True))
         self.assertFalse(self.output.exists())
         link.unlink()
         for directory, name in (("views", "unsafe.html"), ("lang", "unsafe.json")):
             link = self.app / directory / name
             link.symlink_to(secret)
-            self.assertIn("regular", self.plan(*flags, error=True))
+            self.assertIn("regular", self.plan(error=True))
             self.assertFalse(self.output.exists())
             link.unlink()
-        self.plan(*flags, "--workers", "3", "--port", "8897", "--handler-timeout-ms", "800")
+        self.plan("--workers", "3", "--port", "8897", "--handler-timeout-ms", "800")
         bundle = self.output
         binary = (bundle / "server").read_bytes()
         self.assertEqual(binary[:6], b"\x7fELF\x02\x01")

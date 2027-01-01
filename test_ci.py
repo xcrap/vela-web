@@ -11,6 +11,37 @@ from unittest.mock import patch
 import ci
 
 
+class CrossBuild(unittest.TestCase):
+    def options(self, *args, platform="darwin"):
+        import portable
+        with patch.object(ci.sys, "platform", platform), patch.object(ci.sys, "argv", ["web", *args]):
+            return portable.arguments()
+
+    def test_sysroot_discovery_and_overrides(self):
+        plan = ("deploy:plan", "notes", "-o", "bundle")
+        build = ("build", "notes", "-o", "server")
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, clear=True):
+            self.assertIsNone(self.options(*plan).sysroot)
+            sdk = Path(home) / ".local/share/vela-sysroots/aarch64-linux-gnu"
+            sdk.mkdir(parents=True)
+            self.assertEqual(self.options(*plan).sysroot, sdk)
+            self.assertEqual(self.options(*build, "--target", "aarch64-linux-gnu").sysroot, sdk)
+            self.assertIsNone(self.options(*build, "--concurrent").sysroot)
+            data = Path(home) / "data"
+            os.environ["XDG_DATA_HOME"] = str(data)
+            self.assertIsNone(self.options(*plan).sysroot)
+            custom = data / "vela-sysroots/aarch64-linux-gnu"
+            custom.mkdir(parents=True)
+            self.assertEqual(self.options(*plan).sysroot, custom)
+            os.environ["VELA_LINUX_SYSROOT"] = "~/other"
+            self.assertEqual(self.options(*plan).sysroot, Path(home) / "other")
+            self.assertEqual(self.options(*plan, "--sysroot", "explicit").sysroot, Path("explicit"))
+            self.assertIsNone(self.options(*plan, platform="linux").sysroot)
+            self.assertIsNone(self.options(*build, "--concurrent").sysroot)
+            os.environ["VELA_LINUX_SYSROOT"] = ""
+            self.assertIsNone(self.options(*plan).sysroot)
+
+
 class Runtime(unittest.TestCase):
     def test_linux_build_includes_sqlite_and_sockets(self):
         # Exercise the actual runtime selection on both hosts without requiring GNUstep.

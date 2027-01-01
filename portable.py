@@ -14,7 +14,7 @@ import portable_plan
 import pool
 import worker
 import snapshots
-from build import compiler_environment
+from web_compiler import compiler_environment, linux_sysroot
 from migrations import migrate
 from portable_transport import local_server
 
@@ -59,6 +59,9 @@ def arguments():
             command.add_argument("--handler-timeout-ms", type=int,
                                  help="native/concurrent handler deadline in milliseconds (default 5000)")
     args = parser.parse_args()
+    if args.command == "deploy:plan" or (args.command == "build" and args.target):
+        if args.sysroot is None:
+            args.sysroot = linux_sysroot()
     if args.command == "build":
         if args.sysroot and not args.target:
             parser.error("--sysroot requires --target aarch64-linux-gnu")

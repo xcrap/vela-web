@@ -179,7 +179,7 @@ The [CI entry point](../ci.py) groups skipped checks by prerequisite. Any failed
 
 | Name | Runner setup |
 | --- | --- |
-| `deploy` | Native Linux ARM64, or the [Linux cross-build](https://github.com/xcrap/vela/blob/main/docs/linux.md) toolchain with `VELA_LINUX_SYSROOT` on a Mac |
+| `deploy` | Native Linux ARM64, or the [Linux cross-build](https://github.com/xcrap/vela/blob/main/docs/linux.md) toolchain with a GNU ARM64 sysroot on a Mac |
 | `databases` | [PostgreSQL and MariaDB fixtures](database.md#driver-checks). Requiring this sets `VELA_WEB_TEST_SERVERS=1`. |
 | `mysql` | `VELA_TEST_MYSQL_HOME` for a private Oracle MySQL instance |
 | `redis` | `VELA_TEST_REDIS_SERVER` for a TLS-enabled Redis executable |
@@ -188,11 +188,10 @@ The [CI entry point](../ci.py) groups skipped checks by prerequisite. Any failed
 | `caddy` | `VELA_TEST_CADDY` for a local TLS proxy |
 | `libsodium` | Homebrew libsodium or Debian `libsodium-dev` for encryption checks |
 
-On a Mac with a prepared GNU/Linux ARM64 sysroot, run the deployment check with the following command.
+On Apple Silicon install Zig and prepare a GNU/Linux ARM64 sysroot with SQLite and llhttp. Install it at `~/.local/share/vela-sysroots/aarch64-linux-gnu` or set `VELA_LINUX_SYSROOT` to the directory containing `usr/`. An absolute `XDG_DATA_HOME` replaces `~/.local/share`. Setting `VELA_LINUX_SYSROOT` to an empty string disables automatic discovery. Use `--require deploy` to fail the run if the cross-build is skipped.
 
 ```sh
-VELA_LINUX_SYSROOT=/path/to/arm64-sysroot \
-  python3 -B packages/vela-web/ci.py --portable-only --require deploy
+python3 -B packages/vela-web/ci.py --portable-only --require deploy
 ```
 
 A manually triggered GitHub Actions job can run both platforms on preconfigured, trusted ARM64 runners. The example uses cached dependencies. It runs no benchmark or deployment.
